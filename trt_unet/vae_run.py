@@ -1,10 +1,5 @@
-# Decoding and encoding on the VAE engines (vae.py). Before each decode, the first way there's room for is chosen, in
-# order: whole (pre + post engines) beside any loaded UNet engine; in strips (strips.py), all in VRAM, beside it; whole
-# with the UNet engine evicted; in strips with it evicted, holding in RAM what VRAM can't; else reForge's own decode.
-# Reloading a UNet engine takes seconds, more than strips cost over whole but less than holding tensors in RAM. Room is
-# made for exactly what the chosen way needs: the VAE's own engines it doesn't use go first, then other models via
-# reForge's manager. Engines load on first use. Encodes choose the same way; in strips they run up to the mid-block
-# attention, which runs on PyTorch at latent size, followed by the encode-post engine.
+# VAE engine decode/encode dispatch: whole beside UNet -> strips in VRAM beside UNet -> whole evicting UNet ->
+# strips evicting UNet (with RAM spill) -> PyTorch fallback. Engines load lazily on first use.
 import contextlib
 import gc
 import hashlib
@@ -18,9 +13,9 @@ import torch
 from . import common, compat, gpu, store, strips
 from .common import logger, notify
 from .vae import (
-    ENCODE_POST, ENCODE_PRE, ENCODER, EXPONENT, EXPONENT_MAX, EXPONENT_STEP, POST, PRE, Record, dtype_name, encoder_digest,
-    encoder_unsupported, engine_dtype, is_decoder_weight, is_encoder_weight, label, precisions, record_for, scaled, scaled_bias,
-    strip_dtype, unsupported, weight_bytes,
+    ENCODE_POST, ENCODE_PRE, ENCODER, EXPONENT, EXPONENT_MAX, EXPONENT_STEP, POST, PRE, Record, digest, dtype_name,
+    encoder_unsupported, engine_dtype, is_decoder_weight, is_encoder_weight, label, precisions, record_for, scaled,
+    scaled_bias, unsupported, weight_bytes,
 )
 
 
@@ -31,21 +26,18 @@ class TensorRTVAE:
         return iter(())
 
 
+def _is_oom(error, failed_now: bool) -> bool:
+    from . import engine as engine_mod
+
+    return isinstance(error, torch.cuda.OutOfMemoryError) or failed_now or engine_mod.LOGGER.out_of_memory
+
+
 class _Side:
-    # The decoder's or the encoder's engines: the two whole-image parts, keyed by part name (str), and the strip stages'
-    # engines, keyed by Stage.identity (tuple). Each holds the weights of `key`, strip stages scaled by 2^-exponent, and
-    # is refitted when used while holding others.
     def __init__(self, model: "VaeModel", encoding: bool):
         self.model, self.encoding = model, encoding
         self.strips_key = "encode-strips" if encoding else "strips"
         self.key = None
-        self.engines = {}
-        self.names = {}
-        # Extra execution contexts on strip engines for their shorter last strip so alternating full/last strips don't thrash shapes
-        self.lasts = {}
-        self.applied = {}
-        self.sizes = {}
-        self.activations = {}
+        self.engines, self.names, self.lasts, self.applied, self.sizes, self.activations = {}, {}, {}, {}, {}, {}
         self.loads = self.refits = 0
         self.load_seconds = self.refit_seconds = 0.0
 
@@ -66,22 +58,16 @@ class _Side:
         listed = (record.encoder if self.encoding else record.meta)["weights"][part]
         return self._get(part, record.plan(part), None, listed)
 
-    def part_probe(self, part: str):
-        return self.engine(part)
-
     def stage(self, stage) -> tuple:
         record, kind = self.model.record, stage.kind.name
         plan = record.encoder_strip_plan(kind) if self.encoding else record.strip_plan(kind)
         e = self._get(stage.identity, plan, stage.weights, stage.weights.values())
         if stage.identity not in self.lasts:
-            self.lasts[stage.identity] = e.twin()
+            self.lasts[stage.identity] = e.twin()  # dedicated context for shorter last strip
         return e, self.lasts[stage.identity]
 
-    def probe(self, stage):
-        return self.stage(stage)[0]
-
     def runner_for(self, stage):
-        return strips.EngineRunner(lambda: self.stage(stage), lambda: self.probe(stage), self.kinds[stage.kind.name]["shapes"], stage.kind)
+        return strips.EngineRunner(lambda: self.stage(stage), self.kinds[stage.kind.name]["shapes"], stage.kind)
 
     def _get(self, which, plan: str, weights, listed):
         from . import engine as engine_mod
@@ -99,7 +85,7 @@ class _Side:
                         self._refit(which, e)
                         break
                     except Exception as error:
-                        ran_out = isinstance(error, torch.cuda.OutOfMemoryError) or gpu.failures() != failures or engine_mod.LOGGER.out_of_memory
+                        ran_out = _is_oom(error, gpu.failures() != failures)
                         if not ran_out or attempt:
                             if model.beside and ran_out:
                                 raise _BesideNoRoom() from None
@@ -129,23 +115,23 @@ class _Side:
             except Exception as error:
                 past = e.loaded
                 if not attempt:
-                    error.__traceback__ = None  # its frames reference what TensorRT allocated for the failed load
+                    error.__traceback__ = None  # drop frame refs holding failed TRT allocations
                 e.unload()
                 gpu.unloaded(model.owner, load.get("grew", 0))
                 self.names.pop(which, None)
                 self.applied.pop(which, None)
-                ran_out = isinstance(error, torch.cuda.OutOfMemoryError) or bool(load.get("failures")) or gpu.failures() != failures or engine_mod.LOGGER.out_of_memory
+                ran_out = _is_oom(error, bool(load.get("failures")) or gpu.failures() != failures)
                 if attempt:
                     if model.beside and ran_out:
                         raise _BesideNoRoom() from None
                     raise
-                # gpu.suspect ignores memory held by model.owner, which this VAE's other engines share; gpu.retire() would free it.
+                # gpu.suspect ignores model.owner, which this VAE's other engines share; gpu.retire() would free them.
                 alone = not model.decoder.engines and not model.encoder.engines
                 if past and alone and not ran_out and engine_mod.own_allocator(failures, model.owner, error):
                     common.trim()
                     model.make_room(common.padded(room))
                     continue
-                if gpu.attached() and not ran_out:  # didn't run out: more room won't help
+                if gpu.attached() and not ran_out:
                     raise
                 model.recovered_failures += gpu.failures() - failures
                 model.free_all()
@@ -173,7 +159,7 @@ class _Side:
         return sum(self.sizes.get(w, 0) for w in self.engines if not self._kept(w, keep))
 
     def drop(self, keep=()):
-        if self.strips_key not in keep:  # contexts go before the engines they belong to
+        if self.strips_key not in keep:  # contexts go before their owning engines
             for e in list(self.lasts.values()):
                 e.unload()
             self.lasts = {}
@@ -195,8 +181,6 @@ class _Side:
 
 
 class VaeModel:
-    # All of a VAE record's engines as one model in reForge's manager: registered while a decode or encode runs, and
-    # evicted like any model, which unloads them all. Engines load lazily (_Side._get).
     parent = None
 
     def __init__(self, record: Record):
@@ -210,13 +194,11 @@ class VaeModel:
         self.arena = Arena()
         self.vae = None
         self.active = False
-        self.using = set()  # parts (and "strips"/"encode-strips") the current decode/encode runs on: the rest can be dropped first
+        self.using = set()
         self.decoder, self.encoder = _Side(self, False), _Side(self, True)
-        self.needs = {}
-        self.attention = {}  # (encoding, n, h, w) -> working memory the PyTorch attention actually took; invalidates `needs`
-        self.failed = set()  # (encoding, h, w) TensorRT failed to run whole: those run in strips from then on
-        self.beside = False  # the current way runs beside the UNet engines, so making room must not evict them
-        self.recovered_failures = 0  # attempt-0 TorchAllocator failures retried and recovered inside _Side._get()
+        self.needs, self.attention, self.failed = {}, {}, set()
+        self.beside = False
+        self.recovered_failures = 0
 
     def failures(self) -> int:
         return gpu.failures() - self.recovered_failures
@@ -285,6 +267,13 @@ class VaeModel:
         for part in parts if load else ():
             side.engine(part)
 
+    def _keep(self) -> list:
+        lms = common.mm().current_loaded_models
+        keep = [lm for lm in lms if lm.model is self]
+        if self.beside:
+            keep += [lm for lm in lms if getattr(lm.model, "evicted_last", False)]
+        return keep
+
     def obtainable(self, engines: bool = True, trim: bool = True, at_least: int = None) -> int:
         spare = self.decoder.spare(self.using) + self.encoder.spare(self.using)
         res = common.reserve()
@@ -295,21 +284,15 @@ class VaeModel:
         if common.free(self.load_device, at_least=nbytes) < nbytes:
             self.decoder.drop(self.using)
             self.encoder.drop(self.using)
-        keep = _own(self)
-        if self.beside:
-            keep += [lm for lm in common.mm().current_loaded_models if getattr(lm.model, "evicted_last", False)]
-        return common.make_room(nbytes, self.load_device, keep)
+        return common.make_room(nbytes, self.load_device, self._keep())
 
     def free_all(self):
         from . import runtime
 
         self.decoder.drop(self.using)
         self.encoder.drop(self.using)
-        keep = _own(self)
-        if self.beside:
-            keep += [lm for lm in common.mm().current_loaded_models if getattr(lm.model, "evicted_last", False)]
         with runtime._evictable():
-            common.inference_mode(common.mm().free_memory)(sys.maxsize // 2, self.load_device, keep_loaded=keep)
+            common.inference_mode(common.mm().free_memory)(sys.maxsize // 2, self.load_device, keep_loaded=self._keep())
         common.trim()
 
     def need(self, n: int, h: int, w: int, out_gpu: bool = False, whole: bool = True) -> tuple:
@@ -318,11 +301,11 @@ class VaeModel:
             cfg, size = self.record.meta["config"], self.record.dtype.itemsize
             stream = torch.cuda.current_stream(self.load_device).cuda_stream
             c, zc = cfg["mid_channels"], cfg["latent_channels"]
-            act = self.decoder.part_probe(PRE).estimate_activation_bytes(0, {"latent": (n, zc, h, w)}, stream)
+            act = self.decoder.engine(PRE).estimate_activation_bytes(0, {"latent": (n, zc, h, w)}, stream)
             lat, z = n * c * h * w * size, n * zc * h * w * (size + 4)
             steps = [z + 4 * lat, 5 * lat + self.attention.get((False, n, h, w), 0)]
             if whole:
-                act = max(act, self.decoder.part_probe(POST).estimate_activation_bytes(0, {"x": (n, c, h, w), "attention": (n, c, h, w)}, stream))
+                act = max(act, self.decoder.engine(POST).estimate_activation_bytes(0, {"x": (n, c, h, w), "attention": (n, c, h, w)}, stream))
                 image = n * cfg["out_ch"] * 64 * h * w
                 steps.append(2 * lat + image * size + (image * 4 if out_gpu and size != 4 else 0))
             self.needs[key] = (act + max(steps), act)
@@ -330,13 +313,13 @@ class VaeModel:
 
     def need_encode(self, n: int, h: int, w: int, pixels_gpu: bool = False) -> tuple:
         c, mid = self.record.encoder["config"]["mid_channels"], (h // 8, w // 8)
-        key = (True, n, *mid, pixels_gpu, h, w)  # key[:4] matches the `attention` key that invalidates it
+        key = (True, n, *mid, pixels_gpu, h, w)  # key[:4] matches `attention` invalidation key
         if key not in self.needs:
             cfg, size = self.record.encoder["config"], self.record.dtype.itemsize
             stream = torch.cuda.current_stream(self.load_device).cuda_stream
             act = max(
-                self.encoder.part_probe(ENCODE_PRE).estimate_activation_bytes(0, {"image": (n, cfg["in_channels"], h, w)}, stream),
-                self.encoder.part_probe(ENCODE_POST).estimate_activation_bytes(0, {"x": (n, c, *mid), "attention": (n, c, *mid)}, stream),
+                self.encoder.engine(ENCODE_PRE).estimate_activation_bytes(0, {"image": (n, cfg["in_channels"], h, w)}, stream),
+                self.encoder.engine(ENCODE_POST).estimate_activation_bytes(0, {"x": (n, c, *mid), "attention": (n, c, *mid)}, stream),
             )
             lat, image = n * c * mid[0] * mid[1] * size, n * cfg["in_channels"] * h * w
             moments = n * cfg["moments"] * mid[0] * mid[1]
@@ -353,7 +336,7 @@ class VaeModel:
         c, moments = cfg["mid_channels"], cfg["moments"] * h * w
         wide, lat = c * h * w * 4, c * h * w * size
         shapes = {"x": (1, c, h, w), "attention": (1, c, h, w)}
-        act = self.encoder.part_probe(ENCODE_POST).estimate_activation_bytes(0, shapes, torch.cuda.current_stream(self.load_device).cuda_stream)
+        act = self.encoder.engine(ENCODE_POST).estimate_activation_bytes(0, shapes, torch.cuda.current_stream(self.load_device).cuda_stream)
         work = self.attention.get((True, 1, h, w), 0)
         return max(wide + 2 * lat, 5 * lat + work, act + 2 * lat + moments * (size + (4 if size != 4 else 0)))
 
@@ -363,8 +346,9 @@ class VaeModel:
 
 _models = {}
 _told = set()
-_exponents = {}  # weights key -> exponent, for VAEs that overflowed EXPONENT; None: overflowed every exponent
+_exponents = {}  # weights key -> exponent after FP16 overflow; None = overflowed all exponents
 _whole_overflowed = set()  # (encoding, weights key) that overflowed Scaled-FP16 whole engines
+_weights_keys = {}
 
 
 class _Overflow(Exception):
@@ -379,16 +363,11 @@ class _BesideNoRoom(Exception):
     pass
 
 
-_weights_keys = {}
-
-
 def invalidate_weights():
     _weights_keys.clear()
 
 
 def _key(vae, encoder: bool = False) -> str:
-    # Identifies the decoder's (or encoder's) weights by name, dtype, shape and checksum. Recomputed once per
-    # generation, since a VAE's weights can change in place; checksums run where the weights are, without copying.
     from .weights import _Same, checksum
 
     fsm = vae.first_stage_model
@@ -397,7 +376,8 @@ def _key(vae, encoder: bool = False) -> str:
         return known[2]
     state = fsm.state_dict(keep_vars=True)
     h = hashlib.sha1()
-    for name in sorted(n for n in state if (is_encoder_weight(n) if encoder else is_decoder_weight(n))):
+    pred = is_encoder_weight if encoder else is_decoder_weight
+    for name in sorted(n for n in state if pred(n)):
         t = state[name].data
         h.update(f"{name} {t.dtype} {tuple(t.shape)} {checksum(t)};".encode())
     key = h.hexdigest()
@@ -431,23 +411,21 @@ def release_all():
 
 
 def _fit(model: VaeModel, top: int, need_for, engines: bool, load) -> tuple:
-    # The largest batch up to `top` that fits. Weighed once, then again after load() brings in the engines, whose memory
-    # is no longer free. Only a batch of 1 may evict a UNet engine: larger batches are barely faster.
+    # Largest batch up to `top` that fits; only batch 1 may evict a UNet engine.
     model.beside = not engines
     model.release()
+    room_for = lambda n: common.padded(need_for(n)[0])
 
-    def room_for(n):
-        return common.padded(need_for(n)[0])
-
-    for loaded in (False, True):
+    def best_batch():
         can = model.obtainable(engines, trim=False)
         beside = can if not engines else model.obtainable(engines=False, trim=False)
-        n = next((n for n in range(top, 0, -1) if room_for(n) <= beside), 0) or (1 if room_for(1) <= can else 0)
+        return next((n for n in range(top, 0, -1) if room_for(n) <= beside), 0) or (1 if room_for(1) <= can else 0), can
+
+    for loaded in (False, True):
+        n, can = best_batch()
         if n < top and common.pooled():
             common.trim()
-            can = model.obtainable(engines, trim=False)
-            beside = can if not engines else model.obtainable(engines=False, trim=False)
-            n = next((n for n in range(top, 0, -1) if room_for(n) <= beside), 0) or (1 if room_for(1) <= can else 0)
+            n, can = best_batch()
         if not n:
             return 0, *need_for(1), can
         if not loaded:
@@ -466,8 +444,6 @@ _NO_ROOM = object()
 
 
 def _settled(planner, h: int, w: int, budget, ram: bool = True):
-    # Planning loads engines (to ask TensorRT for activation sizes), and running a plan loads more, both shrinking the
-    # budget. So: plan, load what the plan uses, and replan until a plan needs no new engines and the budget held.
     for _ in range(PLANNINGS):
         room = budget()
         plan = planner.plan(h, w, room, ram=ram)
@@ -509,8 +485,7 @@ def _plan_strips(model: VaeModel, planner, h: int, w: int, beside: int, engines:
 
 
 class _Peak:
-    # Peak allocation above the starting point within a block (TensorRT's allocations included, through gpu.py).
-    # Nested blocks reset PyTorch's peak counter, so the outer block carries what it saw before.
+    # Peak allocation above start within a block; nested blocks carry outer peaks across reset_peak_memory_stats().
     carried = 0
 
     def __init__(self, device=None):
@@ -535,20 +510,6 @@ def _counted(held: int, need: int) -> str:
     return f"Used {common.gib(held)} of VRAM ({common.gib(need)} estimated)"
 
 
-def _passed(need: int, can: int) -> str:
-    return f" (whole would need {common.gib(need)}, and at most {common.gib(can)} can be freed)"
-
-
-def _did(side: _Side) -> str:
-    said = side.report()
-    return f"; {said}" if said else ""
-
-
-def _own(model: VaeModel) -> list:
-    mm = common.mm()
-    return [lm for lm in mm.current_loaded_models if lm.model is model]
-
-
 _copy_streams = {}
 
 
@@ -562,12 +523,25 @@ def _whole_label(record: Record) -> str:
     return label(record.meta["dtype"]) + (f" scaled by 2^-{record.whole_exponent}" if record.whole_exponent else "")
 
 
-def _in_strips(record: Record, side: _Side) -> str:
-    return label(dtype_name(record.strips_dtype)) + (f" scaled by 2^-{side.exponent}" if record.scaled else "")
+def _scale_in(t, device, dtype, wscale: float):
+    return (t.to(device=device, dtype=torch.float32) * wscale).to(dtype) if wscale != 1.0 else t.to(device=device, dtype=dtype)
 
 
-def _beside(engines: bool) -> str:
-    return "with any UNet engine evicted" if engines else "beside any UNet engine"
+def _put_batch(buf, out, start: int, n: int, b: int, device):
+    if buf is None:
+        buf = torch.empty((b,) + tuple(out.shape[1:]), device=device)
+    buf[start:start + n] = out
+    return buf
+
+
+def _ensure_room(model: VaeModel, i: int, need: int, *, release: bool = False) -> bool:
+    if i == 0:
+        return not (model.make_room(need) < need and model.beside)
+    if release:
+        model.release()
+    if common.pooled() and common.free(model.load_device, trim=False) < need:
+        common.trim()
+    return True
 
 
 def _outgrew(side: _Side, what: str) -> bool:
@@ -579,6 +553,28 @@ def _outgrew(side: _Side, what: str) -> bool:
     _exponents[side.key] = exponent + EXPONENT_STEP
     logger.info(f"This VAE's {what} overflowed FP16 in strips scaled by 2^-{exponent}, so it's scaled by 2^-{exponent + EXPONENT_STEP} from now on.")
     return True
+
+
+def _find_strips(vae, record: Record, encoding: bool, c: int, h: int, w: int):
+    have = record.encoder_strips if encoding else record.strips
+    if not have:
+        return None
+    cfg = record.encoder["config"] if encoding else record.meta["config"]
+    with contextlib.suppress(ValueError, KeyError, AttributeError, StopIteration):
+        cand = strips.stages(vae.first_stage_model, cfg["padding"], encoding=encoding)
+        covers = record.encoder_strips_cover(cand, h, w) if encoding else record.strips_cover(cand, c, h, w)
+        if not strips.supported(cand) and covers:
+            return cand
+    return None
+
+
+def _start(vae, record: Record, encoding: bool, size: tuple, whole: bool, found, data):
+    model = model_for(record)
+    whole = whole and (encoding, *size) not in model.failed
+    if not whole and found is None:
+        return None
+    side = model.encoder if encoding else model.decoder
+    return _run_with_retries(model, side, vae, _key(vae, encoder=encoding), size, whole, found, lambda w_, f_, a_: _dispatch(model, vae, encoding, data, w_, f_, a_))
 
 
 def decode(vae, samples_in):
@@ -595,35 +591,42 @@ def decode(vae, samples_in):
             _told.add(arch.id)
             logger.info("There are no engines for this VAE yet, so it runs on PyTorch. Building in the TensorRT tab adds them.")
         return None
-    b, c, h, w = samples_in.shape
-    found = None
-    if record.strips:
-        try:
-            found = strips.stages(vae.first_stage_model, record.meta["config"]["padding"])
-            if strips.supported(found) or not record.strips_cover(found, c, h, w):
-                found = None
-        except (ValueError, KeyError, AttributeError, StopIteration):
-            found = None
-    whole = record.covers(b, c, h, w)
+    _, c, h, w = samples_in.shape
+    found, whole = _find_strips(vae, record, False, c, h, w), record.covers(c, h, w)
     if not whole and found is None:
         return None
-    wanted = (engine_dtype(vae), strip_dtype(vae))
-    want_exp = EXPONENT if scaled(wanted[0]) else 0
-    if (record.dtype, record.strips_dtype, record.whole_exponent) != (*wanted, want_exp) and record.base not in _told:
+    dtype = engine_dtype(vae)
+    if not record.matches_dtype(dtype) and record.base not in _told:
         _told.add(record.base)
         logger.info(
             f"The VAE engines were built in {precisions(record.dtype, record.strips_dtype)}, and would now be built in "
-            f"{precisions(*wanted)}. Building again in the TensorRT tab matches them."
+            f"{label(dtype_name(dtype))}. Building again in the TensorRT tab matches them."
         )
-    model = model_for(record)
-    whole = whole and (False, h, w) not in model.failed
+    return _start(vae, record, False, (h, w), whole, found, samples_in)
+
+
+def encode(vae, pixel_samples):
+    from . import arch as arch_mod
+
+    if unsupported(vae) or pixel_samples.ndim != 4 or encoder_unsupported(vae):
+        return None
+    arch = arch_mod.detect()
+    record = record_for(arch.id, vae) if arch is not None else None
+    if record is None or record.encoder is None:
+        return None
+    pixels = compat.vae_crop_pixels(vae, pixel_samples).movedim(-1, 1)
+    _, c, h, w = pixels.shape
+    if not record.has_encoder(digest(vae, encoding=True), c):
+        return None
+    found, whole = _find_strips(vae, record, True, c, h, w), record.encodes(h, w)
     if not whole and found is None:
         return None
-    side = model.decoder
-    return _run_with_retries(model, side, vae, _key(vae), (h, w), whole, found, lambda w_, f_, a_: _decode(model, vae, samples_in, w_, f_, a_))
+    return _start(vae, record, True, (h // 8, w // 8), whole, found, pixels)
 
 
 def _run_with_retries(model: VaeModel, side: _Side, vae, key: str, size: tuple, whole: bool, found, fn):
+    from .engine import profile_report
+
     decoding = side is model.decoder
     noun, role, verb = ("decode", "decoder", "decoding") if decoding else ("encode", "encoder", "encoding")
     model.vae, side.key = vae, key
@@ -662,33 +665,26 @@ def _run_with_retries(model: VaeModel, side: _Side, vae, key: str, size: tuple, 
                 again = False
     finally:
         model.release()
-        model.vae, model.using, model.beside = None, set(), False  # don't keep the VAE alive
-        _profiled(f"VAE {noun}")
+        model.vae, model.using, model.beside = None, set(), False  # don't keep VAE alive
+        profile_report(f"VAE {noun}")
 
 
-def _ran_out(model: VaeModel, error) -> str:
-    # A run can run out of VRAM even though room was made: memory PyTorch freed isn't always reusable for the next
-    # request (with --cuda-malloc it stays in the driver's pool, fragmented). Frees everything and lets the caller retry.
-    inner = error.__context__ if error.__context__ is not None and error.__context__.__traceback__ is not None else error
-    frames = traceback.extract_tb(inner.__traceback__) if inner.__traceback__ is not None else ()
-    said = f"in {frames[-1].name}, {os.path.basename(frames[-1].filename)}:{frames[-1].lineno}" if frames else str(error)
-    stack, seen = [error], set()
-    while stack:
-        cur = stack.pop()
-        if id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        for linked in (cur.__cause__, cur.__context__):
-            if linked is not None:
-                stack.append(linked)
-        cur.__traceback__ = cur.__cause__ = cur.__context__ = None
-    with contextlib.suppress(Exception):
-        said += f"; {common.gib(torch.cuda.mem_get_info(model.load_device)[0])} was free"
+def _clear_vram(model: VaeModel):
     model.release()
     gc.collect()
     with contextlib.suppress(Exception):
         torch.cuda.synchronize(model.load_device)
         torch.cuda.empty_cache()
+
+
+def _ran_out(model: VaeModel, error) -> str:
+    inner = error.__context__ if error.__context__ is not None and error.__context__.__traceback__ is not None else error
+    frames = traceback.extract_tb(inner.__traceback__) if inner.__traceback__ is not None else ()
+    said = f"in {frames[-1].name}, {os.path.basename(frames[-1].filename)}:{frames[-1].lineno}" if frames else str(error)
+    common.clear_traceback(error)
+    with contextlib.suppress(Exception):
+        said += f"; {common.gib(torch.cuda.mem_get_info(model.load_device)[0])} was free"
+    _clear_vram(model)
     return said
 
 
@@ -696,162 +692,134 @@ def _make_way(model: VaeModel):
     with contextlib.suppress(Exception):
         model.decoder.drop()
         model.encoder.drop()
-        model.release()
-        gc.collect()
-        torch.cuda.synchronize(model.load_device)
-        torch.cuda.empty_cache()
+        _clear_vram(model)
 
 
-def _profiled(where: str):
-    from .engine import profile_report
+def _reraise_oom(e):
+    if isinstance(e, torch.cuda.OutOfMemoryError):
+        raise e
+    raise torch.cuda.OutOfMemoryError(str(e)) from None
 
-    profile_report(where)
 
-
-def _decode(model: VaeModel, vae, samples_in, whole: bool, found, retry_whole: bool = True):
+def _dispatch(model: VaeModel, vae, encoding: bool, data, whole: bool, found, retry_whole: bool = True):
     from . import engine as engine_mod
 
-    b, _, h, w = samples_in.shape
-    side, record = model.decoder, model.record
-    images = f"{b} image{'' if b == 1 else 's'} of {w * 8}x{h * 8}"
+    b, _, h, w = data.shape
+    record = model.record
     common.register(model)
-    out_gpu = torch.device(vae.output_device).type == "cuda"
-    held_out = b * record.meta["config"]["out_ch"] * 64 * h * w * 4 if out_gpu else 0  # FP32 images: 64 pixels per latent pixel
+    if encoding:
+        side, verb, past = model.encoder, "encode", "Encoded"
+        whole_parts, strip_parts, max_b = ENCODER, (ENCODE_POST,), record.encode_batch
+        size_str, fail_hw = f"{w}x{h}", (h // 8, w // 8)
+        pixels_gpu = data.is_cuda
+        need_for = lambda n: model.need_encode(n, h, w, pixels_gpu)
+        run_strips = lambda eng: _encode_strips(model, vae, data, eng)
+        passed = "" if whole else " (larger than the engines take whole)"
+    else:
+        side, verb, past = model.decoder, "decode", "Decoded"
+        whole_parts, strip_parts, max_b = (PRE, POST), (PRE,), record.max_batch
+        size_str, fail_hw = f"{w * 8}x{h * 8}", (h, w)
+        out_gpu = torch.device(vae.output_device).type == "cuda"
+        held_out = b * record.meta["config"]["out_ch"] * 64 * h * w * 4 if out_gpu else 0
 
-    def need_for(n):
-        need, act = model.need(n, h, w, out_gpu)
-        return need + held_out, act
+        def need_for(n):
+            need, act = model.need(n, h, w, out_gpu)
+            return need + held_out, act
 
-    passed, beside_oom = "", False
+        run_strips = lambda eng: _run_strips(model, vae, data, out_gpu, eng)
+        passed = ""
+
+    images = f"{b} image{'' if b == 1 else 's'} of {size_str}"
+    beside_oom = False
+
+    def handle_whole_oom(e, engines: bool):
+        nonlocal whole, passed, beside_oom
+        if not engines:
+            beside_oom = True
+            _ran_out(model, e)
+            if not retry_whole and found is not None:
+                whole, passed = False, " (whole ran out of VRAM)"
+            else:
+                passed = " (ran out of VRAM beside the UNet engine)"
+        elif not retry_whole and found is not None:
+            _ran_out(model, e)
+            whole, passed = False, " (whole ran out of VRAM)"
+        else:
+            _reraise_oom(e)
+
     for engines in (False, True):
+        beside_txt = "with any UNet engine evicted" if engines else "beside any UNet engine"
         model.beside = not engines
         if engines and beside_oom:
-            model.use(side, (PRE, POST) if whole else (PRE,), strips=not whole, load=False)
+            model.use(side, whole_parts if whole else strip_parts, strips=not whole, load=False)
             model.free_all()
         if whole:
-            model.use(side, (PRE, POST), load=False)
+            model.use(side, whole_parts, load=False)
             engine_mod.LOGGER.clear()
             failures = model.failures()
             try:
-                n, need, act, can = _fit(model, min(b, record.max_batch), need_for, engines, lambda: model.use(side, (PRE, POST)))
+                n, need, act, can = _fit(model, min(b, max_b), need_for, engines, lambda: model.use(side, whole_parts))
             except _BesideNoRoom:
-                beside_oom = True
-                n, passed = 0, " (the VAE engines didn't fit beside the UNet engine)"
-            except torch.cuda.OutOfMemoryError as e:
-                if not engines:
-                    beside_oom = True
-                    _ran_out(model, e)
-                    if not retry_whole and found is not None:
-                        whole, n, passed = False, 0, " (whole ran out of VRAM)"
-                    else:
-                        n, passed = 0, " (ran out of VRAM beside the UNet engine)"
-                elif not retry_whole and found is not None:
-                    _ran_out(model, e)
-                    whole, n, passed = False, 0, " (whole ran out of VRAM)"
-                else:
+                beside_oom, n, passed = True, 0, " (the VAE engines didn't fit beside the UNet engine)"
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+                if not _is_oom(e, model.failures() != failures):
                     raise
-            except RuntimeError as e:
-                if model.failures() != failures or engine_mod.LOGGER.out_of_memory:
-                    if not engines:
-                        beside_oom = True
-                        _ran_out(model, e)
-                        if not retry_whole and found is not None:
-                            whole, n, passed = False, 0, " (whole ran out of VRAM)"
-                        else:
-                            n, passed = 0, " (ran out of VRAM beside the UNet engine)"
-                    elif not retry_whole and found is not None:
-                        _ran_out(model, e)
-                        whole, n, passed = False, 0, " (whole ran out of VRAM)"
-                    else:
-                        raise torch.cuda.OutOfMemoryError(str(e)) from None
-                else:
-                    raise
+                n = 0
+                handle_whole_oom(e, engines)
             else:
                 if not n:
-                    passed = _passed(need, can)
+                    passed = f" (whole would need {common.gib(need)}, and at most {common.gib(can)} can be freed)"
             if n:
                 start = time.time()
                 engine_mod.LOGGER.clear()
                 failures = model.failures()
                 try:
                     with _Peak() as peak:
-                        pixels = _run(model, vae, samples_in, n)
-                except torch.cuda.OutOfMemoryError as e:
-                    if not engines:
-                        beside_oom = True
-                        _ran_out(model, e)
-                        if not retry_whole and found is not None:
-                            whole, passed = False, " (whole ran out of VRAM)"
-                        else:
-                            passed = " (ran out of VRAM beside the UNet engine)"
-                    elif not retry_whole and found is not None:
-                        _ran_out(model, e)
-                        whole, passed = False, " (whole ran out of VRAM)"
+                        out = _run_whole(model, vae, encoding, data, n)
+                except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+                    if _is_oom(e, model.failures() != failures):
+                        handle_whole_oom(e, engines)
                     else:
-                        raise
-                except RuntimeError as e:
-                    if model.failures() != failures or engine_mod.LOGGER.out_of_memory:
-                        if not engines:
-                            beside_oom = True
-                            _ran_out(model, e)
-                            if not retry_whole and found is not None:
-                                whole, passed = False, " (whole ran out of VRAM)"
-                            else:
-                                passed = " (ran out of VRAM beside the UNet engine)"
-                        elif not retry_whole and found is not None:
-                            _ran_out(model, e)
-                            whole, passed = False, " (whole ran out of VRAM)"
-                        else:
-                            raise torch.cuda.OutOfMemoryError(str(e)) from None
-                    else:
-                        whole, passed = False, _whole_failed(model, False, h, w, f"decode {w * 8}x{h * 8}", e, found is not None)
+                        whole, passed = False, _whole_failed(model, encoding, *fail_hw, f"{verb} {size_str}", e, found is not None)
                 else:
-                    if pixels is not None:
+                    if out is not None:
                         at_once = f", {n} at a time" if n < b else ""
+                        did = f"; {said}" if (said := side.report()) else ""
                         logger.info(
-                            f"Decoded {images} on the VAE engines in {time.time() - start:.2f}s: whole{at_once}, in {_whole_label(record)}, "
-                            f"{_beside(engines)}. {_counted(peak.held + act, need)}{_did(side)}."
+                            f"{past} {images} on the VAE engines in {time.time() - start:.2f}s: whole{at_once}, in {_whole_label(record)}, "
+                            f"{beside_txt}. {_counted(peak.held + act, need)}{did}."
                         )
-                    return pixels
+                    return out
         if found is not None:
-            model.beside = not engines
-            model.use(side, (PRE,), strips=True, load=False)
+            model.use(side, strip_parts, strips=True, load=False)
             model.release()
             start = time.time()
             engine_mod.LOGGER.clear()
             failures = model.failures()
             try:
-                result = _run_strips(model, vae, samples_in, found, out_gpu, engines)
+                result = run_strips(engines)
             except _BesideNoRoom:
-                beside_oom = True
-                result = _NO_ROOM
-            except torch.cuda.OutOfMemoryError as e:
+                beside_oom, result = True, _NO_ROOM
+            except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
+                if not _is_oom(e, model.failures() != failures):
+                    raise
                 if not engines:
-                    beside_oom = True
+                    beside_oom, result = True, _NO_ROOM
                     _ran_out(model, e)
-                    result = _NO_ROOM
                 else:
-                    raise
-            except RuntimeError as e:
-                if model.failures() != failures or engine_mod.LOGGER.out_of_memory:
-                    if not engines:
-                        beside_oom = True
-                        _ran_out(model, e)
-                        result = _NO_ROOM
-                    else:
-                        raise torch.cuda.OutOfMemoryError(str(e)) from None
-                else:
-                    raise
+                    _reraise_oom(e)
             if result is not _NO_ROOM:
-                pixels, report = result
-                if pixels is not None:
+                out, report = result
+                if out is not None:
+                    strip_lbl = label(dtype_name(record.strips_dtype)) + (f" scaled by 2^-{side.exponent}" if record.scaled else "")
+                    did = f"; {said}" if (said := side.report()) else ""
                     logger.info(
-                        f"Decoded {images} on the VAE engines in {time.time() - start:.2f}s: in strips, in {_in_strips(record, side)}, "
-                        f"{_beside(engines)}{passed}. {report}{_did(side)}."
+                        f"{past} {images} on the VAE engines in {time.time() - start:.2f}s: in strips, in {strip_lbl}, "
+                        f"{beside_txt}{passed}. {report}{did}."
                     )
-                return pixels
-    if (False, h, w) not in model.failed:
-        logger.warning(f"There's too little VRAM to decode {w * 8}x{h * 8} on the VAE engines{passed or ' (not even in strips)'}, so it runs on PyTorch.")
+                return out
+    if (encoding, *fail_hw) not in model.failed:
+        logger.warning(f"There's too little VRAM to {verb} {size_str} on the VAE engines{passed or ' (not even in strips)'}, so it runs on PyTorch.")
     return None
 
 
@@ -876,24 +844,20 @@ def _get_triton_softmax():
 
         @triton.jit
         def _softmax_1pass(X, stride_b, stride_row, N, scale, BLOCK_N: tl.constexpr):
-            row = tl.program_id(0).to(tl.int64)
-            batch = tl.program_id(1).to(tl.int64)
+            row, batch = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
             base = X + batch * stride_b + row * stride_row
             cols = tl.arange(0, BLOCK_N)
             mask = cols < N
             x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale
             m = tl.max(x, 0)
             p = tl.where(mask, tl.math.exp2((x - m) * 1.4426950408889634), 0.0)
-            p = p / tl.sum(p, 0)
-            tl.store(base + cols, p, mask=mask)
+            tl.store(base + cols, p / tl.sum(p, 0), mask=mask)
 
         @triton.jit
         def _softmax_2pass(X, stride_b, stride_row, N, scale, BLOCK_N: tl.constexpr):
-            row = tl.program_id(0).to(tl.int64)
-            batch = tl.program_id(1).to(tl.int64)
+            row, batch = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
             base = X + batch * stride_b + row * stride_row
-            m = -float("inf")
-            l = 0.0
+            m, l = -float("inf"), 0.0
             for off in range(0, N, BLOCK_N):
                 cols = off + tl.arange(0, BLOCK_N)
                 mask = cols < N
@@ -907,8 +871,7 @@ def _get_triton_softmax():
                 cols = off + tl.arange(0, BLOCK_N)
                 mask = cols < N
                 x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale
-                p = tl.math.exp2((x - m) * 1.4426950408889634) * inv_l
-                tl.store(base + cols, p, mask=mask)
+                tl.store(base + cols, tl.math.exp2((x - m) * 1.4426950408889634) * inv_l, mask=mask)
 
         _triton_softmax = (triton, _softmax_1pass, _softmax_2pass)
         return _triton_softmax
@@ -919,31 +882,49 @@ def _get_triton_softmax():
 
 def _bmm_attention(q, k, v):
     global _triton_softmax
-    # Head dim 512 exceeds FlashAttention/cuDNN limits (256), so PyTorch SDPA falls back to CUTLASS efficient
-    # attention. Chunked cuBLAS bmm with in-place Triton row-softmax eliminates the separate probs buffer (2-3x less
-    # peak VRAM) and runs faster across 1024^2..2048^2; pure PyTorch bmm+softmax serves as zero-dependency fallback.
+    # Head dim 512 exceeds FlashAttention/cuDNN limits (256); chunked cuBLAS bmm + in-place Triton softmax avoids
+    # a separate probs buffer (2-3x less peak VRAM), with pure PyTorch bmm+softmax fallback.
     b, c, h, w = q.shape
-    n = h * w
-    scale = c ** -0.5
+    n, scale = h * w, c ** -0.5
     budget = 256 << 20
     with contextlib.suppress(Exception):
         free_b = common._free_now(q.device, trim_cache=False) - common.reserve()
         budget = min(budget, max(16 << 20, free_b // 3))
     out = torch.empty((b, c, n), device=q.device, dtype=q.dtype)
-    k_mat = k.reshape(b, c, n)
-    v_mat = v.reshape(b, c, n)
+    k_mat, v_mat = k.reshape(b, c, n), v.reshape(b, c, n)
+
+    def run_chunked(mult: int, q_mat, step_fn, *, on_error=None):
+        raw_q = budget // max(1, mult * b * n * q.element_size())
+        q_chunk = min(1024, n, (raw_q // 64 * 64) if raw_q >= 64 else max(1, raw_q))
+        tries = list(dict.fromkeys(min(q_chunk, x) for x in (q_chunk, 256, 64, 16, 4, 1)))
+        for idx, qc in enumerate(tries):
+            scores_buf = s = None
+            try:
+                scores_buf = torch.empty((b, qc, n), device=q.device, dtype=q.dtype)
+                for i in range(0, n, qc):
+                    j = min(i + qc, n)
+                    s = scores_buf[:, :j - i]
+                    torch.bmm(q_mat[:, i:j], k_mat, out=s)
+                    step_fn(s, out[:, :, i:j])
+                return out.reshape(b, c, h, w)
+            except torch.cuda.OutOfMemoryError as e:
+                scores_buf = s = None
+                if idx == len(tries) - 1:
+                    raise
+                common.clear_traceback(e)
+                torch.cuda.empty_cache()
+            except Exception as e:
+                scores_buf = s = None
+                if on_error is None:
+                    raise
+                on_error(e)
+                return None
 
     q_prescaled = False
     kernels = _get_triton_softmax()
     if kernels is not None:
         triton_mod, k1, k2 = kernels
-        # In-place Triton softmax needs only scores_buf (1x temp buffer instead of 2x).
-        per_q = max(1, b * n * q.element_size())
-        raw_q = budget // per_q
-        q_chunk = min(1024, n, (raw_q // 64 * 64) if raw_q >= 64 else max(1, raw_q))
-        tries = list(dict.fromkeys(min(q_chunk, x) for x in (q_chunk, 256, 64, 16, 4, 1)))
-        # BF16 has FP32 exponent range so q @ k never overflows and scale fuses into Triton (saving a full pass over q);
-        # FP16 pre-scales q in-place before bmm so q @ k stays safely in FP16 range with zero extra VRAM.
+        # BF16 has FP32 exponent range so scale fuses into Triton; FP16 pre-scales q in-place before bmm.
         if q.dtype == torch.bfloat16:
             q_mat, k_scale = q.reshape(b, c, n).transpose(1, 2), scale
         else:
@@ -952,62 +933,27 @@ def _bmm_attention(q, k, v):
             q_mat, k_scale = q.reshape(b, c, n).transpose(1, 2), 1.0
         one_pass_bn = max(16, triton_mod.next_power_of_2(n)) if n <= 16384 else 0
         one_pass_nw = 16 if one_pass_bn >= 16384 else (8 if one_pass_bn >= 4096 else 4)
-        triton_failed = False
-        with common.on_device(q.device):
-            for idx, qc in enumerate(tries):
-                scores_buf = s = None
-                try:
-                    scores_buf = torch.empty((b, qc, n), device=q.device, dtype=q.dtype)
-                    for i in range(0, n, qc):
-                        j = min(i + qc, n)
-                        rows = j - i
-                        s = scores_buf[:, :rows]
-                        torch.bmm(q_mat[:, i:j], k_mat, out=s)
-                        if one_pass_bn:
-                            k1[(rows, b)](s, s.stride(0), s.stride(1), n, k_scale, BLOCK_N=one_pass_bn, num_warps=one_pass_nw)
-                        else:
-                            k2[(rows, b)](s, s.stride(0), s.stride(1), n, k_scale, BLOCK_N=16384, num_warps=8)
-                        torch.bmm(v_mat, s.transpose(1, 2), out=out[:, :, i:j])
-                    scores_buf = s = None
-                    return out.reshape(b, c, h, w)
-                except torch.cuda.OutOfMemoryError:
-                    scores_buf = s = None
-                    if idx == len(tries) - 1:
-                        raise
-                    torch.cuda.empty_cache()
-                except Exception as e:
-                    scores_buf = s = None
-                    _triton_softmax = False
-                    triton_failed = True
-                    logger.debug(f"Triton VAE attention softmax unavailable ({e}); falling back to PyTorch.")
-                    break
-        if not triton_failed:
-            return out.reshape(b, c, h, w)
 
-    # Pure PyTorch fallback: scores_buf and softmax's probs coexist per chunk (2 * b * q_chunk * n * item).
-    per_q = max(1, 2 * b * n * q.element_size())
-    raw_q = budget // per_q
-    q_chunk = min(1024, n, (raw_q // 64 * 64) if raw_q >= 64 else max(1, raw_q))
+        def triton_step(s, dst):
+            rows = s.shape[1]
+            if one_pass_bn:
+                k1[(rows, b)](s, s.stride(0), s.stride(1), n, k_scale, BLOCK_N=one_pass_bn, num_warps=one_pass_nw)
+            else:
+                k2[(rows, b)](s, s.stride(0), s.stride(1), n, k_scale, BLOCK_N=16384, num_warps=8)
+            torch.bmm(v_mat, s.transpose(1, 2), out=dst)
+
+        def triton_failed(e):
+            global _triton_softmax
+            _triton_softmax = False
+            logger.debug(f"Triton VAE attention softmax unavailable ({e}); falling back to PyTorch.")
+
+        with common.on_device(q.device):
+            res = run_chunked(1, q_mat, triton_step, on_error=triton_failed)
+        if res is not None:
+            return res
+
     q_scaled = (q if q_prescaled else q.mul_(scale)).reshape(b, c, n).transpose(1, 2)
-    tries = list(dict.fromkeys(min(q_chunk, x) for x in (q_chunk, 256, 64, 16, 4, 1)))
-    for idx, qc in enumerate(tries):
-        scores_buf = s = probs = None
-        try:
-            scores_buf = torch.empty((b, qc, n), device=q.device, dtype=q.dtype)
-            for i in range(0, n, qc):
-                j = min(i + qc, n)
-                s = scores_buf[:, :j - i]
-                torch.bmm(q_scaled[:, i:j], k_mat, out=s)
-                probs = s.softmax(dim=-1)
-                torch.bmm(v_mat, probs.transpose(1, 2), out=out[:, :, i:j])
-                probs = None
-            scores_buf = s = None
-            return out.reshape(b, c, h, w)
-        except torch.cuda.OutOfMemoryError:
-            scores_buf = s = probs = None
-            if idx == len(tries) - 1:
-                raise
-            torch.cuda.empty_cache()
+    return run_chunked(2, q_scaled, lambda s, dst: torch.bmm(v_mat, s.softmax(dim=-1).transpose(1, 2), out=dst))
 
 
 def _attention(model: VaeModel, vae, q, k, v, encoding: bool = False):
@@ -1017,10 +963,7 @@ def _attention(model: VaeModel, vae, q, k, v, encoding: bool = False):
         and q.ndim == 4 and q.shape == k.shape == v.shape and q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
     )
     with _Peak() as peak:
-        if use_bmm:
-            out = _bmm_attention(q, k, v)
-        else:
-            out = compat.vae_attention(vae.first_stage_model, encoding)(q, k, v)
+        out = _bmm_attention(q, k, v) if use_bmm else compat.vae_attention(vae.first_stage_model, encoding)(q, k, v)
     work = max(0, peak.held - out.numel() * out.element_size())
     if work > model.attention.get(key, 0):
         model.attention[key] = work
@@ -1030,53 +973,58 @@ def _attention(model: VaeModel, vae, q, k, v, encoding: bool = False):
 
 def _finish_output(vae, image, device):
     out_dev = torch.device(vae.output_device)
-    if out_dev.type == "cuda":
-        return vae.process_output(image.to(device=out_dev, dtype=torch.float32, copy=image.device == out_dev and image.dtype == torch.float32))
-    if image.is_cuda and image.dtype != torch.float32:
-        # image.float(), process_output intermediate, and clamped output can coexist (~3x FP32 image bytes).
-        need = image.numel() * 12 + (128 << 20)
+    if out_dev.type != "cuda" and image.is_cuda and image.dtype != torch.float32:
+        need = image.numel() * 12 + (128 << 20)  # image.float() + process_output intermediate + clamped output (~3x FP32)
         if common._free_now(device, trim_cache=False) - common.reserve() >= need:
-            try:
+            with contextlib.suppress(torch.cuda.OutOfMemoryError):
                 return vae.process_output(image.float()).to(out_dev)
-            except torch.cuda.OutOfMemoryError:
-                pass
     return vae.process_output(image.to(device=out_dev, dtype=torch.float32, copy=image.device == out_dev and image.dtype == torch.float32))
 
 
-def _run(model: VaeModel, vae, samples_in, n: int):
-    side, record = model.decoder, model.record
+def _run_whole(model: VaeModel, vae, encoding: bool, data, n: int):
+    side, record = (model.encoder, model.record) if encoding else (model.decoder, model.record)
     dtype, device, wscale = record.dtype, model.load_device, record.whole_scale
     stream = torch.cuda.current_stream(device).cuda_stream
-    pre, post = side.engine(PRE), side.engine(POST)
-    b = samples_in.shape[0]
-    pixels = None
+    pre_part, post_part, in_name, out_name = (ENCODE_PRE, ENCODE_POST, "image", "moments") if encoding else (PRE, POST, "latent", "image")
+    pre, post = side.engine(pre_part), side.engine(post_part)
+    b, buf = data.shape[0], None
     for start in range(0, b, n):
-        z = compat.vae_to_latent(vae, samples_in[start:start + n])
-        z = (z.to(device=device, dtype=torch.float32) * wscale).to(dtype) if wscale != 1.0 else z.to(device=device, dtype=dtype)
-        mid = pre.infer({"latent": z}, 0, stream)
-        del z
-        h = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"))
+        chunk = data[start:start + n]
+        inp = _scale_in(vae.process_input(chunk) if encoding else compat.vae_to_latent(vae, chunk), device, dtype, wscale)
+        mid = pre.infer({in_name: inp}, 0, stream)
+        del inp
+        h = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"), encoding=encoding)
         if wscale != 1.0:
             h = (h.float() * wscale).to(dtype)
-        image = post.infer({"x": mid.pop("x"), "attention": h}, 0, stream)["image"]
-        del h
-        if not torch.isfinite(image).all():
+        raw = post.infer({"x": mid.pop("x"), "attention": h}, 0, stream)[out_name]
+        del h, mid
+        if not torch.isfinite(raw).all():
             if record.whole_exponent:
                 raise _WholeOverflow()
-            notify(f"The VAE decoder engines produced NaN/Inf values in {label(record.meta['dtype'])}, so this decode runs on PyTorch.")
+            role, noun = ("encoder", "encode") if encoding else ("decoder", "decode")
+            notify(f"The VAE {role} engines produced NaN/Inf values in {label(record.meta['dtype'])}, so this {noun} runs on PyTorch.")
             return None
-        out = _finish_output(vae, image, device)
-        del image
+        out = (
+            compat.vae_from_latent(vae, compat.vae_regularize(vae.first_stage_model, raw).to(vae.output_device).float())
+            if encoding else _finish_output(vae, raw, device)
+        )
+        del raw
         if start == 0 and n >= b:
-            return out.movedim(1, -1)
-        if pixels is None:
-            pixels = torch.empty((b,) + tuple(out.shape[1:]), device=vae.output_device)
-        pixels[start:start + n] = out
+            return out if encoding else out.movedim(1, -1)
+        buf = _put_batch(buf, out, start, n, b, vae.output_device)
         del out
-    return pixels.movedim(1, -1)
+    return buf if encoding else buf.movedim(1, -1)
 
 
-def _run_strips(model: VaeModel, vae, samples_in, found: list, out_gpu: bool, engines: bool):
+def _plan_or_trim(model: VaeModel, planner, plan, h: int, w: int, beside: int, engines: bool):
+    if plan is None:
+        return _plan_strips(model, planner, h, w, beside, engines)
+    if common.pooled() and common.free(model.load_device, trim=False) < common.padded(plan.vram + beside):
+        common.trim()
+    return plan
+
+
+def _run_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engines: bool):
     model.beside = not engines
     side, record = model.decoder, model.record
     dtype, sdtype, device, wscale = record.dtype, record.strips_dtype, model.load_device, record.whole_scale
@@ -1085,25 +1033,17 @@ def _run_strips(model: VaeModel, vae, samples_in, found: list, out_gpu: bool, en
     decoder = strips.Decode(vae.first_stage_model, cfg["padding"], side.runner_for, sdtype, device, _copy_stream(device), model.arena, side.activations, set(side.kinds), side.scale)
     b, _, h, w = samples_in.shape
     image = cfg["out_ch"] * 64 * h * w
-    # Not allocated yet at planning time: the image the strips output, plus (on GPU) its FP32 copy and the images so far
     beside = image * sdtype.itemsize + (image * 4 * (b + 1) if out_gpu else 0)
-    before = model.need(1, h, w, whole=False)[0]
-    held = 2 * cfg["mid_channels"] * h * w * dtype.itemsize  # alive while slab allocates, freed once copied in
-    before = common.padded(before)
+    before = common.padded(model.need(1, h, w, whole=False)[0])
+    held = 2 * cfg["mid_channels"] * h * w * dtype.itemsize
     if before > model.obtainable(engines, at_least=before) or _settled_lazy(model, decoder, h, w, beside + held, engines) is None:
         return _NO_ROOM
     pixels = plan = None
     report = ""
     for i in range(b):
-        if i == 0:
-            if model.make_room(before) < before and model.beside:
-                return _NO_ROOM
-        else:
-            model.release()
-            if common.pooled() and common.free(device, trim=False) < before:
-                common.trim()
-        z = compat.vae_to_latent(vae, samples_in[i:i + 1])
-        z = (z.to(device=device, dtype=torch.float32) * wscale).to(dtype) if wscale != 1.0 else z.to(device=device, dtype=dtype)
+        if not _ensure_room(model, i, before, release=True):
+            return _NO_ROOM
+        z = _scale_in(compat.vae_to_latent(vae, samples_in[i:i + 1]), device, dtype, wscale)
         mid = side.engine(PRE).infer({"latent": z}, 0, stream)
         del z
         x = mid.pop("x")
@@ -1113,14 +1053,11 @@ def _run_strips(model: VaeModel, vae, samples_in, found: list, out_gpu: bool, en
             notify(f"The VAE decoder's pre engine produced NaN/Inf values in {_whole_label(record)}, so this decode runs on PyTorch.")
             return None, ""
         model.release()
+        plan = _plan_or_trim(model, decoder, plan, h, w, beside, engines)
         if plan is None:
-            plan = _plan_strips(model, decoder, h, w, beside, engines)
-            if plan is None:
-                return _NO_ROOM
-        elif common.pooled() and common.free(device, trim=False) < common.padded(plan.vram + beside):
-            common.trim()
+            return _NO_ROOM
         x_factor = side.scale / wscale
-        if x_factor != 1.0:  # scaled in FP32, before the strips convert to FP16
+        if x_factor != 1.0:  # scale in FP32 before strips convert to FP16
             x = x.float() * x_factor
         if side.scale != 1.0:
             attended = attended.float() * side.scale
@@ -1139,213 +1076,23 @@ def _run_strips(model: VaeModel, vae, samples_in, found: list, out_gpu: bool, en
         del image_out
         if b == 1:
             return out.movedim(1, -1), report
-        if pixels is None:
-            pixels = torch.empty((b,) + tuple(out.shape[1:]), device=vae.output_device)
-        pixels[i:i + 1] = out
+        pixels = _put_batch(pixels, out, i, 1, b, vae.output_device)
         del out
     return pixels.movedim(1, -1), report
 
 
-def encode(vae, pixel_samples):
-    from . import arch as arch_mod
-
-    if unsupported(vae) or pixel_samples.ndim != 4 or encoder_unsupported(vae):
-        return None
-    arch = arch_mod.detect()
-    record = record_for(arch.id, vae) if arch is not None else None
-    if record is None or record.encoder is None:
-        return None
-    pixels = compat.vae_crop_pixels(vae, pixel_samples).movedim(-1, 1)
-    b, c, h, w = pixels.shape
-    if not record.has_encoder(encoder_digest(vae), c):
-        return None
-    found = None
-    if record.encoder_strips:
-        try:
-            found = strips.encoder_stages(vae.first_stage_model, record.encoder["config"]["padding"])
-            if strips.supported(found) or not record.encoder_strips_cover(found, h, w):
-                found = None
-        except (ValueError, KeyError, AttributeError, StopIteration):
-            found = None
-    whole = record.encodes(h, w)
-    if not whole and found is None:
-        return None
-    model = model_for(record)
-    whole = whole and (True, h // 8, w // 8) not in model.failed
-    if not whole and found is None:
-        return None
-    side = model.encoder
-    return _run_with_retries(model, side, vae, _key(vae, encoder=True), (h // 8, w // 8), whole, found, lambda w_, f_, a_: _encode(model, vae, pixels, w_, f_, a_))
-
-
-def _encode(model: VaeModel, vae, pixels, whole: bool, found, retry_whole: bool = True):
-    from . import engine as engine_mod
-
-    b, _, h, w = pixels.shape
-    side, record = model.encoder, model.record
-    images = f"{b} image{'' if b == 1 else 's'} of {w}x{h}"
-    common.register(model)
-    pixels_gpu = pixels.is_cuda
-    passed, beside_oom = "" if whole else " (larger than the engines take whole)", False
-    for engines in (False, True):
-        model.beside = not engines
-        if engines and beside_oom:
-            model.use(side, ENCODER if whole else (ENCODE_POST,), strips=not whole, load=False)
-            model.free_all()
-        if whole:
-            model.use(side, ENCODER, load=False)
-            engine_mod.LOGGER.clear()
-            failures = model.failures()
-            try:
-                n, need, act, can = _fit(model, min(b, record.encode_batch), lambda n: model.need_encode(n, h, w, pixels_gpu), engines, lambda: model.use(side, ENCODER))
-            except _BesideNoRoom:
-                beside_oom = True
-                n, passed = 0, " (the VAE engines didn't fit beside the UNet engine)"
-            except torch.cuda.OutOfMemoryError as e:
-                if not engines:
-                    beside_oom = True
-                    _ran_out(model, e)
-                    if not retry_whole and found is not None:
-                        whole, n, passed = False, 0, " (whole ran out of VRAM)"
-                    else:
-                        n, passed = 0, " (ran out of VRAM beside the UNet engine)"
-                elif not retry_whole and found is not None:
-                    _ran_out(model, e)
-                    whole, n, passed = False, 0, " (whole ran out of VRAM)"
-                else:
-                    raise
-            except RuntimeError as e:
-                if model.failures() != failures or engine_mod.LOGGER.out_of_memory:
-                    if not engines:
-                        beside_oom = True
-                        _ran_out(model, e)
-                        if not retry_whole and found is not None:
-                            whole, n, passed = False, 0, " (whole ran out of VRAM)"
-                        else:
-                            n, passed = 0, " (ran out of VRAM beside the UNet engine)"
-                    elif not retry_whole and found is not None:
-                        _ran_out(model, e)
-                        whole, n, passed = False, 0, " (whole ran out of VRAM)"
-                    else:
-                        raise torch.cuda.OutOfMemoryError(str(e)) from None
-                else:
-                    raise
-            else:
-                if not n:
-                    passed = _passed(need, can)
-            if n:
-                start = time.time()
-                samples = None
-                engine_mod.LOGGER.clear()
-                failures = model.failures()
-                try:
-                    with _Peak() as peak:
-                        for at in range(0, b, n):
-                            latent = _encode_images(model, vae, vae.process_input(pixels[at:at + n]))
-                            if latent is None:
-                                return None
-                            out = latent.to(vae.output_device).float()
-                            out = compat.vae_from_latent(vae, out)
-                            del latent
-                            if at == 0 and n >= b:
-                                samples = out
-                                break
-                            if samples is None:
-                                samples = torch.empty((b,) + tuple(out.shape[1:]), device=vae.output_device)
-                            samples[at:at + n] = out
-                            del out
-                except torch.cuda.OutOfMemoryError as e:
-                    if not engines:
-                        beside_oom = True
-                        _ran_out(model, e)
-                        if not retry_whole and found is not None:
-                            whole, passed = False, " (whole ran out of VRAM)"
-                        else:
-                            passed = " (ran out of VRAM beside the UNet engine)"
-                    elif not retry_whole and found is not None:
-                        _ran_out(model, e)
-                        whole, passed = False, " (whole ran out of VRAM)"
-                    else:
-                        raise
-                except RuntimeError as e:
-                    if model.failures() != failures or engine_mod.LOGGER.out_of_memory:
-                        if not engines:
-                            beside_oom = True
-                            _ran_out(model, e)
-                            if not retry_whole and found is not None:
-                                whole, passed = False, " (whole ran out of VRAM)"
-                            else:
-                                passed = " (ran out of VRAM beside the UNet engine)"
-                        elif not retry_whole and found is not None:
-                            _ran_out(model, e)
-                            whole, passed = False, " (whole ran out of VRAM)"
-                        else:
-                            raise torch.cuda.OutOfMemoryError(str(e)) from None
-                    else:
-                        whole, passed = False, _whole_failed(model, True, h // 8, w // 8, f"encode {w}x{h}", e, found is not None)
-                else:
-                    at_once = f", {n} at a time" if n < b else ""
-                    logger.info(
-                        f"Encoded {images} on the VAE engines in {time.time() - start:.2f}s: whole{at_once}, in {_whole_label(record)}, "
-                        f"{_beside(engines)}. {_counted(peak.held + act, need)}{_did(side)}."
-                    )
-                    return samples
-        if found is not None:
-            model.beside = not engines
-            model.use(side, (ENCODE_POST,), strips=True, load=False)
-            model.release()
-            start = time.time()
-            engine_mod.LOGGER.clear()
-            failures = model.failures()
-            try:
-                result = _encode_strips(model, vae, pixels, found, engines)
-            except _BesideNoRoom:
-                beside_oom = True
-                result = _NO_ROOM
-            except torch.cuda.OutOfMemoryError as e:
-                if not engines:
-                    beside_oom = True
-                    _ran_out(model, e)
-                    result = _NO_ROOM
-                else:
-                    raise
-            except RuntimeError as e:
-                if model.failures() != failures or engine_mod.LOGGER.out_of_memory:
-                    if not engines:
-                        beside_oom = True
-                        _ran_out(model, e)
-                        result = _NO_ROOM
-                    else:
-                        raise torch.cuda.OutOfMemoryError(str(e)) from None
-                else:
-                    raise
-            if result is not _NO_ROOM:
-                samples, report = result
-                if samples is not None:
-                    logger.info(
-                        f"Encoded {images} on the VAE engines in {time.time() - start:.2f}s: in strips, in {_in_strips(record, side)}, "
-                        f"{_beside(engines)}{passed}. {report}{_did(side)}."
-                    )
-                return samples
-    if (True, h // 8, w // 8) not in model.failed:
-        logger.warning(f"There's too little VRAM to encode {w}x{h} on the VAE engines{passed or ' (not even in strips)'}, so it runs on PyTorch.")
-    return None
-
-
-def _encode_strips(model: VaeModel, vae, pixels, found: list, engines: bool):
+def _encode_strips(model: VaeModel, vae, pixels, engines: bool):
     model.beside = not engines
     side, record, device = model.encoder, model.record, model.load_device
     dtype, sdtype, wscale = record.dtype, record.strips_dtype, record.whole_scale
     stream = torch.cuda.current_stream(device).cuda_stream
-    cfg = record.encoder["config"]
-    fsm = vae.first_stage_model
+    cfg, fsm = record.encoder["config"], vae.first_stage_model
     encoder = strips.Encode(fsm, cfg["padding"], side.runner_for, sdtype, device, _copy_stream(device), model.arena, side.activations, set(side.kinds), side.scale)
     b, c, h, w = pixels.shape
     mh, mw = h // 8, w // 8
     image_bytes = c * h * w * (4 + sdtype.itemsize)
     beside = cfg["mid_channels"] * mh * mw * sdtype.itemsize
-    after = model.need_after_strips(mh, mw)
-    image_room, after = common.padded(image_bytes), common.padded(after)
+    image_room, after = common.padded(image_bytes), common.padded(model.need_after_strips(mh, mw))
     can = model.obtainable(engines, at_least=max(image_room, after + beside))
     if max(image_room, after + beside) > can or _settled_lazy(model, encoder, mh, mw, beside + image_bytes, engines) is None:
         return _NO_ROOM
@@ -1355,20 +1102,12 @@ def _encode_strips(model: VaeModel, vae, pixels, found: list, engines: bool):
     samples = plan = None
     report = ""
     for i in range(b):
-        if i == 0:
-            if model.make_room(image_room) < image_room and model.beside:
-                return _NO_ROOM
-        else:
-            model.release()
-            if common.pooled() and common.free(device, trim=False) < image_room:
-                common.trim()
+        if not _ensure_room(model, i, image_room, release=True):
+            return _NO_ROOM
         image = vae.process_input(pixels[i:i + 1]).to(device=device, dtype=sdtype)
+        plan = _plan_or_trim(model, encoder, plan, mh, mw, beside, engines)
         if plan is None:
-            plan = _plan_strips(model, encoder, mh, mw, beside, engines)
-            if plan is None:
-                return _NO_ROOM
-        elif common.pooled() and common.free(device, trim=False) < common.padded(plan.vram + beside):
-            common.trim()
+            return _NO_ROOM
         inputs = [image]
         del image
         with _Peak() as peak:
@@ -1376,11 +1115,8 @@ def _encode_strips(model: VaeModel, vae, pixels, found: list, engines: bool):
         model.release()
         if record.scaled and not torch.isfinite(x).all():
             raise _Overflow()
-        if i == 0:
-            if model.make_room(after) < after and model.beside:
-                return _NO_ROOM
-        elif common.pooled() and common.free(device, trim=False) < after:
-            common.trim()
+        if not _ensure_room(model, i, after):
+            return _NO_ROOM
         center, factor, shift = stats.affine(norm, side.scale)
         normed = ((x.float() - center) * factor + shift).to(dtype)
         q, k, v = (torch.nn.functional.conv2d(normed, weight, bias) for weight, bias in convs)
@@ -1398,36 +1134,13 @@ def _encode_strips(model: VaeModel, vae, pixels, found: list, engines: bool):
         if not torch.isfinite(moments).all():
             notify(f"The VAE encoder engines produced NaN/Inf values in {_whole_label(record)}, so this encode runs on PyTorch.")
             return None, ""
-        out = compat.vae_regularize(fsm, moments).to(vae.output_device).float()
-        out = compat.vae_from_latent(vae, out)
+        out = compat.vae_from_latent(vae, compat.vae_regularize(fsm, moments).to(vae.output_device).float())
         del moments
         if b == 1:
             return out, report
-        if samples is None:
-            samples = torch.empty((b,) + tuple(out.shape[1:]), device=vae.output_device)
-        samples[i:i + 1] = out
+        samples = _put_batch(samples, out, i, 1, b, vae.output_device)
         del out
     return samples, report
-
-
-def _encode_images(model: VaeModel, vae, image):
-    side, record = model.encoder, model.record
-    wscale = record.whole_scale
-    stream = torch.cuda.current_stream(model.load_device).cuda_stream
-    image = (image.to(device=model.load_device, dtype=torch.float32) * wscale).to(record.dtype) if wscale != 1.0 else image.to(device=model.load_device, dtype=record.dtype)
-    mid = side.engine(ENCODE_PRE).infer({"image": image}, 0, stream)
-    del image
-    attended = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"), encoding=True)
-    if wscale != 1.0:
-        attended = (attended.float() * wscale).to(record.dtype)
-    moments = side.engine(ENCODE_POST).infer({"x": mid.pop("x"), "attention": attended}, 0, stream)["moments"]
-    del attended, mid
-    if not torch.isfinite(moments).all():
-        if record.whole_exponent:
-            raise _WholeOverflow()
-        notify(f"The VAE encoder engines produced NaN/Inf values in {label(record.meta['dtype'])}, so this encode runs on PyTorch.")
-        return None
-    return compat.vae_regularize(vae.first_stage_model, moments)
 
 
 def _strips_report(plan, held: int, need: int) -> str:

@@ -85,28 +85,21 @@ class EffectiveWeights:
     def __init__(self, patcher):
         self.patcher = patcher
         self.module = patcher.model.diffusion_model
-        self.patches = getattr(patcher, "patches", {}) or {}
-        self.wrappers = getattr(patcher, "weight_wrapper_patches", {}) or {}
-        # Layers that store a weight in another form than they compute with (scaled-FP8 / MixedPrecisionOps Linear).
-        # reForge/Neo converts these before applying patches, and so does tensor().
-        self.converters = {
-            f"{n}.{p}": getattr(m, f"convert_{p}")
-            for n, m in self.module.named_modules()
-            for p, _ in m.named_parameters(recurse=False)
-            if callable(getattr(m, f"convert_{p}", None))
-        }
-        self.weight_modules = {
-            (f"{n}.{p}" if n else p): m
-            for n, m in self.module.named_modules()
-            for p, _ in m.named_parameters(recurse=False)
-        }
+        # Layers that store weights in another form than they compute with (scaled-FP8 / MixedPrecisionOps Linear).
+        self.converters = {}
+        self.weight_modules = {}
+        for n, m in self.module.named_modules():
+            for p, _ in m.named_parameters(recurse=False):
+                full = f"{n}.{p}" if n else p
+                self.weight_modules[full] = m
+                if n and callable(getattr(m, f"convert_{p}", None)):
+                    self.converters[full] = getattr(m, f"convert_{p}")
         self.passthrough_count = 0
         self.refresh()
         self.base_version = (_Same(self.module), self._fingerprint())
 
     def refresh(self):  # reForge/Neo replaces the module's parameters when it loads or unloads it
-        # Overlay named_parameters() so QuantizedTensor / ParameterGGUF wrappers aren't unpacked to raw bytes.
-        self.params = {**self.module.state_dict(keep_vars=True), **dict(self.module.named_parameters())}
+        self.params = compat.module_params(self.module)
         self.backup = getattr(self.patcher, "backup", {}) or {}
         self.patches = getattr(self.patcher, "patches", {}) or {}
         self.wrappers = getattr(self.patcher, "weight_wrapper_patches", {}) or {}
@@ -191,11 +184,9 @@ class EffectiveWeights:
         for base_name, mod in self.weight_modules.items():
             if not base_name.endswith(".weight") or not self.has(base_name):
                 continue
-            w = self.base(base_name)
-            found = compat.native_input_scale(mod, w, kind)
+            found = compat.native_input_scale(mod, self.base(base_name), kind)
             if found is not None:
-                raw_v, trt_v = found
-                layer_fmt, _ = compat.layer_quant_format(w, mod)
+                layer_fmt, raw_v, trt_v = found
                 raw_by_fmt.setdefault(layer_fmt, []).append(raw_v)
                 entries[base_name] = (layer_fmt, raw_v, trt_v)
         # Reject uncalibrated formats that store 1.0 as a placeholder input_scale on every layer of that format.
@@ -222,7 +213,7 @@ class EffectiveWeights:
 
     def act_scale(self, name: str, dtype: torch.dtype, kind: str = quant.INT8) -> torch.Tensor:
         base_name = quant.base_weight_name(name)
-        min_scale = 1e-4 if dtype == torch.float16 else 1e-12
+        min_scale = compat.min_scale_for(dtype)
         if not self.all_patches_signature():
             native_val = self._native_act_scales(kind).get(base_name)
             if native_val is not None and native_val > 0.0:
@@ -239,9 +230,7 @@ class EffectiveWeights:
         return torch.tensor(max(min_scale, float(val)), dtype=dtype)
 
     def fast_lora(self, name: str):
-        # Standard LoRA weights (up @ down) can be staged alongside base in pinned memory and merged via in-place FP32
-        # addmm_, avoiding per-weight synchronous H2D copies and intermediate lora_diff allocations. Anything unusual
-        # (converters, quantized weights, DoRA, LoCon mid weights, offsets, custom functions, strength_model != 1, LoHa/LoKr) returns None.
+        # Standard LoRA (up @ down) can stage alongside base in pinned memory for in-place FP32 addmm_; unusual patches return None.
         base_name = quant.base_weight_name(name)
         if self.converters.get(base_name) is not None:
             return None
@@ -251,8 +240,7 @@ class EffectiveWeights:
         base = self.base(base_name)
         if type(base) is not torch.Tensor or base.ndim < 2 or base.shape[0] <= 0:
             return None
-        rows, total = base.shape[0], base.numel()
-        items = []
+        rows, total, items = base.shape[0], base.numel(), []
         for entry in patches:
             if not isinstance(entry, (tuple, list)) or len(entry) < 5:
                 return None
@@ -268,17 +256,14 @@ class EffectiveWeights:
             if not isinstance(ws, (tuple, list)) or len(ws) < 6:
                 return None
             up, down, alpha, mid, dora_scale, reshape = ws[:6]
-            if mid is not None or dora_scale is not None or reshape is not None:
+            if (
+                mid is not None or dora_scale is not None or reshape is not None
+                or type(up) is not torch.Tensor or type(down) is not torch.Tensor
+                or up.dtype not in self._LORA_DTYPES or down.dtype not in self._LORA_DTYPES
+                or up.ndim < 2 or down.ndim < 2 or down.shape[0] <= 0 or up.shape[0] != rows
+            ):
                 return None
-            if type(up) is not torch.Tensor or type(down) is not torch.Tensor:
-                return None
-            if up.dtype not in self._LORA_DTYPES or down.dtype not in self._LORA_DTYPES:
-                return None
-            if up.ndim < 2 or down.ndim < 2 or down.shape[0] <= 0 or up.shape[0] != rows:
-                return None
-            rank = up.numel() // rows
-            in_cols = down.numel() // down.shape[0]
-            if rank != down.shape[0] or rows * in_cols != total:
+            if up.numel() // rows != down.shape[0] or rows * (down.numel() // down.shape[0]) != total:
                 return None
             scale = float(strength) * (float(alpha) / float(down.shape[0]) if alpha is not None else 1.0)
             items.append((up, down, scale))
@@ -296,19 +281,23 @@ class EffectiveWeights:
             return out
         return weight if dtype == torch.float32 else weight.to(dtype)
 
-    def apply_fp32_on_gpu(self, name: str, gpu_base: torch.Tensor, gpu_lora: list = None) -> torch.Tensor:
+    def apply_on_gpu(self, name: str, gpu_base: torch.Tensor, dtype=torch.float16, gpu_lora: list = None) -> torch.Tensor:
         base_name = quant.base_weight_name(name)
         if gpu_lora is not None:
-            return self.apply_fast_lora(gpu_base, gpu_lora, torch.float32)
+            return self.apply_fast_lora(gpu_base, gpu_lora, dtype)
         items = self.fast_lora(base_name)
         if items is not None:
             dev = gpu_base.device
-            return self.apply_fast_lora(gpu_base, [(u.to(dev), d.to(dev), s) for u, d, s in items], torch.float32)
-        weight = compat.dequantize_weight(gpu_base, self.converters.get(base_name))
+            return self.apply_fast_lora(gpu_base, [(u.to(dev), d.to(dev), s) for u, d, s in items], dtype)
+        conv = self.converters.get(base_name)
         patches = self._patches_for(base_name)
+        if conv is None and not patches and type(gpu_base) is torch.Tensor:
+            # Direct cast avoids an FP32 intermediate; copy=True prevents aliasing reusable staging buffers.
+            return gpu_base.to(dtype, copy=True, memory_format=torch.contiguous_format)
+        weight = compat.dequantize_weight(gpu_base, conv)
         if patches:
             weight = compat.merge_weight(patches, weight, PREFIX + base_name)
-        return weight if weight.dtype == torch.float32 else weight.float()
+        return weight if weight.dtype == dtype else weight.to(dtype)
 
     def quantize_on_gpu(
         self,
@@ -323,43 +312,18 @@ class EffectiveWeights:
         base_name = quant.base_weight_name(name)
         if gpu_lora is None and not self._patches_for(base_name) and not quant.is_transposed_weight(name):
             native = compat.passthrough_quant(
-                gpu_base,
-                quant_kind,
-                scale_dtype,
-                gscale_dtype=gscale_dtype,
-                module=self.weight_modules.get(base_name),
+                gpu_base, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, module=self.weight_modules.get(base_name),
             )
             if native is not None:
                 self.passthrough_count += 1
                 return native
-        w_fp32 = self.apply_fp32_on_gpu(name, gpu_base, gpu_lora=gpu_lora)
+        w_fp32 = self.apply_on_gpu(name, gpu_base, torch.float32, gpu_lora=gpu_lora)
         can_inplace = w_fp32 is not gpu_base and (
             type(gpu_base) is not torch.Tensor or w_fp32.untyped_storage().data_ptr() != gpu_base.untyped_storage().data_ptr()
         )
         return quant.quantize_for_refit(
-            w_fp32,
-            quant_kind,
-            scale_dtype,
-            gscale_dtype=gscale_dtype,
-            transposed=quant.is_transposed_weight(name),
-            in_place=can_inplace,
+            w_fp32, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, transposed=quant.is_transposed_weight(name), in_place=can_inplace,
         )
-
-    def apply_on_gpu(self, name: str, gpu_base: torch.Tensor, dtype=torch.float16) -> torch.Tensor:
-        base_name = quant.base_weight_name(name)
-        items = self.fast_lora(base_name)
-        if items is not None:
-            dev = gpu_base.device
-            return self.apply_fast_lora(gpu_base, [(u.to(dev), d.to(dev), s) for u, d, s in items], dtype)
-        conv = self.converters.get(base_name)
-        patches = self._patches_for(base_name)
-        if conv is None and not patches and type(gpu_base) is torch.Tensor:
-            # Direct cast (e.g. plain FP8 -> BF16/FP16 upcast) avoids an FP32 intermediate; copy=True prevents aliasing gpu_bufs.
-            return gpu_base.to(dtype, copy=True, memory_format=torch.contiguous_format)
-        weight = compat.dequantize_weight(gpu_base, conv)
-        if patches:
-            weight = compat.merge_weight(patches, weight, PREFIX + base_name)
-        return weight.to(dtype)
 
     def tensor(self, name: str, device="cpu", dtype=torch.float16) -> torch.Tensor:
         if quant.is_act_scale_weight(name):

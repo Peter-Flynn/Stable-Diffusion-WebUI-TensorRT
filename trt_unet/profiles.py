@@ -1,6 +1,9 @@
 import math
 from dataclasses import dataclass
 
+from . import arch as arch_mod
+from . import common
+
 TOKENS_PER_CHUNK = 75
 CONTEXT_PER_CHUNK = 77  # 75 prompt tokens + CLIP's start and end tokens
 FIELDS = ("width", "height", "batch", "tokens")
@@ -24,7 +27,7 @@ class Profile:
         values = []
         for f in FIELDS:
             raw = d[f]
-            if not isinstance(raw, (list, tuple)) or len(raw) != 3 or any(isinstance(v, bool) or not isinstance(v, int) for v in raw):
+            if not isinstance(raw, (list, tuple)) or len(raw) != 3 or any(not common.is_int(v) for v in raw):
                 raise ValueError(f"invalid profile field {f}")
             lo, opt, hi = raw
             lowest = 8 if f in ("width", "height") else 1
@@ -62,61 +65,41 @@ class Profile:
         return all(getattr(self, f)[0] == getattr(self, f)[2] for f in ("width", "height", "batch"))
 
     def describe(self) -> str:
-        def span(values, unit=""):
+        def span(values):
             lo, opt, hi = values
-            return f"{opt}{unit}" if lo == hi else f"{lo}-{hi}{unit} (opt {opt})"
+            return f"{opt}" if lo == hi else f"{lo}-{hi} (opt {opt})"
 
         size = f"{self.width[1]}x{self.height[1]}" if self.width[0] == self.width[2] and self.height[0] == self.height[2] else (
             f"{span(self.width)} x {span(self.height)}"
         )
         return f"{size}, batch {span(self.batch)}, {span(self.tokens)} tokens{' (fixed size)' if self.fixed_size else ''}"
 
-    def unet_shapes(self, in_channels: int, context_dim: int, adm_channels: int) -> dict:
-        # Cond and uncond make 2 UNet rows per image. The minimum stays at 1 so CFG-1 samplers (Lightning, DMD2,
-        # Turbo), which send 1 row per image, aren't padded to 2.
-        lo, opt, hi = self.batch
-        batch = (lo, 2 * opt, 2 * hi)
-        shapes = {
-            "sample": [[b, in_channels, h // 8, w // 8] for b, h, w in zip(batch, self.height, self.width)],
-            "timesteps": [[b] for b in batch],
-            "encoder_hidden_states": [[b, context_length(t), context_dim] for b, t in zip(batch, self.tokens)],
-        }
-        if adm_channels:
-            shapes["y"] = [[b, adm_channels] for b in batch]
-        return shapes
-
     def engine_shapes(self, arch, module=None) -> dict:
-        if not getattr(arch, "is_dit", False):
-            return self.unet_shapes(arch.in_channels, arch.context_dim, arch.adm_channels)
+        # Cond+uncond make 2 rows per image (min stays 1 for CFG-1 samplers); MOSS-Image cond/uncond usually have
+        # distinct Qwen token lengths (opt=opt unbatched, max=2*hi when equal).
         lo, opt, hi = self.batch
-        if arch.kind == "anima":
-            batch = (lo, 2 * opt, 2 * hi)
-            head_dim = int(getattr(getattr(getattr(module, "blocks", [None])[0], "self_attn", None), "head_dim", 128)) if module is not None else 128
-            rope_half = head_dim // 2
-            return {
-                "sample": [[b, arch.in_channels, 1, h // 8, w // 8] for b, h, w in zip(batch, self.height, self.width)],
-                "timesteps": [[b] for b in batch],
-                "encoder_hidden_states": [[b, t, arch.context_dim] for b, t in zip(batch, self.tokens)],
-                "rope": [[1, h // 16, w // 16, 1, rope_half, 2] for h, w in zip(self.height, self.width)],
-            }
-        if arch.kind == "moss_image":
-            # MOSS-Image cond and uncond almost always have distinct Qwen token lengths (unbatched batch=opt calls),
-            # while equal-length prompts still batch to 2 * hi.
-            batch = (lo, opt, 2 * hi)
-            head_dim = 128
-            if module is not None and getattr(module, "layers", None):
-                q_norm = getattr(module.layers[0], "q_norm", None)
-                if q_norm is not None and getattr(q_norm, "weight", None) is not None:
-                    head_dim = int(q_norm.weight.shape[0])
-            rope_half = head_dim // 2
-            return {
-                "sample": [[b, arch.in_channels, h // 16, w // 16] for b, h, w in zip(batch, self.height, self.width)],
-                "timesteps": [[b] for b in batch],
-                "encoder_hidden_states": [[b, t, arch.context_dim] for b, t in zip(batch, self.tokens)],
-                "rope_img": [[1, h // 16, w // 16, 1, rope_half, 2] for h, w in zip(self.height, self.width)],
-                "rope_txt": [[1, t, 1, rope_half, 2] for t in self.tokens],
-            }
-        raise ValueError(f"Unsupported architecture kind {arch.kind!r}")
+        is_dit = getattr(arch, "is_dit", False)
+        kind = getattr(arch, "kind", "unet")
+        batch = (lo, opt if kind == "moss_image" else 2 * opt, 2 * hi)
+        down = getattr(arch, "downscale", 8)
+        shapes = {
+            "sample": [list(arch.latent_shape(b, h // down, w // down)) for b, h, w in zip(batch, self.height, self.width)],
+            "timesteps": [[b] for b in batch],
+            "encoder_hidden_states": [[b, t if is_dit else context_length(t), arch.context_dim] for b, t in zip(batch, self.tokens)],
+        }
+        if not is_dit:
+            if arch.adm_channels:
+                shapes["y"] = [[b, arch.adm_channels] for b in batch]
+            return shapes
+        rope_half = arch_mod.dit_head_dim(kind, module) // 2
+        if kind == "anima":
+            shapes["rope"] = [[1, h // 16, w // 16, 1, rope_half, 2] for h, w in zip(self.height, self.width)]
+            return shapes
+        if kind == "moss_image":
+            shapes["rope_img"] = [[1, h // 16, w // 16, 1, rope_half, 2] for h, w in zip(self.height, self.width)]
+            shapes["rope_txt"] = [[1, t, 1, rope_half, 2] for t in self.tokens]
+            return shapes
+        raise ValueError(f"Unsupported architecture kind {kind!r}")
 
 
 def fit(shapes: dict, batch: int, height: int, width: int, context, *, allow_context_repeat: bool = True):
@@ -172,6 +155,17 @@ def _p(w, h, batch=(1, 1, 1), tokens=(75, 300, 750)):  # a wide prompt-length ra
     return Profile(w if isinstance(w, tuple) else (w,) * 3, h if isinstance(h, tuple) else (h,) * 3, batch, tokens)
 
 
+def _dit_presets(name: str, pw: int, ph: int, tokens: tuple) -> dict:
+    return {
+        f"512-1536 (every {name} resolution)": _p((512, 1024, 1536), (512, 1024, 1536), tokens=tokens),
+        f"1024x1024 ({name})": _p(1024, 1024, tokens=tokens),
+        f"{pw}x{ph} ({name})": _p(pw, ph, tokens=tokens),
+        f"{ph}x{pw} ({name})": _p(ph, pw, tokens=tokens),
+        f"512-2048 ({name} Hires. fix up to 2K)": _p((512, 1536, 2048), (512, 1536, 2048), tokens=tokens),
+        f"512-1536, batch 1-4 ({name})": _p((512, 1024, 1536), (512, 1024, 1536), (1, 1, 4), tokens=tokens),
+    }
+
+
 PRESETS = {
     "xl": {
         "320-1536 (every SDXL resolution, and half sizes)": _p((320, 1024, 1536), (320, 1024, 1536)),
@@ -189,22 +183,8 @@ PRESETS = {
         "256-1536 (Hires. fix up to 2x of every SD 1.5 resolution)": _p((256, 1024, 1536), (256, 1024, 1536)),
         "256-768, batch 1-4": _p((256, 512, 768), (256, 512, 768), (1, 1, 4)),
     },
-    "anima": {
-        "512-1536 (every Anima resolution)": _p((512, 1024, 1536), (512, 1024, 1536), tokens=(1, 512, 1024)),
-        "1024x1024 (Anima)": _p(1024, 1024, tokens=(1, 512, 1024)),
-        "832x1216 (Anima)": _p(832, 1216, tokens=(1, 512, 1024)),
-        "1216x832 (Anima)": _p(1216, 832, tokens=(1, 512, 1024)),
-        "512-2048 (Anima Hires. fix up to 2K)": _p((512, 1536, 2048), (512, 1536, 2048), tokens=(1, 512, 1024)),
-        "512-1536, batch 1-4 (Anima)": _p((512, 1024, 1536), (512, 1024, 1536), (1, 1, 4), tokens=(1, 512, 1024)),
-    },
-    "moss_image": {
-        "512-1536 (every MOSS-Image resolution)": _p((512, 1024, 1536), (512, 1024, 1536), tokens=(1, 256, 1024)),
-        "1024x1024 (MOSS-Image)": _p(1024, 1024, tokens=(1, 256, 1024)),
-        "896x1152 (MOSS-Image)": _p(896, 1152, tokens=(1, 256, 1024)),
-        "1152x896 (MOSS-Image)": _p(1152, 896, tokens=(1, 256, 1024)),
-        "512-2048 (MOSS-Image Hires. fix up to 2K)": _p((512, 1536, 2048), (512, 1536, 2048), tokens=(1, 256, 1024)),
-        "512-1536, batch 1-4 (MOSS-Image)": _p((512, 1024, 1536), (512, 1024, 1536), (1, 1, 4), tokens=(1, 256, 1024)),
-    },
+    "anima": _dit_presets("Anima", 832, 1216, (1, 512, 1024)),
+    "moss_image": _dit_presets("MOSS-Image", 896, 1152, (1, 256, 1024)),
 }
 # The size ranges start at half the smallest base size: Euler Dy, Euler SMEA Dy, Euler Negative Dy and their CFG++
 # versions call the UNet at half size in steps 0-3, and DPM++ 2S Ancestral CFG++ Intern in every step, and a call no

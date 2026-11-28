@@ -1,8 +1,5 @@
-# TensorRT allocates its VRAM through PyTorch's caching allocator (TorchAllocator) instead of its own. Otherwise
-# neither can reuse what the other holds unused, reForge's count of free VRAM can't see TensorRT's memory, and with
-# --cuda-malloc TensorRT's frees into the shared driver pool leave the pool's in-use count too high (seen: 1.3 GiB
-# after a few dozen generations), so reForge thinks less VRAM is free than is. TRT_EXTENSION_TORCH_ALLOCATOR=0, or an
-# engine that only loads on TensorRT's own allocator (engine._deserialize, engine.own_allocator), turns this off.
+# Routes TensorRT VRAM allocations through PyTorch's caching allocator so both share free memory and reForge sees TRT
+# usage (and avoids --cuda-malloc driver-pool in-use drift). Disabled by TRT_EXTENSION_TORCH_ALLOCATOR=0 or own_allocator.
 import contextlib
 import ctypes
 import os
@@ -15,20 +12,16 @@ from .common import gib, logger
 
 _lock = threading.RLock()
 _pool_sync_lock = threading.Lock()  # lock order is strictly _pool_sync_lock -> _lock (never inverted)
-# An "owner" is the model an engine belongs to (TrtModel.owner, VaeModel.owner).
-_live = {}  # address given to TensorRT -> (address PyTorch allocated, bytes, owner, device)
+_live = {}  # address given to TensorRT -> (base allocated by PyTorch, bytes, owner, device)
 _ledger = {}  # owner -> bytes TensorRT currently holds through PyTorch's allocator
 _peaks = {}
-_held = {}  # owner -> VRAM its engines hold: the growth in in_use() across their loads (counts any allocator)
+_held = {}  # owner -> VRAM held across loads (counts any allocator)
 _owners = []
 _failures = 0
 _allocator = None
-_retired = None  # the allocator of a runtime replaced by retire(): TensorRT may still call it
+_retired = None  # allocator of a runtime replaced by retire(): TensorRT may still call it
 
-# Bounded two-stage scratch pool active during Engine.refit(): TensorRT allocates and frees thousands of transient
-# buffers while refitting (and during ~Refitter()), and under --cuda-malloc each per-free cudaDeviceSynchronize stalls
-# for milliseconds. Freed blocks queue in _pool_pending until a batched synchronize promotes them into _pool_ready for
-# zero-sync reuse; OOM or pool exit flushes everything immediately so VRAM stays bounded and exact.
+# Bounded two-stage scratch pool for Engine.refit() so freed transient buffers reuse via batched sync instead of per-free stalls.
 POOL_BUDGET = 128 * 2**20
 POOL_MIN_BUDGET = 32 * 2**20
 _pool_depth = 0
@@ -50,12 +43,18 @@ def _pointer(memory) -> int:
     return int(get(memory, None) or 0)
 
 
-def _ledger_sub_locked(owner, size: int):
-    left = _ledger.get(owner, 0) - size
+def _sub_locked(mapping: dict, key, size: int):
+    left = mapping.get(key, 0) - size
     if left > 0:
-        _ledger[owner] = left
+        mapping[key] = left
     else:
-        _ledger.pop(owner, None)
+        mapping.pop(key, None)
+
+
+def _ledger_add_locked(owner, size: int):
+    _ledger[owner] = _ledger.get(owner, 0) + size
+    if owner in _peaks:
+        _peaks[owner] = max(_peaks[owner], _ledger[owner])
 
 
 def _sync_device(dev) -> bool:
@@ -67,50 +66,58 @@ def _sync_device(dev) -> bool:
             if again:
                 logger.warning(f"Couldn't synchronize {dev} before freeing TensorRT's VRAM: {e}")
                 return False
+
+
+def _delete_one(base, size: int, dev=None, warn: bool = True) -> bool:
+    for again in (False, True):
+        try:
+            if dev is not None:
+                torch.cuda.synchronize(dev)  # TensorRT may still use it on its own stream
+            torch.cuda.caching_allocator_delete(base)
+            return True
+        except Exception as e:  # stale CUDA error on first call clears it; retry once
+            if again and warn:
+                logger.warning(f"Couldn't free {gib(size)} of TensorRT's VRAM: {e}")
     return False
 
 
 def _delete_blocks(blocks):
     for base, size, owner, _ in blocks:
-        deleted = False
-        for again in (False, True):
-            try:
-                torch.cuda.caching_allocator_delete(base)
-                deleted = True
-                break
-            except Exception as e:
-                if again:
-                    logger.warning(f"Couldn't free {gib(size)} of TensorRT's VRAM: {e}")
-        if deleted:
+        if _delete_one(base, size):
             with _lock:
-                _ledger_sub_locked(owner, size)
+                _sub_locked(_ledger, owner, size)
 
 
-def _promote_pool(trim_to: int = None):
+def promote_pool(trim_to: int = None, flush: bool = False):
     global _pool_ready_bytes, _pool_pending_bytes
     with _pool_sync_lock:
         with _lock:
+            rbatch = list(_pool_ready) if flush else []
+            if flush:
+                _pool_ready.clear()
+                _pool_ready_bytes = 0
             pbatch = list(_pool_pending)
             _pool_pending.clear()
             _pool_pending_bytes = 0
-        synced, failed = [], []
-        if pbatch:
-            ok_by_dev = {}
-            for entry in pbatch:
-                d = entry[3]
-                if d not in ok_by_dev:
-                    ok_by_dev[d] = _sync_device(d)
-                (synced if ok_by_dev[d] else failed).append(entry)
-        evict = []
+        if flush and not rbatch and not pbatch:
+            return
+        synced, failed, ok_by_dev = [], [], {}
+        for entry in pbatch:
+            d = entry[3]
+            if d not in ok_by_dev:
+                ok_by_dev[d] = _sync_device(d)
+            (synced if ok_by_dev[d] else failed).append(entry)
+        evict = rbatch
         with _lock:
             if failed:
                 _pool_pending.extend(failed)
                 _pool_pending_bytes += sum(e[1] for e in failed)
-            if _pool_depth == 0:
+            if flush or _pool_depth == 0:
                 evict.extend(synced)
-                evict.extend(_pool_ready)
-                _pool_ready.clear()
-                _pool_ready_bytes = 0
+                if not flush:
+                    evict.extend(_pool_ready)
+                    _pool_ready.clear()
+                    _pool_ready_bytes = 0
             else:
                 if synced:
                     _pool_ready.extend(synced)
@@ -124,45 +131,11 @@ def _promote_pool(trim_to: int = None):
             _delete_blocks(evict)
 
 
-def promote_pool():
-    _promote_pool()
-
-
-def _flush_pool():
-    global _pool_ready_bytes, _pool_pending_bytes
-    with _pool_sync_lock:
-        with _lock:
-            rbatch = list(_pool_ready)
-            pbatch = list(_pool_pending)
-            _pool_ready.clear()
-            _pool_pending.clear()
-            _pool_ready_bytes = 0
-            _pool_pending_bytes = 0
-        if not rbatch and not pbatch:
-            return
-        deletable = list(rbatch)
-        if pbatch:
-            ok_by_dev = {}
-            unsynced = []
-            for entry in pbatch:
-                d = entry[3]
-                if d not in ok_by_dev:
-                    ok_by_dev[d] = _sync_device(d)
-                (deletable if ok_by_dev[d] else unsynced).append(entry)
-            if unsynced:
-                with _lock:
-                    _pool_pending.extend(unsynced)
-                    _pool_pending_bytes += sum(e[1] for e in unsynced)
-        if deletable:
-            _delete_blocks(deletable)
-
-
 @contextlib.contextmanager
 def refit_pool(budget: int = None):
     global _pool_depth, _pool_budget, _pool_promote
     with _lock:
-        outer = _pool_depth == 0
-        if outer:
+        if _pool_depth == 0:
             if budget is None:
                 try:
                     free_b, _ = torch.cuda.mem_get_info(common.device())
@@ -179,7 +152,11 @@ def refit_pool(budget: int = None):
             _pool_depth -= 1
             done = _pool_depth == 0
         if done:
-            _flush_pool()
+            promote_pool(flush=True)
+
+
+def _align(base: int, alignment: int) -> int:
+    return (base + alignment - 1) // alignment * alignment
 
 
 def _take_ready_locked(size: int, alignment: int, dev):
@@ -189,7 +166,7 @@ def _take_ready_locked(size: int, alignment: int, dev):
     for i, (base, cap, _, bd) in enumerate(_pool_ready):
         if bd != dev or cap > max_cap:
             continue
-        addr = (base + alignment - 1) // alignment * alignment
+        addr = _align(base, alignment)
         if base + cap >= addr + size and (best_cap is None or cap < best_cap):
             best_i, best_cap = i, cap
             if cap == size:
@@ -212,17 +189,14 @@ def _allocate(size: int, alignment: int) -> int:
             reused = _take_ready_locked(size, alignment, dev)
             if reused is not None:
                 base, cap, old_owner, _ = reused
-                addr = (base + alignment - 1) // alignment * alignment
+                addr = _align(base, alignment)
                 owner = _owners[-1] if _owners else None
                 _live[addr] = (base, cap, owner, dev)
                 if owner != old_owner:
-                    _ledger_sub_locked(old_owner, cap)
-                    _ledger[owner] = _ledger.get(owner, 0) + cap
-                    if owner in _peaks:
-                        _peaks[owner] = max(_peaks[owner], _ledger[owner])
+                    _sub_locked(_ledger, old_owner, cap)
+                    _ledger_add_locked(owner, cap)
                 return addr
-    # PyTorch's native allocator aligns to 512 bytes and cudaMallocAsync to 256; requesting exact `size` for
-    # <= 256-byte alignments avoids pushing power-of-two buffers across allocator block boundaries.
+    # Native allocator aligns to 512B and cudaMallocAsync to 256B; exact size avoids pushing power-of-2 buffers across buckets.
     extra = 0 if alignment <= 256 else alignment - 1
     req = size + extra
     base = None
@@ -240,8 +214,7 @@ def _allocate(size: int, alignment: int) -> int:
                 oom = True
                 break
             except Exception as e:
-                # With --cuda-malloc, PyTorch's allocator first raises any CUDA error an earlier call (e.g. TensorRT's) left on
-                # this thread, which clears it. So one failure doesn't mean this request failed: try again once.
+                # Under --cuda-malloc, PyTorch first surfaces any prior thread CUDA error and clears it; retry once.
                 if again:
                     logger.debug(f"PyTorch's allocator refused TensorRT {gib(size)}: {e}")
         if base is not None or flushed or not oom:
@@ -250,19 +223,16 @@ def _allocate(size: int, alignment: int) -> int:
             has_pool = _pool_depth > 0 and bool(_pool_ready or _pool_pending)
         if not has_pool:
             break
-        _flush_pool()
+        promote_pool(flush=True)
     if base is None:
         with _lock:
             _failures += 1
         return 0
-    address = (base + alignment - 1) // alignment * alignment
-    held_bytes = req if extra else size
+    address = _align(base, alignment)
     with _lock:
         owner = _owners[-1] if _owners else None
-        _live[address] = (base, held_bytes, owner, dev)
-        _ledger[owner] = _ledger.get(owner, 0) + held_bytes
-        if owner in _peaks:
-            _peaks[owner] = max(_peaks[owner], _ledger[owner])
+        _live[address] = (base, req, owner, dev)
+        _ledger_add_locked(owner, req)
     return address
 
 
@@ -278,30 +248,22 @@ def _free(memory) -> bool:
         if _pool_depth > 0:
             _pool_pending.append(entry)
             _pool_pending_bytes += entry[1]
-            tot = _pool_ready_bytes + _pool_pending_bytes
-            over_budget = tot > _pool_budget
+            over_budget = _pool_ready_bytes + _pool_pending_bytes > _pool_budget
             need_promote = _pool_pending_bytes >= _pool_promote or over_budget
             trim_to = _pool_budget // 2 if over_budget else _pool_budget
         else:
             need_promote = None
     if need_promote is not None:
         if need_promote:
-            _promote_pool(trim_to)
+            promote_pool(trim_to)
         return True
     base, size, owner, dev = entry
-    for again in (False, True):
-        try:
-            torch.cuda.synchronize(dev)  # TensorRT may still be using it on a stream of its own
-            torch.cuda.caching_allocator_delete(base)
-            break
-        except Exception as e:  # a stale CUDA error, as in _allocate
-            if again:
-                logger.warning(f"Couldn't free {gib(size)} of TensorRT's VRAM: {e}")
-                with _lock:
-                    _live[address] = entry
-                return False
+    if not _delete_one(base, size, dev):
+        with _lock:
+            _live[address] = entry
+        return False
     with _lock:
-        _ledger_sub_locked(owner, size)
+        _sub_locked(_ledger, owner, size)
     return True
 
 
@@ -309,9 +271,7 @@ def _make_allocator():
     import tensorrt as trt
 
     class TorchAllocator(trt.IGpuAllocator):
-        # TensorRT's bindings only call allocate and deallocate (the async variants funnel into them) and read the result
-        # as a plain int: a capsule, whatever the docs say, is "not an int" to them and counts as a failed allocation.
-        # Nothing may raise back into TensorRT: failures return 0 or False.
+        # TRT bindings expect a plain int (not a capsule) and nothing may raise back into C++.
         def __init__(self):
             trt.IGpuAllocator.__init__(self)
 
@@ -379,9 +339,6 @@ def failures() -> int:
 
 
 def suspect(failures_before: int, name=None) -> bool:
-    # Whether PyTorch's allocator may be why `name`'s engine failed to load: no engine has run with it yet (bindings
-    # that take addresses differently than documented would fail every load), no allocation failed since
-    # `failures_before` (that's running out of VRAM), and no other owner holds memory through it (retire() frees it all).
     with _lock:
         others = any(n for o, n in _ledger.items() if o != name)
         return _allocator is not None and not _proven and _failures == failures_before and not others
@@ -389,24 +346,18 @@ def suspect(failures_before: int, name=None) -> bool:
 
 def retire():
     global _allocator, _retired
-    _flush_pool()
+    promote_pool(flush=True)
     with _lock:
         entries = list(_live.values())
         _live.clear()
         _ledger.clear()
-    for base, _, _, dev in entries:
-        for again in (False, True):
-            try:
-                torch.cuda.synchronize(dev)
-                torch.cuda.caching_allocator_delete(base)
-                break
-            except Exception:
-                pass
+    for base, size, _, dev in entries:
+        _delete_one(base, size, dev, warn=False)
     _retired, _allocator = _allocator, None
 
 
 @contextlib.contextmanager
-def owner(name):  # a global stack, not per thread: TensorRT allocates from its own threads, and loads run one at a time
+def owner(name):  # global stack, not per-thread: TRT allocates on internal threads and loads run sequentially
     with _lock:
         _owners.append(name)
     try:
@@ -427,8 +378,6 @@ def ledger(name) -> int:
 
 
 def in_use() -> int:
-    # VRAM in use by anyone: the driver's used memory less PyTorch's unused cache. An engine load's growth in this is its
-    # true size wherever TensorRT got the memory.
     dev = common.device()
     free, total = torch.cuda.mem_get_info(dev)
     stats = torch.cuda.memory_stats(dev)
@@ -460,7 +409,6 @@ def loading(name):
             grew = max(grew, through)
             base = _held.get(name, 0)
             _held[name] = base + grew
-            # peak: the ledger's maximum, plus anything taken outside the ledger (TensorRT's own allocator)
             result.update(grew=grew, held=base + grew, peak=base + max(grew, most + max(0, grew - max(through, 0))), failures=_failures - failed)
 
 
@@ -477,11 +425,7 @@ def grew(name, nbytes: int):
 
 def unloaded(name, nbytes: int):
     with _lock:
-        left = _held.get(name, 0) - nbytes
-        if left > 0:
-            _held[name] = left
-        else:
-            _held.pop(name, None)
+        _sub_locked(_held, name, nbytes)
 
 
 def forget(name):

@@ -142,6 +142,31 @@ def read_json(path: str):
     return cached[1]
 
 
+def write_json(path: str, data, indent=1):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=indent)
+    os.replace(path + ".tmp", path)
+
+
+def is_int(v, lo=None) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and (lo is None or v >= lo)
+
+
+def plain_name(s) -> bool:
+    return isinstance(s, str) and bool(s) and s not in (".", "..") and "/" not in s and "\\" not in s and os.path.basename(s) == s
+
+
+def clear_traceback(error: BaseException):
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        error.__traceback__ = None
+        error = error.__cause__ or error.__context__
+
+
 def gib(n: float) -> str:
     return f"{n / 2**30:.2f} GiB" if n >= 2**30 else f"{n / 2**20:.0f} MiB"
 
@@ -297,7 +322,7 @@ def _ram() -> str:
         left = refits.resident()
         still = f", {gib(left)} of it still there" if left < nbytes else ""
         parts.append(f"{count} engine{'s' if count > 1 else ''} kept ({gib(nbytes)}{still}), counted as free")
-    _, pinned, _ = strips.host_memory()
+    pinned = strips.host_memory()
     if pinned:
         parts.append(f"{gib(pinned)} for VAE strips")
     if sys.platform.startswith("linux"):

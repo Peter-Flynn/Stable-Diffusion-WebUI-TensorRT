@@ -19,7 +19,7 @@ import warnings
 import torch
 import torch.nn.functional as F
 
-from . import common, dit, fresh, quant, speed, store
+from . import common, compat, dit, fresh, quant, speed, store
 from .arch import Arch, unet_config
 from .common import duration, gib, logger
 
@@ -137,23 +137,21 @@ def _fp32_group_norm(input, num_groups, weight=None, bias=None, eps=1e-5):
     var = (diff * diff).mean(dim=-1, keepdim=True)
     y = (diff * torch.rsqrt(var + eps)).reshape_as(input)
     axes = (0,) + (-1,) * (input.ndim - 2)
+
+    def _bc(t):
+        for axis in axes:
+            t = t.unsqueeze(axis)
+        return t.float()
+
     if weight is not None:
-        w = weight
-        for axis in axes:
-            w = w.unsqueeze(axis)
-        y = y * w.float()
+        y = y * _bc(weight)
     if bias is not None:
-        b = bias
-        for axis in axes:
-            b = b.unsqueeze(axis)
-        y = y + b.float()
+        y = y + _bc(bias)
     return y.to(input.dtype)
 
 
 @contextlib.contextmanager
 def _traceable_attention():
-    from . import compat
-
     swaps = [(F, "scaled_dot_product_attention", _sdpa), (F, "group_norm", _fp32_group_norm)]
     originals = [(owner, name, getattr(owner, name)) for owner, name, _ in swaps]
     for owner, name, fn in swaps:
@@ -166,32 +164,44 @@ def _traceable_attention():
             setattr(owner, name, fn)
 
 
-def _fresh_unet(config: dict, device, dtype=torch.float16):
-    # Random weights: tracing doesn't depend on values, and identical tensors (e.g. all-zero) get merged by the exporter,
-    # losing weight names.
-    from . import compat
-
-    unet = compat.fresh_unet(config, device, dtype)
-    for t in unet.state_dict(keep_vars=True).values():
-        if t.is_floating_point():
-            t.normal_(0, 0.02)
-    return unet
-
-
-def _fresh_dit(kind: str, config: dict, device, dtype=torch.bfloat16):
-    from . import compat
-
-    model = compat.fresh_dit(kind, config, device, dtype)
+def _randomize(model, device):
+    # Distinct finite non-zero weights keep TorchScript from deduplicating/renaming weight inputs.
     is_cuda = torch.device(device).type == "cuda"
     for idx, t in enumerate(model.state_dict(keep_vars=True).values()):
         if t.is_floating_point():
             if is_cuda:
                 t.normal_(0, 0.02)
             else:
-                # Distinct finite non-zero fill avoids multi-second CPU PRNG on 5B-parameter models while keeping
-                # weight identities distinct during TorchScript tracing.
                 t.fill_(0.01 + (idx % 997) * 1e-4)
     return model
+
+
+def _dummy_scale_bytes(elem_type: int, dims: list, s_idx: int) -> bytes:
+    # Distinct positive normal dummy scales so TRT's parser accepts DequantizeLinear scales and never deduplicates them.
+    import onnx
+
+    if elem_type in (onnx.TensorProto.UINT8, onnx.TensorProto.FLOAT8E4M3FN):
+        # 64x64 = 4096 distinct 2-byte pairs: E8M0 (127=1.0, [96..159]) or FP8 E4M3FN (0x38=1.0, [0x20..0x5F]).
+        fill, base = (127, 96) if elem_type == onnx.TensorProto.UINT8 else (0x38, 0x20)
+        buf = torch.full(dims, fill, dtype=torch.uint8).reshape(-1)
+        if buf.numel() >= 1:
+            buf[0] = base + (s_idx % 64)
+        if buf.numel() >= 2:
+            buf[1] = base + ((s_idx // 64) % 64)
+        return buf.contiguous().numpy().tobytes()
+    dt = {onnx.TensorProto.FLOAT: torch.float32, onnx.TensorProto.FLOAT16: torch.float16, onnx.TensorProto.BFLOAT16: torch.bfloat16}[elem_type]
+    if dt == torch.bfloat16:
+        v = torch.tensor(0x3D00 + (s_idx % 2048) + 1, dtype=torch.uint16).view(torch.bfloat16)
+    elif dt == torch.float16:
+        v = torch.tensor(0x3000 + (s_idx % 4096) + 1, dtype=torch.uint16).view(torch.float16)
+    else:
+        v = torch.tensor(1.0 + (s_idx + 1) * 1e-4, dtype=torch.float32)
+    buf = torch.ones(dims, dtype=dt).reshape(-1)
+    if buf.numel() >= 1:
+        buf[0] = v
+    if buf.numel() >= 2:
+        buf[1] = 1.0 + ((s_idx // 1024) + 1) * 0.015625
+    return buf.contiguous().view(torch.uint8).numpy().tobytes()
 
 
 def _weightless_graph(
@@ -205,10 +215,8 @@ def _weightless_graph(
     weight_bytes_out: list = None,
     arch: Arch = None,
 ) -> dict:
-    # Turns the weight inputs into initializers backed by one small sparse file of zeros: TensorRT needs only their
-    # shapes, and refitting supplies the values. The parser maps that file once and TensorRT identifies weights by
-    # their address, so each starts PLACEHOLDER_STRIDE bytes after the previous; their ranges overlap, which keeps the
-    # file about as large as the largest weight.
+    # Turns weight inputs into initializers backed by one small sparse file of zeros: TensorRT identifies weights by
+    # file offset, so each starts PLACEHOLDER_STRIDE bytes after the previous (scales get non-overlapping tail slices).
     import onnx
 
     from . import graph as graph_mod
@@ -245,78 +253,35 @@ def _weightless_graph(
         quant.quantize_onnx_graph(model, quantize_precision, act_dtype or torch.bfloat16, shapes=shapes, arch=arch)
 
     data_name = os.path.basename(onnx_path) + ".zeros"
-    end = 0
-    total_bytes = 0
+    end = total_bytes = 0
     weight_inputs = [i for i in graph.input if i.name in shapes]
     regular_inputs = [v for v in weight_inputs if not quant.is_any_scale_weight(v.name)]
     scale_inputs = [v for v in weight_inputs if quant.is_any_scale_weight(v.name)]
 
-    def _add_external_init(value, offset: int, nbytes: int, dims: list):
+    def _add_external_init(value, offset: int):
+        nonlocal end, total_bytes
+        t = value.type.tensor_type
+        dims = [d.dim_value for d in t.shape.dim]  # graph shape can differ from checkpoint (see graph._unsqueezed_weights)
+        nbytes = quant.onnx_tensor_nbytes(t.elem_type, dims)
+        total_bytes += nbytes
+        end = max(end, offset + nbytes)
         graph.input.remove(value)
         init = graph.initializer.add()
-        init.name, init.data_type, init.data_location = value.name, value.type.tensor_type.elem_type, onnx.TensorProto.EXTERNAL
+        init.name, init.data_type, init.data_location = value.name, t.elem_type, onnx.TensorProto.EXTERNAL
         init.dims.extend(dims)
         for key, val in (("location", data_name), ("offset", str(offset)), ("length", str(nbytes))):
             entry = init.external_data.add()
             entry.key, entry.value = key, val
+        return t.elem_type, dims
 
     for index, value in enumerate(regular_inputs):
-        t = value.type.tensor_type
-        dims = [d.dim_value for d in t.shape.dim]  # the graph's shape, which can differ from the checkpoint's (see graph._unsqueezed_weights)
-        nbytes = quant.onnx_tensor_nbytes(t.elem_type, dims)
-        total_bytes += nbytes
-        offset = index * PLACEHOLDER_STRIDE
-        end = max(end, offset + nbytes)
-        _add_external_init(value, offset, nbytes, dims)
+        _add_external_init(value, index * PLACEHOLDER_STRIDE)
 
-    # TensorRT's ONNX parser validates that DequantizeLinear scale initializers are strictly positive at parse time;
-    # place each scale in a non-overlapping tail slice filled with distinct positive dummy values so TRT parses
-    # cleanly and never merges/deduplicates refittable scale tensors by value.
-    _elem_to_torch = {
-        onnx.TensorProto.FLOAT: torch.float32,
-        onnx.TensorProto.FLOAT16: torch.float16,
-        onnx.TensorProto.BFLOAT16: torch.bfloat16,
-        onnx.TensorProto.UINT8: torch.uint8,
-    }
-    if hasattr(torch, "float8_e4m3fn"):
-        _elem_to_torch[onnx.TensorProto.FLOAT8E4M3FN] = torch.float8_e4m3fn
     scale_writes = []
     for s_idx, value in enumerate(scale_inputs):
-        t = value.type.tensor_type
-        dims = [d.dim_value for d in t.shape.dim]
-        nbytes = quant.onnx_tensor_nbytes(t.elem_type, dims)
-        total_bytes += nbytes
-        offset = (end + 15) & ~15
-        end = offset + nbytes
-        _add_external_init(value, offset, nbytes, dims)
-        dt = _elem_to_torch[t.elem_type]
-        if dt == torch.uint8:
-            # Valid E8M0 scale bytes (127 = 2^0 = 1.0); 64x64 = 4096 distinct pairs in [96..159] prevent deduplication.
-            buf = torch.full(dims, 127, dtype=torch.uint8).reshape(-1)
-            if buf.numel() >= 1:
-                buf[0] = 96 + (s_idx % 64)
-            if buf.numel() >= 2:
-                buf[1] = 96 + ((s_idx // 64) % 64)
-        else:
-            if dt == torch.bfloat16:
-                # 2048 distinct strictly positive normal BF16 values in (0.03125, 2048.0] so scalar scales never collide.
-                v = torch.tensor(0x3D00 + (s_idx % 2048) + 1, dtype=torch.uint16).view(torch.bfloat16)
-            elif dt == torch.float16:
-                v = torch.tensor(0x3000 + (s_idx % 4096) + 1, dtype=torch.uint16).view(torch.float16)
-            elif hasattr(torch, "float8_e4m3fn") and dt == torch.float8_e4m3fn:
-                # 64 strictly positive normal FP8 E4M3 values in [0.125, 30.0] (4096 distinct pairs with buf[1]).
-                v = torch.tensor(0x20 + (s_idx % 64), dtype=torch.uint8).view(torch.float8_e4m3fn)
-            else:
-                v = torch.tensor(1.0 + (s_idx + 1) * 1e-4, dtype=torch.float32)
-            buf = torch.ones(dims, dtype=dt).reshape(-1)
-            if buf.numel() >= 1:
-                buf[0] = v
-            if buf.numel() >= 2:
-                if hasattr(torch, "float8_e4m3fn") and dt == torch.float8_e4m3fn:
-                    buf[1] = torch.tensor(0x20 + ((s_idx // 64) % 64), dtype=torch.uint8).view(torch.float8_e4m3fn)
-                else:
-                    buf[1] = 1.0 + ((s_idx // 1024) + 1) * 0.015625
-        scale_writes.append((offset, buf.contiguous().view(torch.uint8).numpy().tobytes()))
+        offset = compat.align16(end)
+        elem_type, dims = _add_external_init(value, offset)
+        scale_writes.append((offset, _dummy_scale_bytes(elem_type, dims, s_idx)))
 
     with open(os.path.join(os.path.dirname(onnx_path), data_name), "wb") as f:
         f.truncate(end)
@@ -329,8 +294,18 @@ def _weightless_graph(
     return shapes
 
 
-def _as_full(unet, x, timesteps, context, y=None):
-    return speed.full_forward(unet, x, timesteps, context, y)
+def _loaded_shapes(patcher) -> dict:
+    return {k: list(v.shape) for k, v in compat.module_params(patcher.model.diffusion_model).items()}
+
+
+def _finish_export(model) -> dict:
+    return {k: list(v.shape) for k, v in model.state_dict(keep_vars=True).items()}
+
+
+def _release_export_memory():
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _as_shallow(unet, x, timesteps, context, *rest):
@@ -357,54 +332,39 @@ def _dit_trace_device(patcher, requested_device):
 
 
 def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -> dict:
+    from . import arch as arch_mod
+
     act_dtype = quant.compute_dtype(precision)
     fp32_res = quant.uses_fp32_residual(precision)
     trace_dev = _dit_trace_device(patcher, device)
-    model = _fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype)
+    model = _randomize(compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype), trace_dev)
     onnx_path = os.path.join(folder, "unet.onnx")
+    head_half = arch_mod.dit_head_dim(arch.kind, model) // 2
+    base_axes = {"timesteps": {0: "batch"}, "encoder_hidden_states": {0: "batch", 1: "context"}}
 
     if arch.kind == "anima":
-        head_dim = int(model.blocks[0].self_attn.head_dim)
         h_p, w_p = 4, 4
         names = ["sample", "timesteps", "encoder_hidden_states", "rope"]
         inputs = (
             torch.randn(2, arch.in_channels, 1, h_p * 2, w_p * 2, dtype=act_dtype, device=trace_dev),
             torch.rand(2, device=trace_dev, dtype=torch.float32),
             torch.randn(2, 8, arch.context_dim, dtype=act_dtype, device=trace_dev),
-            torch.randn(1, h_p, w_p, 1, head_dim // 2, 2, dtype=torch.float32, device=trace_dev),
+            torch.randn(1, h_p, w_p, 1, head_half, 2, dtype=torch.float32, device=trace_dev),
         )
-        axes = {
-            "sample": {0: "batch", 3: "height", 4: "width"},
-            "timesteps": {0: "batch"},
-            "encoder_hidden_states": {0: "batch", 1: "context"},
-            "rope": {1: "patch_h", 2: "patch_w"},
-            "latent": {0: "batch", 3: "height", 4: "width"},
-        }
-        full_fn = lambda m, x, t, c, r: dit.anima_traceable_forward(
-            m, x, t, c, r, fp32_residual=fp32_res, attn_fn=_optimized_attention
-        )
+        axes = {**base_axes, "sample": {0: "batch", 3: "height", 4: "width"}, "rope": {1: "patch_h", 2: "patch_w"}, "latent": {0: "batch", 3: "height", 4: "width"}}
+        full_fn = lambda m, x, t, c, r: dit.anima_traceable_forward(m, x, t, c, r, fp32_residual=fp32_res, attn_fn=_optimized_attention)
     elif arch.kind == "moss_image":
-        head_dim = int(model.layers[0].q_norm.weight.shape[0])
         h_lat, w_lat, s_txt = 4, 4, 6
         names = ["sample", "timesteps", "encoder_hidden_states", "rope_img", "rope_txt"]
         inputs = (
             torch.randn(2, arch.in_channels, h_lat, w_lat, dtype=act_dtype, device=trace_dev),
             torch.rand(2, device=trace_dev, dtype=torch.float32),
             torch.randn(2, s_txt, arch.context_dim, dtype=act_dtype, device=trace_dev),
-            torch.randn(1, h_lat, w_lat, 1, head_dim // 2, 2, dtype=torch.float32, device=trace_dev),
-            torch.randn(1, s_txt, 1, head_dim // 2, 2, dtype=torch.float32, device=trace_dev),
+            torch.randn(1, h_lat, w_lat, 1, head_half, 2, dtype=torch.float32, device=trace_dev),
+            torch.randn(1, s_txt, 1, head_half, 2, dtype=torch.float32, device=trace_dev),
         )
-        axes = {
-            "sample": {0: "batch", 2: "height", 3: "width"},
-            "timesteps": {0: "batch"},
-            "encoder_hidden_states": {0: "batch", 1: "context"},
-            "rope_img": {1: "height", 2: "width"},
-            "rope_txt": {1: "context"},
-            "latent": {0: "batch", 2: "height", 3: "width"},
-        }
-        full_fn = lambda m, x, t, c, ri, rt: dit.moss_traceable_forward(
-            m, x, t, c, ri, rt, fp32_residual=fp32_res, attn_fn=_optimized_attention
-        )
+        axes = {**base_axes, "sample": DYNAMIC_AXES["sample"], "rope_img": {1: "height", 2: "width"}, "rope_txt": {1: "context"}, "latent": DYNAMIC_AXES["latent"]}
+        full_fn = lambda m, x, t, c, ri, rt: dit.moss_traceable_forward(m, x, t, c, ri, rt, fp32_residual=fp32_res, attn_fn=_optimized_attention)
     else:
         raise ValueError(f"Unsupported DiT kind {arch.kind!r}")
 
@@ -417,25 +377,15 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
             with contextlib.suppress(AttributeError):
                 del model.forward
 
-    exported = {k: list(v.shape) for k, v in model.state_dict(keep_vars=True).items()}
+    exported = _finish_export(model)
     del model, inputs
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _release_export_memory()
 
-    dm = patcher.model.diffusion_model
-    loaded = {k: list(v.shape) for k, v in {**dm.state_dict(keep_vars=True), **dict(dm.named_parameters())}.items()}
     wb_full = []
     full_shapes = _weightless_graph(
-        onnx_path, names, (exported, loaded), quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_full, arch=arch
+        onnx_path, names, (exported, _loaded_shapes(patcher)), quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_full, arch=arch
     )
-    return {
-        "unet": full_shapes,
-        "shallow": None,
-        "deep": None,
-        "weight_bytes": wb_full[0] if wb_full else sum(math.prod(s) * 2 for s in full_shapes.values()),
-        "precision": precision,
-    }
+    return {"unet": full_shapes, "shallow": None, "deep": None, "weight_bytes": wb_full[0], "precision": precision}
 
 
 @common.inference_mode
@@ -444,7 +394,7 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
     if arch.is_dit:
         prec = precision or store.active_precision(arch, patcher)
         return _export_dit_onnx(arch, patcher, folder, device, prec)
-    unet = _fresh_unet(unet_config(patcher), device, dtype)
+    unet = _randomize(compat.fresh_unet(unet_config(patcher), device, dtype), device)
     names = [n for n in INPUTS if n != "y" or arch.adm_channels]
     inputs = [
         torch.randn(2, arch.in_channels, 64, 64, dtype=dtype, device=device),
@@ -463,7 +413,7 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
             scale = inputs[0].shape[2] // deep.shape[2]
             axes["deep"] = {0: "batch", 2: "height", 3: "width"} if scale == 1 else {0: "batch", 2: "deep_height", 3: "deep_width"}
             info = {"channels": int(deep.shape[1]), "scale": int(scale), "branch": speed.BRANCH, "latent_channels": int(unet.out_channels)}
-            unet.forward = types.MethodType(_as_full, unet)  # on the UNet itself so the weights keep their names
+            unet.forward = types.MethodType(speed.full_forward, unet)  # on the UNet itself so the weights keep their names
             torch.onnx.export(unet, tuple(inputs), paths["unet"], input_names=names, output_names=["latent", "deep"], dynamic_axes=axes, **ONNX_KWARGS)
         except Exception as e:
             logger.warning(f"Couldn't export the UNet for Speed Hacks, so these engines are built without them: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
@@ -485,13 +435,10 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
         finally:
             with contextlib.suppress(AttributeError):
                 del unet.forward
-    exported = {k: list(v.shape) for k, v in unet.state_dict(keep_vars=True).items()}
+    exported = _finish_export(unet)
     del unet, inputs, deep
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    dm = patcher.model.diffusion_model
-    loaded = {k: list(v.shape) for k, v in {**dm.state_dict(keep_vars=True), **dict(dm.named_parameters())}.items()}
+    _release_export_memory()
+    loaded = _loaded_shapes(patcher)
     result = {"unet": _weightless_graph(paths["unet"], names, (exported, loaded)), "shallow": None, "deep": info}
     if shallow:
         try:
@@ -630,11 +577,16 @@ def run_builder(job_path: str, progress=None) -> dict:
     return result
 
 
+def _run_job(job: dict, path: str, step) -> dict:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(job, f)
+    return run_builder(path, step)
+
+
 def _build_plan(job: dict, folder: str, step, strip: bool = True) -> dict:
+    job_path = os.path.join(folder, "job.json")
     for s in ((True, False) if strip else (False,)):
-        with open(os.path.join(folder, "job.json"), "w", encoding="utf-8") as f:
-            json.dump({**job, "strip": s}, f)
-        result = run_builder(os.path.join(folder, "job.json"), step)
+        result = _run_job({**job, "strip": s}, job_path, step)
         result["stripped"] = s
         if not result.get("retry_without_strip"):
             return result
@@ -643,10 +595,7 @@ def _build_plan(job: dict, folder: str, step, strip: bool = True) -> dict:
 
 
 def _build_batch(batch_job: dict, folder: str, step) -> dict:
-    job_path = os.path.join(folder, "batch.json")
-    with open(job_path, "w", encoding="utf-8") as f:
-        json.dump(batch_job, f)
-    return run_builder(job_path, step)
+    return _run_job(batch_job, os.path.join(folder, "batch.json"), step)
 
 
 SHALLOW_SHARE = 0.15

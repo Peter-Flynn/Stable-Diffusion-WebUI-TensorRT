@@ -62,7 +62,7 @@ class Fallback(Exception):
 
 
 class _CallTorch(Exception):
-    # Raised by Pass.run to run a single mid-pass call on PyTorch while keeping the current TRT engine resident in VRAM.
+    # Raised by Pass.run to run a call on PyTorch (either side-by-side with a resident engine or while paused in _torch_mode).
     pass
 
 
@@ -73,13 +73,6 @@ class TensorRTUNet:
         return iter(())
 
 
-class _Shape:
-    __slots__ = ("shape",)
-
-    def __init__(self, shape: tuple):
-        self.shape = shape
-
-
 def _padded_hw(arch, h: int, w: int) -> tuple:
     if arch.kind == "anima":
         return h + (h & 1), w + (w & 1)
@@ -88,19 +81,59 @@ def _padded_hw(arch, h: int, w: int) -> tuple:
 
 def _took_key(model, x, unet_batch: int = None) -> tuple:
     arch = model.record.arch
-    b, _, h, w = arch.spatial(x.shape)
+    shape = x.shape if hasattr(x, "shape") else x
+    b, _, h, w = arch.spatial(shape)
     h, w = _padded_hw(arch, h, w)
-    found = _call_shapes(model, x, unet_batch=unet_batch)
+    found = _call_shapes(model, shape, unet_batch=unet_batch)
     batch = found[1]["sample"][0] if found is not None else (unet_batch if unet_batch is not None else 2 * b)
     return (batch, h, w)
 
 
-def call_bytes(model, patcher, x, unet_batch: int = None) -> int:
-    arch = model.record.arch
-    batch, h, w = _took_key(model, x, unet_batch=unet_batch)
-    if arch.is_dit:
-        return working.call_bytes(arch, patcher, batch, w * arch.downscale, h * arch.downscale, precision=model.record.precision)
-    return working.call_bytes(arch, patcher, batch, w * arch.downscale, h * arch.downscale)
+def _call_bytes_for(arch, patcher, batch: int, h: int, w: int, precision=None) -> int:
+    kw = {"precision": precision} if (arch.is_dit and precision is not None) else {}
+    return working.call_bytes(arch, patcher, batch, w * arch.downscale, h * arch.downscale, **kw)
+
+
+def _call_vram(model, patcher, x, unet_batch: int = None, *, with_took: bool = True) -> int:
+    key = _took_key(model, x, unet_batch=unet_batch)
+    cb = _call_bytes_for(model.record.arch, patcher, *key, model.record.precision)
+    return max(cb, model.took.get(key, 0)) if with_took else cb
+
+
+def _load_bytes(model, want_shallow: bool, weights=None) -> int:
+    if model.loaded:
+        return model._serialized_size("shallow") if want_shallow and not model.shallow_loaded else 0
+    return model.full(want_shallow, model._kept(weights))
+
+
+def _obtainable(dev, keep=(), *, engines: bool = True, at_least: int = None) -> int:
+    res = common.reserve()
+    want = None if at_least is None else max(0, at_least) + res
+    return common.obtainable(dev, keep=keep, engines=engines, at_least=want) - res
+
+
+def _make_room_evicting(need: int, dev, keep) -> int:
+    free = common.make_room(need, dev, keep)
+    if free < need:
+        with _evictable():
+            free = common.make_room(need, dev, keep)
+    return free
+
+
+def _free_all(dev, keep, *, soft: bool = False):
+    with _evictable():
+        freed = common.inference_mode(common.mm().free_memory)(sys.maxsize // 2, dev, keep_loaded=keep)
+    if soft:
+        common.mm().soft_empty_cache(force=True)
+    else:
+        common.trim()
+    return freed
+
+
+def _is_oom(error, failures: int) -> bool:
+    from . import engine as engine_mod
+
+    return isinstance(error, torch.cuda.OutOfMemoryError) or gpu.failures() != failures or engine_mod.LOGGER.out_of_memory
 
 
 class DoesNotFit(RuntimeError):
@@ -160,9 +193,7 @@ class TrtModel:
         return total
 
     def model_size(self):
-        if self.loaded:
-            return gpu.held(self.owner)
-        return self.full(bool(self.hacks and self.want_shallow))
+        return gpu.held(self.owner) if self.loaded else self.full(bool(self.hacks and self.want_shallow))
 
     def loaded_size(self):
         return self.model_size() if self.loaded else 0
@@ -189,6 +220,31 @@ class TrtModel:
     def is_clone(self, other):
         return other is self
 
+    def _drop_shallow(self, *, account: bool = False, grew: int = 0):
+        engine = self.shallow
+        if account and not gpu.counting(self.owner):
+            if gpu.attached():
+                before, prev_extra = gpu.ledger(self.owner), engine.extra
+                engine.unload()
+                if (base_freed := max(0, before - gpu.ledger(self.owner) - prev_extra)):
+                    gpu.unloaded(self.owner, base_freed)
+            else:
+                engine.release_activations()
+                before = None
+                with contextlib.suppress(Exception):
+                    before = gpu.in_use()
+                engine.unload()
+                if before is not None:
+                    with contextlib.suppress(Exception):
+                        if (base_freed := max(0, before - gpu.in_use())):
+                            gpu.unloaded(self.owner, base_freed)
+        else:
+            engine.unload()
+            if grew:
+                gpu.unloaded(self.owner, grew)
+        self.applied.pop("shallow", None)
+        self.want_shallow, self.shallow_failed = False, True
+
     def partially_load(self, device, extra_memory=0, force_patch_weights=False):
         from . import engine as engine_mod
 
@@ -208,7 +264,7 @@ class TrtModel:
                 self._discard()
             for attempt in (0, 1):
                 self.weights, self.want_shallow = weights, want_shallow
-                load, failures = {}, gpu.failures()
+                failures = gpu.failures()
                 try:
                     kept = self._kept()
                     need = self.full(shallow, kept)
@@ -216,14 +272,13 @@ class TrtModel:
                         common.make_room(common.padded(need), self.load_device)
                     else:
                         with _evictable():
-                            common.make_room(common.obtainable(self.load_device) - common.reserve(), self.load_device)
-                    with gpu.loading(self.owner) as load:
+                            common.make_room(_obtainable(self.load_device), self.load_device)
+                    with gpu.loading(self.owner):
                         engine = self._engines()
                         self.applied = {}
                         plan_seconds = self._load("unet", engine, kept)
-                    with gpu.loading(self.owner) as rest:
+                    with gpu.loading(self.owner):
                         refit, more, kept = self._load_engines(kept, retry_oom=not attempt)
-                    load["failures"] = load.get("failures", 0) + rest.get("failures", 0)
                     plan_seconds += more
                     break
                 except Exception as e:
@@ -233,7 +288,7 @@ class TrtModel:
                     self._discard()
                     if attempt:
                         raise
-                    ran_out = isinstance(e, torch.cuda.OutOfMemoryError) or bool(load.get("failures")) or gpu.failures() != failures or engine_mod.LOGGER.out_of_memory
+                    ran_out = _is_oom(e, failures)
                     if past and not ran_out and engine_mod.own_allocator(failures, self.owner, e):
                         continue
                     if gpu.attached() and not ran_out:  # didn't run out: more room won't help
@@ -262,13 +317,10 @@ class TrtModel:
             try:
                 plan_seconds += self._load("shallow", self.shallow, kept)
             except Exception as e:
-                ran_out = isinstance(e, torch.cuda.OutOfMemoryError) or gpu.failures() != failures or engine_mod.LOGGER.out_of_memory
-                if retry_oom and ran_out:
+                if retry_oom and _is_oom(e, failures):
                     raise
                 notify(f"Couldn't load the Speed Hacks part of the {self.name}, so it runs without Speed Hacks: {e}")
-                self.shallow.unload()
-                self.applied.pop("shallow", None)
-                self.want_shallow, self.shallow_failed = False, True
+                self._drop_shallow()
         refit = self.sync(quiet=True, retry_shallow_oom=retry_oom)
         return refit, plan_seconds, kept
 
@@ -289,8 +341,6 @@ class TrtModel:
                     logger.info(f"The system took back RAM the {self.name} was kept in; loading its plan and refitting it instead.")
                     refits.drop(self.record.key, role)
                 else:
-                    from .engine import LOGGER
-
                     failures = gpu.failures()
                     try:
                         seconds = engine.load(serialized)
@@ -298,7 +348,7 @@ class TrtModel:
                         return seconds
                     except Exception as e:
                         engine.unload()
-                        if gpu.failures() != failures or LOGGER.out_of_memory:
+                        if _is_oom(e, failures):
                             raise  # out of VRAM, not a bad copy: partially_load makes more room and loads it again
                         logger.info(f"Couldn't load the {self.name} from RAM ({e}); loading its plan and refitting it instead.")
                         refits.drop(self.record.key, role)
@@ -342,6 +392,13 @@ class TrtModel:
         blobs = dict(entry.blobs) if entry is not None else {}
         signatures = dict(entry.signatures) if entry is not None else {}
         made = []
+
+        def _drop_made():
+            for blob in made:
+                blob.free()
+            for blob in made:
+                blob.wait_fill()
+
         try:
             for role in todo:
 
@@ -352,17 +409,11 @@ class TrtModel:
                 made.append(refits.store_async(loaded[role].serialize(), on_error=_failed))
                 blobs[role], signatures[role] = made[-1], dict(self.applied[role])
         except BaseException:
-            for blob in made:
-                blob.free()
-            for blob in made:
-                blob.wait_fill()
+            _drop_made()
             raise
         kept = refits.Kept(signatures, blobs, label, self._source())
         if not refits.put(key, kept, expected=entry):
-            for blob in made:
-                blob.free()
-            for blob in made:
-                blob.wait_fill()
+            _drop_made()
             return
         count, total = refits.held()
         logger.info(f"Kept the {label} in RAM ({common.gib(kept.nbytes)}, {time.time() - start:.1f}s); {count} kept in all, {common.gib(total)}.")
@@ -389,12 +440,9 @@ class TrtModel:
     def load_shallow(self):
         if not self.loaded or self.shallow is None or self.shallow.loaded:
             return
-        kept = self._kept() if self.weights is not None else None
+        kept = self._kept()
         need = common.padded(self.full(True, kept) - self.full(False, kept))
-        keep = _loaded_entries(self)
-        if common.make_room(need, self.load_device, keep) < need:
-            with _evictable():
-                common.make_room(need, self.load_device, keep)
+        _make_room_evicting(need, self.load_device, _loaded_entries(self))
         start = time.time()
         load = {}
         try:
@@ -402,10 +450,7 @@ class TrtModel:
                 self._load("shallow", self.shallow, kept)
                 self.sync(quiet=True, drop_shallow=False)
         except Exception:
-            self.shallow.unload()
-            gpu.unloaded(self.owner, load.get("grew", 0))
-            self.applied.pop("shallow", None)
-            self.want_shallow, self.shallow_failed = False, True
+            self._drop_shallow(grew=load.get("grew", 0))
             raise
         logger.info(f"Loaded the Speed Hacks part of the {self.name} in {time.time() - start:.1f}s; the engine holds {common.gib(gpu.held(self.owner))} of VRAM with it.")
 
@@ -450,14 +495,8 @@ class TrtModel:
             can_retry_unet = role == "unet" and not gpu.counting(self.owner)
             if can_retry_unet and len(changed) >= 16 and common.free(self.load_device, at_least=1 << 30) < (1 << 30):
                 # Free evictable non-engines (CLIP/VAE) before a large live refit so GPU staging fits without touching other UNet engines.
-                keep_engines = [
-                    lm for lm in common.mm().current_loaded_models
-                    if lm.model is not None and (lm.model is self or self.is_clone(lm.model) or getattr(lm.model, "evicted_last", False))
-                ]
-                common.make_room(1 << 30, self.load_device, keep_engines)
-            seconds = None
-            pt_count = 0
-            dropped = False
+                common.make_room(1 << 30, self.load_device, _loaded_entries(self, engines=True))
+            seconds, pt_count, dropped = None, 0, False
             for attempt in (0, 1) if can_retry_unet else (0,):
                 engine_mod.LOGGER.clear()
                 failures = gpu.failures()
@@ -467,41 +506,16 @@ class TrtModel:
                     pt_count = getattr(weights, "passthrough_count", 0) - pt_before
                     break
                 except Exception as e:
-                    ran_out = isinstance(e, torch.cuda.OutOfMemoryError) or gpu.failures() != failures or engine_mod.LOGGER.out_of_memory
+                    ran_out = _is_oom(e, failures)
                     if can_retry_unet and ran_out and not attempt:
                         e.__traceback__ = None
-                        with _evictable():
-                            common.inference_mode(common.mm().free_memory)(sys.maxsize // 2, self.load_device, keep_loaded=_loaded_entries(self))
-                        common.trim()
+                        _free_all(self.load_device, _loaded_entries(self))
                         continue
-                    if role != "shallow" or not drop_shallow:
-                        raise
-                    if retry_shallow_oom and ran_out:
+                    if role != "shallow" or not drop_shallow or (retry_shallow_oom and ran_out):
                         raise
                     notify(f"Couldn't refit the Speed Hacks part of the {self.name}, so it runs without Speed Hacks: {e}")
                     e.__traceback__ = None
-                    if gpu.counting(self.owner):
-                        engine.unload()
-                    elif gpu.attached():
-                        before, prev_extra = gpu.ledger(self.owner), engine.extra
-                        engine.unload()
-                        base_freed = max(0, before - gpu.ledger(self.owner) - prev_extra)
-                        if base_freed:
-                            gpu.unloaded(self.owner, base_freed)
-                    else:
-                        engine.release_activations()
-                        try:
-                            before = gpu.in_use()
-                        except Exception:
-                            before = None
-                        engine.unload()
-                        if before is not None:
-                            with contextlib.suppress(Exception):
-                                base_freed = max(0, before - gpu.in_use())
-                                if base_freed:
-                                    gpu.unloaded(self.owner, base_freed)
-                    self.applied.pop("shallow", None)
-                    self.want_shallow, self.shallow_failed = False, True
+                    self._drop_shallow(account=True)
                     dropped = True
                     break
             if dropped:
@@ -529,8 +543,14 @@ def _refit_times(refit: dict) -> str:
     return f"refitted {refit['count']} weights{note} in {refit['seconds']:.1f}s"
 
 
-def _loaded_entries(*models):
-    return [lm for lm in common.mm().current_loaded_models if lm.model is not None and any(lm.model is m or m.is_clone(lm.model) for m in models)]
+def _loaded_entries(*models, engines: bool = False):
+    return [
+        lm for lm in common.mm().current_loaded_models
+        if lm.model is not None and (
+            (engines and getattr(lm.model, "evicted_last", False))
+            or any(lm.model is m or m.is_clone(lm.model) for m in models)
+        )
+    ]
 
 
 @inference_mode
@@ -544,6 +564,17 @@ def _unload(model: TrtModel, keep: bool = True):
         model.detach()
     finally:
         model.keep = True
+
+
+def _arena_bytes(model: TrtModel) -> int:
+    arena = model.engine.arena.memory if model.engine is not None else None
+    return arena.numel() if arena is not None else 0
+
+
+def _drop_unloaded(record):
+    failed = _models.get(record.key)
+    if failed is not None and failed.opened and not failed.loaded:
+        _unload(failed, keep=False)
 
 
 def end_pass():
@@ -656,12 +687,8 @@ def _unsupported(patcher, arch=None) -> str:
         return "torch.compile"
     if patcher.model_options.get("sampler_calc_cond_batch_function") is not None:
         return "Skip Layer Guidance"
-    if arch is not None and arch.is_dit and compat.is_neo():
-        with contextlib.suppress(Exception):
-            from backend.args import dynamic_args
-
-            if getattr(dynamic_args, "ref_latents", None):
-                return "reference images (Edit mode)"
+    if arch is not None and arch.is_dit and _has_ref_latents():
+        return "reference images (Edit mode)"
     module = getattr(kmodel, "diffusion_model", None)
     if module is not None:
         paddings = {m.padding_mode for m in module.modules() if isinstance(m, torch.nn.Conv2d) and m.padding_mode != "zeros"}
@@ -732,9 +759,7 @@ def _evictable():
 
 
 def _wrap_free_memory(original):
-    # reForge evicts models until its estimate of a load's needs fits. Engines are the costliest to bring back, so they
-    # go last, and only if evicting them makes the estimate fit: a worst-case estimate nothing could meet (e.g. a large
-    # VAE decode in FP32) no longer takes the engine along; the load makes do with what's free, as it does anyway.
+    # Engines are costliest to bring back, so they go last, LRU-first, and only when evicting them meets memory_required.
     def free_memory(memory_required, device, keep_loaded=[]):
         if _no_free:
             return []
@@ -746,29 +771,18 @@ def _wrap_free_memory(original):
         engines = []
         if not getattr(mm, "DISABLE_SMART_MEMORY", False):
             engines = [lm for lm in mm.current_loaded_models if getattr(lm.model, "evicted_last", False) and lm.device == device and lm not in keep]
-        if _evicting:
-            if len(engines) <= 1:
-                return original(memory_required, device, keep)
-            unloaded = original(memory_required, device, keep + engines)
-            ordered = sorted(engines, key=lambda lm: _use_order.get(getattr(getattr(lm.model, "record", None), "key", None), 0))
-            for i in range(1, len(ordered) + 1):
-                if mm.get_free_memory(device) >= memory_required:
-                    break
-                unloaded += original(memory_required, device, keep + ordered[i:])
-            return unloaded
-        if not engines:
+        if not engines or (_evicting and len(engines) <= 1):
             return original(memory_required, device, keep)
         unloaded = original(memory_required, device, keep + engines)
         short = memory_required - mm.get_free_memory(device)
-        if 0 < short <= sum(lm.model_loaded_memory() for lm in engines):
+        if short > 0 and (_evicting or short <= sum(lm.model_loaded_memory() for lm in engines)):
             ordered = sorted(engines, key=lambda lm: _use_order.get(getattr(getattr(lm.model, "record", None), "key", None), 0))
             for i in range(1, len(ordered) + 1):
                 unloaded += original(memory_required, device, keep + ordered[i:])
-                if mm.get_free_memory(device) >= memory_required:
+                if i < len(ordered) and mm.get_free_memory(device) >= memory_required:
                     break
         return unloaded
 
-    free_memory._trt_original = original
     return free_memory
 
 
@@ -791,7 +805,6 @@ def _wrap_get_free_memory(original):
             return (driver, max(cached, 0)) if total < driver else result
         return max(result, driver)
 
-    get_free_memory._trt_original = original
     return get_free_memory
 
 
@@ -800,7 +813,6 @@ def _wrap_unload_all(original):
         with _evictable(), common.on_device():
             return original(*args, **kwargs)
 
-    unload_all_models._trt_original = original
     return unload_all_models
 
 
@@ -883,8 +895,6 @@ class Pass:
         self._no_coexist = False
         self._torch_snap = None
         self._torch_mode = False
-        self._torch_eval_id = -1
-        self._torch_eval_shapes = []
         self._torch_joint_key = None
         self._torch_stable_evals = 0
         self._torch_resumes = 0
@@ -897,22 +907,12 @@ class Pass:
             self._watch_apply_model(model)
 
     def _need_for(self, model: TrtModel, want_shallow: bool, call_shape: tuple = None, min_calls: int = 0) -> int:
-        if model.loaded:
-            load_need = model._serialized_size("shallow") if want_shallow and not model.shallow_loaded else 0
-        else:
-            load_need = model.full(want_shallow, model._kept(self.weights))
+        load_need = _load_bytes(model, want_shallow, self.weights)
         if call_shape is not None:
-            padded, h, w = call_shape
-            ds = self.arch.downscale
-            cb = (
-                working.call_bytes(model.record.arch, self.patcher, padded, w * ds, h * ds, precision=model.record.precision)
-                if self.arch.is_dit
-                else working.call_bytes(model.record.arch, self.patcher, padded, w * ds, h * ds)
-            )
-            calls = max(cb, model.took.get((padded, h, w), 0))
+            cb = _call_bytes_for(model.record.arch, self.patcher, *call_shape, model.record.precision)
+            calls = max(cb, model.took.get(call_shape, 0))
         else:
-            shape = _Shape(self._x_shape)
-            calls = max(call_bytes(model, self.patcher, shape), model.took.get(_took_key(model, shape), 0))
+            calls = _call_vram(model, self.patcher, self._x_shape)
         return common.padded(load_need + max(calls, min_calls))
 
     def _snapshot_torch_cpu(self):
@@ -934,7 +934,8 @@ class Pass:
         model = getattr(self.patcher, "model", None)
         if not isinstance(model, torch.nn.Module):
             return
-        if getattr(model, "current_weight_patches_uuid", None) != getattr(self.patcher, "patches_uuid", None):
+        uuid = getattr(self.patcher, "patches_uuid", None)
+        if getattr(model, "current_weight_patches_uuid", None) != uuid:
             return
         try:
             if refits.memory()[0] < self.patcher.model_size() + (2 << 30):
@@ -954,9 +955,7 @@ class Pass:
             for name, b in mod._buffers.items():
                 if b is not None and b.device == off:
                     bufs.append((mod, name, b))
-            a = {}
-            for k in ("weight_function", "bias_function"):
-                a[k] = list(mod.__dict__[k]) if k in mod.__dict__ else _MISSING
+            a = {k: list(mod.__dict__[k]) if k in mod.__dict__ else _MISSING for k in ("weight_function", "bias_function")}
             for k in compat.SNAPSHOT_ATTRS:
                 a[k] = mod.__dict__.get(k, _MISSING)
             if a:
@@ -966,8 +965,8 @@ class Pass:
             getattr(model, "lowvram_patch_counter", 0),
             getattr(model, "model_loaded_weight_memory", 0),
             model.__dict__.get("device", _MISSING),
-            getattr(model, "current_weight_patches_uuid", None),
-            getattr(self.patcher, "patches_uuid", None),
+            uuid,
+            uuid,
             self.patcher.__dict__.get("current_device", _MISSING),
             model.__dict__.get("model_offload_buffer_memory", _MISSING),
         )
@@ -1009,46 +1008,38 @@ class Pass:
         # Streams CPU UNet parameters into <=64 MiB GPU slabs (ordered by ModelPatcher._load_list() so partially_unload
         # releases them incrementally) via double-buffered pinned DMA and merges standard LoRAs in-place on GPU, so
         # reForge/Neo's partially_load() only performs bookkeeping instead of 1,680 pageable copies.
-        if self._torch_snap is None or dev.type != "cuda":
-            return
-        if compat.pin_shared_memory(common.mm()):
+        if self._torch_snap is None or dev.type != "cuda" or compat.pin_shared_memory(common.mm()):
             return
         entries = compat.load_list_entries(self.patcher)
         if entries is None:
             return
         model = self.patcher.model
         off = torch.device(self.patcher.offload_device)
-        if off.type != "cpu":
-            return
         patches = getattr(self.patcher, "patches", None) or {}
-        wwp = getattr(self.patcher, "weight_wrapper_patches", None) or {}
         self.weights.refresh()
-        use_lora = (
-            bool(patches)
-            and self.weights.patches is patches
-            and self.weights.module is getattr(model, "diffusion_model", None)
-        )
+        use_lora = bool(patches) and self.weights.patches is patches and self.weights.module is getattr(model, "diffusion_model", None)
         prefix_dm = "diffusion_model."
-        align256 = lambda n: (n + 255) & ~255
-        align16 = lambda n: (n + 15) & ~15
+        align256, align16 = lambda n: (n + 255) & ~255, compat.align16
         safe_dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64, torch.int32, torch.int64, torch.uint8, torch.int8)
         lora_dtypes = (torch.float16, torch.bfloat16, torch.float32)
 
-        param_refs = collections.Counter()
-        for mod in model.modules():
-            for p in mod._parameters.values():
-                if p is not None:
-                    param_refs[id(p)] += 1
+        param_refs = collections.Counter(id(p) for mod in model.modules() for p in mod._parameters.values() if p is not None)
+
+        def _ok_param(mod, name, p, dtypes) -> bool:
+            return (
+                p.device == off
+                and param_refs[id(p)] == 1
+                and type(p.data) is torch.Tensor
+                and p.data.dtype in dtypes
+                and p.data.is_contiguous()
+                and p.numel() > 0
+                and not callable(getattr(mod, f"convert_{name}", None))
+            )
 
         slab_cap = 64 << 20
-        slab_groups = []
-        cur_direct, cur_lora, cur_bytes = [], [], 0
-        lora_mods = []
-        seen_p = set()
-
+        slab_groups, cur_direct, cur_lora, cur_bytes, lora_mods, seen_p = [], [], [], 0, [], set()
         for prefix, mod, param_names in entries:
-            mod_patched = []
-            mod_direct = []
+            mod_patched, mod_direct = [], []
             for name in param_names:
                 p = mod._parameters.get(name)
                 if p is None or id(p) in seen_p:
@@ -1057,45 +1048,22 @@ class Pass:
                 full_key = f"{prefix}.{name}" if prefix else name
                 if full_key in patches:
                     mod_patched.append((name, full_key, p))
-                elif (
-                    p.device == off
-                    and param_refs[id(p)] == 1
-                    and type(p.data) is torch.Tensor
-                    and p.data.dtype in safe_dtypes
-                    and p.data.is_contiguous()
-                    and p.numel() > 0
-                    and not callable(getattr(mod, f"convert_{name}", None))
-                ):
+                elif _ok_param(mod, name, p, safe_dtypes):
                     d = p.data
                     nb = d.numel() * d.element_size()
                     mod_direct.append((p, d, nb, align256(nb)))
-            # Patched modules without cast_weights/parameters_manual_cast are skipped by ModelPatcher.partially_unload();
-            # leave the whole module to reForge/Neo so it can never pin a shared slab.
+            # Patched modules without cast_weights/parameters_manual_cast are skipped by partially_unload(); leave to WebUI.
             if mod_patched and not compat.has_cast_weights(mod):
                 continue
             mod_lora = []
             if mod_patched and use_lora and not compat.is_patched_weights(mod):
-                cand = []
-                ok_mod = True
+                cand, ok_mod = [], True
                 for name, full_key, p in mod_patched:
-                    if (
-                        not full_key.startswith(prefix_dm)
-                        or full_key in wwp
-                        or p.device != off
-                        or param_refs[id(p)] != 1
-                        or type(p.data) is not torch.Tensor
-                        or p.data.dtype not in lora_dtypes
-                        or not p.data.is_contiguous()
-                        or p.numel() == 0
-                        or callable(getattr(mod, f"convert_{name}", None))
-                    ):
+                    if not full_key.startswith(prefix_dm) or not _ok_param(mod, name, p, lora_dtypes):
                         ok_mod = False
                         break
                     short = full_key[len(prefix_dm):]
-                    if self.weights.params.get(short) is not p:
-                        ok_mod = False
-                        break
-                    items = self.weights.fast_lora(short)
+                    items = self.weights.fast_lora(short) if self.weights.params.get(short) is p else None
                     if items is None or any((u.is_cuda and u.device != dev) or (dn.is_cuda and dn.device != dev) for u, dn, _ in items):
                         ok_mod = False
                         break
@@ -1117,9 +1085,7 @@ class Pass:
         if cur_bytes > 0:
             slab_groups.append((cur_direct, cur_lora))
 
-        slab_sizes = []
-        direct_plan = []
-        lora_plan = []
+        slab_sizes, direct_plan, lora_plan = [], [], []
         for slab_idx, (s_direct, s_lora) in enumerate(slab_groups):
             s_off = 0
             for p, d, nb, anb in s_direct:
@@ -1136,28 +1102,21 @@ class Pass:
 
         slabs = []
         pins = lora_gbufs = copy_stream = compute_stream = None
-        mutated = False
-        synced = False
-        failed = False
+        mutated = synced = failed = False
         try:
             with common.on_device(dev):
-                for s_total in slab_sizes:
-                    slabs.append(torch.empty(s_total, dtype=torch.uint8, device=dev))
+                slabs = [torch.empty(s_total, dtype=torch.uint8, device=dev) for s_total in slab_sizes]
                 chunk = min(slab_cap, total_aligned)
                 pins = [torch.empty(chunk, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
-                max_lora_bytes = 0
-                if lora_plan:
-                    for _, _, _, _, _, items, _ in lora_plan:
-                        l_nb = 0
-                        for u, dn, _ in items:
-                            if not u.is_cuda:
-                                l_nb += align16(u.numel() * u.element_size())
-                            if not dn.is_cuda:
-                                l_nb += align16(dn.numel() * dn.element_size())
-                        if l_nb > max_lora_bytes:
-                            max_lora_bytes = l_nb
-                    if max_lora_bytes > 0:
-                        lora_gbufs = [torch.empty(max_lora_bytes, dtype=torch.uint8, device=dev) for _ in range(2)]
+                max_lora_bytes = max(
+                    (
+                        sum(align16(t.numel() * t.element_size()) for u, dn, _ in items for t in (u, dn) if not t.is_cuda)
+                        for _, _, _, _, _, items, _ in lora_plan
+                    ),
+                    default=0,
+                )
+                if max_lora_bytes > 0:
+                    lora_gbufs = [torch.empty(max_lora_bytes, dtype=torch.uint8, device=dev) for _ in range(2)]
                 copy_stream = torch.cuda.Stream(device=dev)
                 compute_stream = torch.cuda.current_stream(dev)
                 ev_alloc = torch.cuda.Event()
@@ -1165,13 +1124,9 @@ class Pass:
                 copy_stream.wait_event(ev_alloc)
                 ev_copy = [torch.cuda.Event() for _ in range(2)]
                 ev_lora_use = [torch.cuda.Event() for _ in range(2)]
-                slot_used = [False, False]
-                lora_used = [False, False]
+                slot_used, lora_used = [False, False], [False, False]
 
-                slot = 0
-                p_off = 0
-                cur_slab = -1
-                s_base = 0
+                slot, p_off, cur_slab, s_base = 0, 0, -1, 0
 
                 def flush_direct():
                     nonlocal slot, p_off
@@ -1189,8 +1144,7 @@ class Pass:
                 for slab_idx, s_off, p, d, nb, anb in direct_plan:
                     if slab_idx != cur_slab or p_off + anb > chunk:
                         flush_direct()
-                        cur_slab = slab_idx
-                        s_base = s_off
+                        cur_slab, s_base = slab_idx, s_off
                     view = slabs[slab_idx][s_off : s_off + nb].view(d.dtype).view(d.shape)
                     if anb > chunk:
                         view.copy_(d)
@@ -1207,44 +1161,28 @@ class Pass:
                         slab_idx, off_s, full_key, p, d, items, nb = lora_plan[idx]
                         sview = slabs[slab_idx][off_s : off_s + nb].view(d.dtype).view(d.shape)
                         base_end = align16(nb)
-                        l_specs = []
-                        l_total = 0
-                        cpu_tensors = []
-                        for u, dn, sc in items:
-                            pair = []
-                            for t in (u, dn):
-                                if t.is_cuda:
-                                    pair.append(t)
-                                else:
-                                    tc = t if t.is_contiguous() else t.contiguous()
-                                    tnb = tc.numel() * tc.element_size()
-                                    pair.append((l_total, tnb, tc.dtype, tc.shape))
-                                    cpu_tensors.append((l_total, tnb, tc))
-                                    l_total = align16(l_total + tnb)
-                            l_specs.append((pair[0], pair[1], sc))
-                        if base_end + l_total > chunk or (l_total > 0 and lora_gbufs is None):
+                        l_tensors = [t if (t.is_cuda or t.is_contiguous()) else t.contiguous() for u, dn, _ in items for t in (u, dn)]
+                        packed = compat.plan_pack(l_tensors, dev) if any(not t.is_cuda for t in l_tensors) else None
+                        offsets, l_total, l_pin = packed if packed is not None else (None, 0, 0)
+                        if base_end + l_pin > chunk:
                             return None, sview, d, items, full_key, p
                         sl = idx & 1
                         if slot_used[sl]:
                             ev_copy[sl].synchronize()
                         pbuf = pins[sl]
                         pbuf[:nb].view(d.dtype).view(d.shape).copy_(d)
-                        for loff, tnb, tc in cpu_tensors:
-                            pbuf[base_end + loff : base_end + loff + tnb].view(tc.dtype).view(tc.shape).copy_(tc)
+                        if l_pin > 0:
+                            compat.fill_pinned(l_tensors, offsets, pbuf[base_end:])
                         with torch.cuda.stream(copy_stream):
                             if lora_used[sl]:
                                 copy_stream.wait_event(ev_lora_use[sl])
                             slabs[slab_idx][off_s : off_s + nb].copy_(pbuf[:nb], non_blocking=True)
                             if l_total > 0:
-                                lora_gbufs[sl][:l_total].copy_(pbuf[base_end : base_end + l_total], non_blocking=True)
+                                compat.dma_packed(l_tensors, offsets, l_total, l_pin, lora_gbufs[sl], pbuf[base_end:] if l_pin > 0 else None)
                             ev_copy[sl].record(copy_stream)
                         slot_used[sl] = True
-                        gbuf = lora_gbufs[sl] if lora_gbufs is not None else None
-                        g_items = []
-                        for us, ds, sc in l_specs:
-                            ug = us if isinstance(us, torch.Tensor) else gbuf[us[0] : us[0] + us[1]].view(us[2]).view(us[3])
-                            dg = ds if isinstance(ds, torch.Tensor) else gbuf[ds[0] : ds[0] + ds[1]].view(ds[2]).view(ds[3])
-                            g_items.append((ug, dg, sc))
+                        gviews = compat.staged_views(l_tensors, offsets, lora_gbufs[sl]) if l_total > 0 else l_tensors
+                        g_items = [(gviews[2 * i], gviews[2 * i + 1], sc) for i, (_, _, sc) in enumerate(items)]
                         return sl, sview, d, g_items, full_key, p
 
                     staged = stage_lora(0)
@@ -1275,18 +1213,16 @@ class Pass:
         except BaseException as e:
             failed = True
             if isinstance(e, Exception):
-                _clear_traceback(e)
+                common.clear_traceback(e)
                 logger.debug(f"Couldn't fast-upload PyTorch UNet weights; falling back to reForge loader: {e}")
             else:
                 raise
         finally:
             if not synced:
-                if copy_stream is not None:
-                    with contextlib.suppress(Exception):
-                        copy_stream.synchronize()
-                if compute_stream is not None:
-                    with contextlib.suppress(Exception):
-                        compute_stream.synchronize()
+                for s in (copy_stream, compute_stream):
+                    if s is not None:
+                        with contextlib.suppress(Exception):
+                            s.synchronize()
             if failed:
                 if mutated and self._torch_snap is not None:
                     with contextlib.suppress(Exception):
@@ -1338,14 +1274,12 @@ class Pass:
         if self._torch_snap is not None:
             self._unload_torch_weights(force=True)
             return
-        self._torch_partial = False
-        self._torch_fast_loaded = False
-        with contextlib.suppress(Exception):
-            with torch.inference_mode():
-                if hasattr(self.patcher, "detach"):
-                    self.patcher.detach()
-                else:
-                    self.patcher.partially_unload(self.patcher.offload_device, sys.maxsize)
+        self._torch_partial = self._torch_fast_loaded = False
+        with contextlib.suppress(Exception), torch.inference_mode():
+            if hasattr(self.patcher, "detach"):
+                self.patcher.detach()
+            else:
+                self.patcher.partially_unload(self.patcher.offload_device, sys.maxsize)
         with contextlib.suppress(Exception):
             self.weights.refresh()
         with contextlib.suppress(Exception):
@@ -1354,9 +1288,7 @@ class Pass:
     def _select(self, b: int, h: int, w: int, context: int):
         allow = self.arch.allow_context_repeat
         choice = profiles.select(self.shapes, b, h, w, context, prefer=self.preferred(), allow_context_repeat=allow)
-        if choice is None:
-            return None
-        if self.model is None or not self.model.loaded or self.slots[choice[0]][0].key == self.model.record.key:
+        if choice is None or self.model is None or not self.model.loaded or self.slots[choice[0]][0].key == self.model.record.key:
             return choice
         # Prefer another engine already resident in VRAM over loading an unloaded one from RAM or disk.
         loaded = {i for i, (r, _) in enumerate(self.slots) if (m := _models.get(r.key)) is not None and m.loaded}
@@ -1386,63 +1318,42 @@ class Pass:
         if self._anchor is None:
             return False
         ab, ah, aw, actx, _ = self._anchor
-        allow = self.arch.allow_context_repeat
-        return any(profiles.fit(s, ab, ah, aw, actx, allow_context_repeat=allow) is not None for s in record.profile_shapes)
+        return any(profiles.fit(s, ab, ah, aw, actx, allow_context_repeat=self.arch.allow_context_repeat) is not None for s in record.profile_shapes)
 
     def _anchor_act_bytes(self) -> int:
-        if self._anchor is not None and self.model is not None:
-            ab, ah, aw, _, _ = self._anchor
-            anchor_x = _Shape(self.arch.latent_shape(ab, ah, aw, self.channels))
-            if self.model.loaded and self._covers_anchor(self.model.record):
-                anchor_model = self.model
-            else:
-                slot_keys = {r.key for r, _ in self.slots}
-                anchor_model = next(
-                    (
-                        m for m in _models.values()
-                        if m.loaded and m.record.key in slot_keys and self._covers_anchor(m.record)
-                    ),
-                    self.model,
-                )
-            return max(
-                call_bytes(anchor_model, self.patcher, anchor_x, unet_batch=ab),
-                anchor_model.took.get(_took_key(anchor_model, anchor_x, unet_batch=ab), 0),
+        if self.model is None:
+            return 0
+        if self._anchor is None:
+            return _call_vram(self.model, self.patcher, self._x_shape)
+        ab, ah, aw, _, _ = self._anchor
+        if self.model.loaded and self._covers_anchor(self.model.record):
+            anchor_model = self.model
+        else:
+            slot_keys = {r.key for r, _ in self.slots}
+            anchor_model = next(
+                (m for m in _models.values() if m.loaded and m.record.key in slot_keys and self._covers_anchor(m.record)),
+                self.model,
             )
-        if self.model is not None:
-            xs = _Shape(self._x_shape)
-            return max(call_bytes(self.model, self.patcher, xs), self.model.took.get(_took_key(self.model, xs), 0))
-        return 0
+        return _call_vram(anchor_model, self.patcher, self.arch.latent_shape(ab, ah, aw, self.channels), unet_batch=ab)
 
     def _would_evict_current(self, target: TrtModel, want_shallow: bool, call_shape: tuple) -> bool:
         if target.record.key in self._evicts_anchor:
             return True
         need = self._need_for(target, want_shallow, call_shape, min_calls=self._anchor_act_bytes())
-        # Only stale engines from earlier passes count as freely evictable; evicting an active engine of this pass thrashes.
-        active = {k for k, ev in self._engine_eval.items() if (self._eval_id - ev) <= 2}
-        active.add(self.model.record.key)
+        active = {k for k, ev in self._engine_eval.items() if (self._eval_id - ev) <= 2} | {self.model.record.key}
         other_engines = sum(
             other.loaded_size() for other in _models.values()
             if other is not target and other.record.key not in active and other.loaded and other.load_device == target.load_device
         )
-        arena = self.model.engine.arena.memory if self.model.engine is not None else None
-        act_bytes = arena.numel() if arena is not None else 0
-        res = common.reserve()
-        want = max(0, need - other_engines - act_bytes + res)
-        avail = common.obtainable(target.load_device, keep=[target], engines=False, at_least=want) + other_engines + act_bytes - res
+        act_bytes = _arena_bytes(self.model)
+        avail = _obtainable(target.load_device, keep=[target], engines=False, at_least=need - other_engines - act_bytes) + other_engines + act_bytes
         return avail < need
 
     def _torch_act_bytes(self, shape: tuple) -> int:
         sb, sh, sw, _ = shape
-        ds = self.arch.downscale
-        if self.arch.is_dit:
-            est = working.call_bytes(
-                self.arch, self.patcher, sb, sw * ds, sh * ds,
-                precision=self.model.record.precision if self.model is not None else None,
-            )
-        else:
-            est = working.call_bytes(self.arch, self.patcher, sb, sw * ds, sh * ds)
+        est = _call_bytes_for(self.arch, self.patcher, sb, sh, sw, self.model.record.precision if self.model is not None else None)
         full_shape = list(self.arch.latent_shape(sb, sh, sw, self.channels))
-        try:
+        with contextlib.suppress(Exception):
             model = self.patcher.model
             fn = getattr(type(model), "memory_required", None)
             if callable(fn):
@@ -1456,22 +1367,44 @@ class Pass:
                         model.__dict__["memory_required"] = saved
             if pt and pt != float("inf"):
                 est = max(est, int(pt))
-        except Exception:
-            pass
         return est
 
     def _can_coexist_torch(self, dev, shape: tuple) -> tuple:
         if self._no_coexist or self.model is None:
             return False, 0, 0
-        main_act = self._anchor_act_bytes()
-        side_act = self._torch_act_bytes(shape)
-        headroom = max(common.padded(main_act), common.padded(side_act), 1024 << 20)
-        keep_trt = [m for m in _models.values() if m.loaded]
+        headroom = max(common.padded(self._anchor_act_bytes()), common.padded(self._torch_act_bytes(shape)), 1024 << 20)
         missing = 0 if self._torch_partial else max(0, self.patcher.model_size() - self.patcher.loaded_size())
-        res = common.reserve()
         want = headroom + missing
-        avail = common.obtainable(dev, keep=[self.patcher, *keep_trt], engines=False, at_least=want + res) - res
-        return avail >= want, headroom, missing
+        return _obtainable(dev, keep=[self.patcher], engines=False, at_least=want) >= want, headroom, missing
+
+    def _ensure_torch_loaded(self, dev, act_room: int, missing: int, keep, *, partial_ok: bool, err_msg: str):
+        if not self._torch_partial and missing > 0:
+            loading = False
+            try:
+                had = common.make_room(missing + act_room, dev, keep)
+                budget = min(max(0, had - act_room), missing) if partial_ok else missing
+                if budget > 0:
+                    self._snapshot_torch_cpu()
+                    full = budget >= missing
+                    loading = True
+                    with torch.inference_mode():
+                        if full:
+                            self._fast_load_torch_unet(dev)
+                        # +1 MiB triggers reForge's full_load branch (strict >), avoiding lowvram tail-module loops.
+                        loaded = self.patcher.partially_load(dev, extra_memory=missing + (1 << 20) if full else budget)
+                    self._torch_partial = loaded > 0
+            except BaseException as e:
+                if loading:
+                    self._rollback_torch_load()
+                if not isinstance(e, Exception):
+                    raise
+                common.clear_traceback(e)
+                if not loading:
+                    self._unload_torch_weights(force=True)
+                logger.debug(f"{err_msg}: {e}")
+                self.fall_back(f"{err_msg} ({e})", _unexpected(e))
+        elif self._torch_partial and common.free(dev, at_least=act_room) < act_room:
+            common.make_room(act_room, dev, keep)
 
     def _call_torch(self, why: str, shape: tuple):
         dev = common.device()
@@ -1482,52 +1415,16 @@ class Pass:
             if not self._torch_logged:
                 self._torch_logged = True
                 logger.info(f"Running side calls on PyTorch while keeping the {self.model.name} in VRAM ({why}).")
-            if not self._torch_partial and missing > 0:
-                loading = False
-                try:
-                    keep = [
-                        lm for lm in common.mm().current_loaded_models
-                        if lm.model is not None and (
-                            lm.model is self.patcher
-                            or self.patcher.is_clone(lm.model)
-                            or getattr(lm.model, "evicted_last", False)
-                        )
-                    ]
-                    common.make_room(headroom + missing, dev, keep)
-                    self._snapshot_torch_cpu()
-                    loading = True
-                    with torch.inference_mode():
-                        self._fast_load_torch_unet(dev)
-                        # +1 MiB triggers reForge's full_load branch (strict >), avoiding lowvram tail-module loops.
-                        loaded = self.patcher.partially_load(dev, extra_memory=missing + (1 << 20))
-                    self._torch_partial = self._torch_partial or loaded > 0
-                except BaseException as e:
-                    if loading:
-                        self._rollback_torch_load()
-                    if not isinstance(e, Exception):
-                        raise
-                    _clear_traceback(e)
-                    if not loading:
-                        self._unload_torch_weights(force=True)
-                    logger.debug(f"Couldn't load PyTorch UNet beside the {self.model.name}: {e}")
-                    self.fall_back(f"Couldn't run a side call beside the {self.model.name} ({e})", _unexpected(e))
-            elif self._torch_partial and common.free(dev, at_least=headroom) < headroom:
-                keep = [
-                    lm for lm in common.mm().current_loaded_models
-                    if lm.model is not None and (
-                        lm.model is self.patcher
-                        or self.patcher.is_clone(lm.model)
-                        or getattr(lm.model, "evicted_last", False)
-                    )
-                ]
-                common.make_room(headroom, dev, keep)
+            self._ensure_torch_loaded(
+                dev, headroom, missing, _loaded_entries(self.patcher, engines=True),
+                partial_ok=False, err_msg=f"Couldn't run a side call beside the {self.model.name}",
+            )
             raise _CallTorch()
         self._enter_torch_mode(why, shape)
         raise _CallTorch()
 
     def _enter_torch_mode(self, why: str, shape: tuple):
-        prev = self.model
-        name = prev.name if prev is not None else "engine"
+        name = self.model.name if self.model is not None else "engine"
         if not self._torch_logged:
             self._torch_logged = True
             logger.info(f"Pausing the {name} for PyTorch while mixed sizes run ({why}); TensorRT will resume once sizes settle.")
@@ -1543,90 +1440,61 @@ class Pass:
         self.model = None
         self._synced.clear()
         self._torch_mode = True
-        self._torch_eval_id = self._eval_id
-        self._torch_eval_shapes = list(self._cur_eval_shapes) if self._cur_eval_id == self._eval_id else []
-        if shape not in self._torch_eval_shapes:
-            self._torch_eval_shapes.append(shape)
+        if self._cur_eval_id != self._eval_id:
+            self._cur_eval_id, self._cur_eval_shapes = self._eval_id, []
+        if shape not in self._cur_eval_shapes:
+            self._cur_eval_shapes.append(shape)
         self._torch_joint_key = None
         self._torch_stable_evals = 0
         dev = common.device()
         missing = max(0, self.patcher.model_size() - self.patcher.loaded_size())
         sb, _, sh, sw = self.arch.spatial(self.shape)
-        need_act = max(
-            self._torch_act_bytes((sb, sh, sw, 0)),
-            self._torch_act_bytes(shape),
+        act_room = common.padded(max(self._torch_act_bytes((sb, sh, sw, 0)), self._torch_act_bytes(shape)))
+        self._ensure_torch_loaded(
+            dev, act_room, missing, _loaded_entries(self.patcher),
+            partial_ok=True, err_msg=f"Couldn't run PyTorch while {name} was paused",
         )
-        act_room = common.padded(need_act)
-        if not self._torch_partial and missing > 0:
-            loading = False
-            try:
-                keep = _loaded_entries(self.patcher)
-                had = common.make_room(missing + act_room, dev, keep)
-                avail = max(0, had - act_room)
-                budget = min(avail, missing)
-                if budget > 0:
-                    self._snapshot_torch_cpu()
-                    extra = missing + (1 << 20) if budget >= missing else budget
-                    loading = True
-                    with torch.inference_mode():
-                        if budget >= missing:
-                            self._fast_load_torch_unet(dev)
-                        loaded = self.patcher.partially_load(dev, extra_memory=extra)
-                    self._torch_partial = self._torch_partial or loaded > 0
-            except BaseException as e:
-                if loading:
-                    self._rollback_torch_load()
-                if not isinstance(e, Exception):
-                    raise
-                _clear_traceback(e)
-                if not loading:
-                    self._unload_torch_weights(force=True)
-                logger.debug(f"Couldn't load PyTorch UNet while {name} was paused: {e}")
-                self.fall_back(f"Couldn't run PyTorch while {name} was paused ({e})", _unexpected(e))
-        elif self._torch_partial and common.free(dev, at_least=act_room) < act_room:
-            common.make_room(act_room, dev, _loaded_entries(self.patcher))
 
-    @contextlib.contextmanager
-    def _park_tracker(self):
-        tracker = self.tracker
-        if tracker is None:
-            yield
-            return
-        dev = tracker.device
-        tracker._jumps.wait()
-        tracker._statuses.wait()
-        tracker._constants.clear()
-        moved = []
+    def _activate(self, record, x, *, padded: int = None, call_shape: tuple = None, fit: bool = True):
+        if fit:
+            _fits(model_for(record), self, x, unet_batch=padded)
+        model = self.use(record, call_shape)
+        if fit:
+            _make_room_for_activations(model, self.patcher, x, unet_batch=padded)
+        return model
 
-        def park(obj, attr):
-            t = getattr(obj, attr, None)
-            if isinstance(t, torch.Tensor) and t.is_cuda:
-                setattr(obj, attr, t.cpu())
-                moved.append((obj, attr))
-
-        park(tracker, "tables")
-        for entry in (*tracker.history, tracker.current):
-            if entry is not None:
-                for attr in ("x", "sigma", "denoised", "uncond", "uncond_rows", "removed", "reason"):
-                    park(entry, attr)
-        last_keys = []
-        for k, t in list(tracker._last.items()):
-            if isinstance(t, torch.Tensor) and t.is_cuda:
-                tracker._last[k] = t.cpu()
-                last_keys.append(k)
-        ok = False
-        try:
-            yield
-            ok = True
-        finally:
-            if ok and self.tracker is tracker:
-                for obj, attr in moved:
-                    t = getattr(obj, attr, None)
-                    if isinstance(t, torch.Tensor):
-                        setattr(obj, attr, t.to(dev))
-                for k in last_keys:
-                    if k in tracker._last and isinstance(tracker._last[k], torch.Tensor):
-                        tracker._last[k] = tracker._last[k].to(dev)
+    def _maybe_resume_torch_mode(self, x, b: int, h: int, w: int, ctx_len: int, cur_shape: tuple):
+        if self._eval_id == self._cur_eval_id:
+            if cur_shape not in self._cur_eval_shapes:
+                self._cur_eval_shapes.append(cur_shape)
+            raise _CallTorch()
+        prev_shapes = self._cur_eval_shapes
+        self._cur_eval_id, self._cur_eval_shapes = self._eval_id, [cur_shape]
+        joint = self._joint_record(prev_shapes)
+        if joint is None:
+            self._torch_joint_key, self._torch_stable_evals = None, 0
+            raise _CallTorch()
+        if joint.key == self._torch_joint_key:
+            self._torch_stable_evals += 1
+        else:
+            self._torch_joint_key, self._torch_stable_evals = joint.key, 1
+        multi = len({(sh, sw) for _, sh, sw, _ in prev_shapes}) > 1
+        if self._remaining_steps is None:
+            enough_left = True
+        elif multi:
+            enough_left = self._remaining_steps >= 5
+        elif self._sched is not None:
+            enough_left = self._remaining_steps >= 6
+        else:
+            enough_left = self._remaining_steps * self._evals_per_step >= 16
+        if self._torch_resumes < 2 and enough_left and (multi or self._torch_stable_evals >= 2):
+            fit_cur = profiles.select(joint.profile_shapes, b, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat)
+            if fit_cur is not None:
+                self._resume_from_torch_mode(joint, x, fit_cur[1])
+                slot_idx = next(i for i, (r, j) in enumerate(self.slots) if r.key == joint.key and j == fit_cur[0])
+                return (slot_idx, fit_cur[1], fit_cur[2])
+            self._torch_joint_key, self._torch_stable_evals = None, 0
+        raise _CallTorch()
 
     def _resume_from_torch_mode(self, record, x, padded: int):
         self._torch_mode = False
@@ -1641,16 +1509,11 @@ class Pass:
         _, _, xh, xw = self.arch.spatial(x.shape)
         xh, xw = _padded_hw(self.arch, xh, xw)
         try:
-            with self._park_tracker():
+            with self.tracker.park() if self.tracker is not None else contextlib.nullcontext():
                 self._unload_torch_weights()
-                target = model_for(record)
-                _fits(target, self, x, unet_batch=padded)
-                self.use(record, (padded, xh, xw))
-                _make_room_for_activations(self.model, self.patcher, x, unet_batch=padded)
+                self._activate(record, x, padded=padded, call_shape=(padded, xh, xw))
         except Exception as e:
-            failed = _models.get(record.key)
-            if failed is not None and failed.opened and not failed.loaded:
-                _unload(failed, keep=False)
+            _drop_unloaded(record)
             self.fall_back(f"Couldn't resume the {record.arch.name} {record.label} ({e})", _unexpected(e))
 
     def _wants_shallow(self, model: TrtModel) -> bool:
@@ -1674,34 +1537,18 @@ class Pass:
             )
             base_need = self._need_for(model, want_shallow, call_shape) if (others or was_loaded) else 0
             can_reuse_arena = was_loaded and not (want_shallow and not model.shallow_loaded) and model.engine is not None
-
-            def _cur_need() -> int:
-                if not can_reuse_arena:
-                    return base_need
-                arena = model.engine.arena.memory
-                return max(0, base_need - (arena.numel() if arena is not None else 0))
-
-            need = _cur_need()
+            cur_need = lambda: max(0, base_need - _arena_bytes(model)) if can_reuse_arena else base_need
+            need = cur_need()
             need_room = need > 0 and (not was_loaded or common.free(model.load_device, at_least=need) < need)
             if need_room and others:
-                res = common.reserve()
                 while others:
-                    need = _cur_need()
-                    if need <= 0 or common.obtainable(model.load_device, keep=[model, self.patcher], engines=False, at_least=need + res) - res >= need:
+                    need = cur_need()
+                    if need <= 0 or _obtainable(model.load_device, keep=[model, self.patcher], engines=False, at_least=need) >= need:
                         break
                     _unload(others.pop(0))
-            need = _cur_need()
+            need = cur_need()
             if was_loaded and need_room and need > 0 and common.free(model.load_device, at_least=need) < need:
-                keep_non_evict = [
-                    lm for lm in common.mm().current_loaded_models
-                    if lm.model is not None and (
-                        lm.model is model
-                        or lm.model is self.patcher
-                        or self.patcher.is_clone(lm.model)
-                        or getattr(lm.model, "evicted_last", False)
-                    )
-                ]
-                common.make_room(need, model.load_device, keep_non_evict)
+                common.make_room(need, model.load_device, _loaded_entries(model, self.patcher, engines=True))
             model.weights = self.weights
             model.want_shallow = want_shallow
             with torch.inference_mode(), _keeping(self.patcher):
@@ -1760,9 +1607,9 @@ class Pass:
 
         def apply_model(*args, **kwargs):
             prev_sigma = self._apply_sigma
-            if self.dit_speed is not None and not self.dit_speed.idle and (not self.dit_speed.done or self.dit_speed.tail_cfg_active()):
+            if self.dit_speed is not None and self.dit_speed.active:
                 self._apply_sigma = args[1] if len(args) > 1 else kwargs.get("t")
-            if self.schedule is not None and self.tracker is not None and not self.schedule.idle and not self.schedule.done:
+            if self.schedule is not None and self.tracker is not None and self.schedule.active:
                 with self._speed_hacks():
                     x = args[0] if args else kwargs.get("x")
                     t = args[1] if len(args) > 1 else kwargs.get("t")
@@ -1776,6 +1623,16 @@ class Pass:
         model.apply_model = apply_model
         self._watching = True
 
+    @property
+    def _sched(self):
+        return self.schedule if self.schedule is not None else self.dit_speed
+
+    def _release_speed_hacks(self):
+        for obj in (self.schedule, self.tracker, self.dit_speed):
+            if obj is not None:
+                obj.release()
+        self.schedule = self.tracker = self.dit_speed = None
+
     @contextlib.contextmanager
     def _speed_hacks(self, rethrow_oom: bool = False):
         from . import engine as engine_mod
@@ -1787,13 +1644,11 @@ class Pass:
             yield
         except Fallback:
             raise
-        except torch.cuda.OutOfMemoryError:
-            if rethrow_oom:
-                raise
-            self.drop_speed_hacks("Speed Hacks ran out of VRAM")
         except Exception as e:
-            if gpu.failures() != failures or engine_mod.LOGGER.out_of_memory:
+            if _is_oom(e, failures):
                 if rethrow_oom:
+                    if isinstance(e, torch.cuda.OutOfMemoryError):
+                        raise
                     raise torch.cuda.OutOfMemoryError(str(e)) from None
                 self.drop_speed_hacks("Speed Hacks ran out of VRAM")
             else:
@@ -1801,13 +1656,7 @@ class Pass:
 
     def drop_speed_hacks(self, reason: str, error: Exception = None):
         notify(f"{reason}, so the rest of this pass runs without them.", error)
-        if self.schedule is not None:
-            self.schedule.release()
-        if self.tracker is not None:
-            self.tracker.release()
-        if self.dit_speed is not None:
-            self.dit_speed.release()
-        self.schedule = self.tracker = self.dit_speed = None
+        self._release_speed_hacks()
 
     @staticmethod
     def _put_apply_model(model, value):
@@ -1824,25 +1673,14 @@ class Pass:
             if hasattr(current, "_trt_before"):
                 self._put_apply_model(self.patcher.model, current._trt_before)
         self._hold()
-        self._torch_partial = False
-        self._torch_fast_loaded = False
-        self._no_coexist = False
-        self._torch_snap = None
-        self._torch_mode = False
-        self._torch_joint_key = None
+        self._torch_partial = self._torch_fast_loaded = self._no_coexist = self._torch_mode = False
+        self._torch_snap = self._torch_joint_key = self._apply_sigma = None
         self._rope_cache.clear()
-        self._apply_sigma = None
         if self.model is not None and self.model.loaded:
             self.model.engine.release_activations()
         else:
             _release_unet_arena(common.device())
-        if self.schedule is not None:
-            self.schedule.release()
-        if self.tracker is not None:
-            self.tracker.release()
-        if self.dit_speed is not None:
-            self.dit_speed.release()
-        self.schedule = self.tracker = self.dit_speed = None
+        self._release_speed_hacks()
         for model in _models.values():
             if model.weights is self.weights:
                 model.weights = None  # don't keep this checkpoint alive
@@ -1850,23 +1688,16 @@ class Pass:
             self.weights.params.clear()
 
     def _hint_batching(self):
-        # reForge/Neo decides how many conds to batch into one UNet call from the UNet's memory_required(). Overridden for
-        # the pass: 0 for any batch some profile runs while TensorRT is active (the engine's memory is already
-        # allocated), the model's real estimate while paused in _torch_mode, and infinite whenever no profile covers
-        # the combined batch/context so the sampler splits it into profile-compatible calls (allowing TensorRT to resume).
-        shapes = self.shapes
-        arch = self.arch
-        model = self.patcher.model
+        # Override memory_required for the pass: 0 when TRT covers the batch, real estimate in _torch_mode, inf when no profile covers it.
+        shapes, arch, model = self.shapes, self.arch, self.patcher.model
         base_fn = getattr(type(model), "memory_required", None)
         base_takes_cond = False
         if callable(base_fn):
-            try:
+            with contextlib.suppress(TypeError, ValueError):
                 params = list(inspect.signature(base_fn).parameters.values())
                 base_takes_cond = len(params) >= 3 or any(
                     p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params
                 )
-            except (TypeError, ValueError):
-                base_takes_cond = False
 
         def memory_required(input_shape, cond_shapes={}):
             b, _, h, w = arch.spatial(input_shape)
@@ -1892,22 +1723,23 @@ class Pass:
         if isinstance(hacks, dit_speed.DiTSchedule):
             if hacks.shallow_calls or hacks.tier1_calls:
                 total = hacks.shallow_calls + hacks.full_calls + hacks.cfg_unbatched_calls
-                parts = []
-                if hacks.shallow_calls:
-                    parts.append(f"skipped {hacks.shallow_calls} full")
-                if hacks.cfg_unbatched_calls:
-                    parts.append(f"saved {hacks.cfg_unbatched_calls} CFG-uncond")
-                if hacks.cfg_batched_calls:
-                    parts.append(f"halved {hacks.cfg_batched_calls} batched-CFG")
+                parts = [
+                    msg for flag, msg in (
+                        (hacks.shallow_calls, f"skipped {hacks.shallow_calls} full"),
+                        (hacks.cfg_unbatched_calls, f"saved {hacks.cfg_unbatched_calls} CFG-uncond"),
+                        (hacks.cfg_batched_calls, f"halved {hacks.cfg_batched_calls} batched-CFG"),
+                    ) if flag
+                ]
                 logger.info(f"Speed Hacks {', '.join(parts)} of {total} {self.arch.name} calls.")
-                if hacks.checks:
-                    logger.debug("Speed Hacks checks (call, age, error): " + ", ".join(f"{i} {a} {e:.4f}" for i, a, e in hacks.checks))
-                _note_speed_hacks(hacks)
+            else:
+                return
         elif hacks is not None and hacks.shallow_calls:
             logger.info(f"Speed Hacks ran {hacks.shallow_calls} of {hacks.shallow_calls + hacks.full_calls} UNet calls on the shallow engine.")
-            if hacks.checks:
-                logger.debug("Speed Hacks checks (call, age, error): " + ", ".join(f"{i} {a} {e:.4f}" for i, a, e in hacks.checks))
-            _note_speed_hacks(hacks)
+        else:
+            return
+        if hacks.checks:
+            logger.debug("Speed Hacks checks (call, age, error): " + ", ".join(f"{i} {a} {e:.4f}" for i, a, e in hacks.checks))
+        _note_speed_hacks(hacks)
 
     def fall_back(self, reason: str, error: Exception = None):
         self.fallback = reason
@@ -1922,24 +1754,17 @@ class Pass:
         if self.arch.kind == "anima":
             feed["rope"] = dit.anima_rope(self.module, h, w, self.model.load_device, self._rope_cache)
         elif self.arch.kind == "moss_image":
-            rope_img, rope_txt = dit.moss_rope(self.module, h, w, feed["encoder_hidden_states"].shape[1], self.model.load_device, self._rope_cache)
-            feed["rope_img"] = rope_img
-            feed["rope_txt"] = rope_txt
+            feed["rope_img"], feed["rope_txt"] = dit.moss_rope(
+                self.module, h, w, feed["encoder_hidden_states"].shape[1], self.model.load_device, self._rope_cache
+            )
 
     def _dit_sigma_for(self, timesteps: torch.Tensor, b: int) -> torch.Tensor:
-        s = self._apply_sigma
-        if s is not None:
-            st = torch.as_tensor(s, device=timesteps.device, dtype=torch.float32).reshape(-1)
-            if st.numel() == b:
-                return st
-            if st.numel() == 1:
+        if self._apply_sigma is not None:
+            st = torch.as_tensor(self._apply_sigma, device=timesteps.device, dtype=torch.float32).reshape(-1)
+            if st.numel() in (1, b):
                 return st.expand(b)
         sig = dit_speed.sigma_from_timesteps(self.dit_speed.predictor, timesteps).reshape(-1)
-        if sig.numel() == b:
-            return sig
-        if sig.numel() == 1:
-            return sig.expand(b)
-        return sig[:b] if sig.numel() > b else sig[-1:].expand(b)
+        return sig[:b] if sig.numel() >= b else (sig.expand(b) if sig.numel() == 1 else sig[-1:].expand(b))
 
     def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int) -> dict:
         t = timesteps.reshape(-1)
@@ -1958,6 +1783,12 @@ class Pass:
                 for k, v in feed.items()
             }
         return feed
+
+    def _note_evictions(self, evicted: list, record, vol: int):
+        if self._covers_anchor(record) or vol > self._anchor[4]:
+            self._evicts_anchor.update(evicted)
+        else:
+            self._evicts_anchor.add(record.key)
 
     def run(self, x, timesteps, context, y, cond_or_uncond=None):
         orig_spatial = None
@@ -1983,69 +1814,18 @@ class Pass:
             if not self._deferred_seen or cb * ch * cw >= sb * sh * sw:
                 self.shape = cand
                 self._deferred_seen = True
-        resumed_choice = None
-        if self._torch_mode:
-            if self._eval_id != self._torch_eval_id:
-                prev_shapes = self._torch_eval_shapes
-                self._torch_eval_id = self._eval_id
-                self._torch_eval_shapes = [cur_shape]
-                joint = self._joint_record(prev_shapes)
-                if joint is not None:
-                    if joint.key == self._torch_joint_key:
-                        self._torch_stable_evals += 1
-                    else:
-                        self._torch_joint_key = joint.key
-                        self._torch_stable_evals = 1
-                    multi = len({(sh, sw) for _, sh, sw, _ in prev_shapes}) > 1
-                    if self._remaining_steps is None:
-                        enough_left = True
-                    elif multi:
-                        enough_left = self._remaining_steps >= 5
-                    elif self.schedule is not None or self.dit_speed is not None:
-                        enough_left = self._remaining_steps >= 6
-                    else:
-                        enough_left = self._remaining_steps * self._evals_per_step >= 16
-                    if self._torch_resumes < 2 and enough_left and (multi or self._torch_stable_evals >= 2):
-                        fit_cur = profiles.select(
-                            joint.profile_shapes, b, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat
-                        )
-                        if fit_cur is not None:
-                            self._resume_from_torch_mode(joint, x, fit_cur[1])
-                            slot_idx = next(i for i, (r, j) in enumerate(self.slots) if r.key == joint.key and j == fit_cur[0])
-                            resumed_choice = (slot_idx, fit_cur[1], fit_cur[2])
-                        else:
-                            self._torch_joint_key = None
-                            self._torch_stable_evals = 0
-                            raise _CallTorch()
-                    else:
-                        raise _CallTorch()
-                else:
-                    self._torch_joint_key = None
-                    self._torch_stable_evals = 0
-                    raise _CallTorch()
-            else:
-                if cur_shape not in self._torch_eval_shapes:
-                    self._torch_eval_shapes.append(cur_shape)
-                raise _CallTorch()
+        resumed_choice = self._maybe_resume_torch_mode(x, b, h, w, ctx_len, cur_shape) if self._torch_mode else None
         if self._eval_id != self._cur_eval_id:
-            self._cur_eval_id = self._eval_id
-            self._cur_eval_shapes = []
+            self._cur_eval_id, self._cur_eval_shapes = self._eval_id, []
         if cur_shape not in self._cur_eval_shapes:
             self._cur_eval_shapes.append(cur_shape)
         choice = resumed_choice if resumed_choice is not None else self._select(b, h, w, ctx_len)
-        anchor_recent = (
-            self.model is not None
-            and self.model.loaded
-            and self._anchor is not None
-            and (self._eval_id - self._last_anchor_eval) <= 2
-        )
+        anchor_recent = self.model is not None and self.model.loaded and self._anchor is not None and (self._eval_id - self._last_anchor_eval) <= 2
         if choice is None:
             if anchor_recent and (h, w) != self._anchor[1:3]:
                 self._call_torch(f"no profile runs {w * ds}x{h * ds}", cur_shape)
             if self.arch.is_dit:
-                self.fall_back(
-                    f"No profile runs {w * ds}x{h * ds} with a batch of {b} and {ctx_len}-token prompts"
-                )
+                self.fall_back(f"No profile runs {w * ds}x{h * ds} with a batch of {b} and {ctx_len}-token prompts")
             tokens = ctx_len // profiles.CONTEXT_PER_CHUNK * profiles.TOKENS_PER_CHUNK
             self.fall_back(
                 f"No profile runs {w * ds}x{h * ds} with a UNet batch of {b} and {tokens}-token prompts "
@@ -2057,10 +1837,8 @@ class Pass:
         if prev_model is None or prev_model.record.key != record.key or not prev_model.loaded:
             target = model_for(record)
             want_shallow = self._wants_shallow(target)
-            upgraded = False
-            was_anchor_recent = anchor_recent
+            upgraded, was_anchor_recent, stay = False, anchor_recent, None
             returning_to_anchor = prev_model is not None and self._covers_anchor(record) and not self._covers_anchor(prev_model.record)
-            stay = None
             if (
                 anchor_recent
                 and not target.loaded
@@ -2091,30 +1869,17 @@ class Pass:
                     if need_load:
                         self._unload_torch_weights()
                     elif self._torch_partial:
-                        need_t = self._need_for(target, want_shallow, (padded, h, w))
-                        arena_t = target.engine.arena.memory if target.engine is not None else None
-                        if arena_t is not None:
-                            need_t = max(0, need_t - arena_t.numel())
-                        res_t = common.reserve()
-                        if common.obtainable(target.load_device, keep=[target, self.patcher], engines=False, at_least=need_t + res_t) - res_t < need_t:
+                        need_t = max(0, self._need_for(target, want_shallow, (padded, h, w)) - _arena_bytes(target))
+                        if _obtainable(target.load_device, keep=[target, self.patcher], engines=False, at_least=need_t) < need_t:
                             self._no_coexist = True
                             self._unload_torch_weights()
-                    if prev_model is None:
-                        _fits(target, self, x, unet_batch=padded)
-                    self.use(record, (padded, h, w))
-                    if prev_model is None:
-                        _make_room_for_activations(self.model, self.patcher, x, unet_batch=padded)
+                    self._activate(record, x, padded=padded, call_shape=(padded, h, w), fit=prev_model is None)
                 except Exception as e:
-                    failed = _models.get(record.key)
-                    if failed is not None and failed.opened and not failed.loaded:
-                        _unload(failed, keep=False)
+                    _drop_unloaded(record)
                     self.fall_back(f"Couldn't load the {record.arch.name} {record.label} ({e})", _unexpected(e))
                 evicted = [k for k, m in active_before.items() if k != record.key and not m.loaded]
                 if not upgraded and evicted and was_anchor_recent and self._anchor is not None:
-                    if self._covers_anchor(record) or b * h * w > self._anchor[4]:
-                        self._evicts_anchor.update(evicted)
-                    else:
-                        self._evicts_anchor.add(record.key)
+                    self._note_evictions(evicted, record, b * h * w)
                 if not anchor_recent and prev_model is not None and prev_model is not self.model:
                     self._anchor = None
                     self._evicts_anchor.clear()
@@ -2130,12 +1895,7 @@ class Pass:
             vol = b * h * w
             self._engine_eval[engine_key] = self._eval_id
             expired = self._anchor is not None and (self._eval_id - self._last_anchor_eval) > 2
-            if (
-                self._anchor is None
-                or expired
-                or vol > self._anchor[4]
-                or (vol == self._anchor[4] and (h, w) == self._anchor[1:3])
-            ):
+            if self._anchor is None or expired or vol > self._anchor[4] or (vol == self._anchor[4] and (h, w) == self._anchor[1:3]):
                 if expired:
                     self._evicts_anchor.clear()
                 self._anchor = (b, h, w, ctx_len, vol)
@@ -2147,10 +1907,22 @@ class Pass:
         engine_key = self.model.record.key
         vol = b * h * w
 
+        def _check_finite(out_t):
+            if engine_key not in self.checked:
+                self.checked.add(engine_key)
+                if not torch.isfinite(out_t).all():
+                    self.fall_back("The engine produced NaN/Inf values")
+
+        def _try_dit_out(out_t, mode_name):
+            if torch.isfinite(out_t).all():
+                self.dit_speed.note_counts(mode_name)
+                _touch_anchor(engine_key)
+                return _finish(out_t)
+            self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
+            return None
+
         # DiT Speed Hacks (quality-tiered dual VDE/FreqCa forecasting + orthogonal CFG acceleration)
-        dit_plan = None
-        dit_sigma = None
-        batched_cfg = None
+        dit_plan = dit_sigma = batched_cfg = None
         if self.arch.is_dit and self.dit_speed is not None and not self.dit_speed.idle:
             if self.dit_speed.done and not self.dit_speed.tail_cfg_active():
                 self.dit_speed.full_calls += 1
@@ -2160,26 +1932,20 @@ class Pass:
                     dit_plan = self.dit_speed.plan_call(x, dit_sigma, context, cond_or_uncond, tuple(_prompts))
                     mode = dit_plan["mode"]
                     if mode == "skip_all":
-                        out = self.dit_speed.forecast_step(dit_plan, x, dit_sigma)
-                        if torch.isfinite(out).all():
-                            self.dit_speed.note_counts("skip_all")
-                            _touch_anchor(engine_key)
-                            return _finish(out)
-                        self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
+                        res = _try_dit_out(self.dit_speed.forecast_step(dit_plan, x, dit_sigma), "skip_all")
+                        if res is not None:
+                            return res
                         dit_plan = None
                     elif mode in ("unbatched_cfg_drop", "unbatched_fastercache"):
                         cond_out = self.dit_speed.fresh_cond_for(dit_plan["skey"])
                         if cond_out is not None:
-                            out = self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype)
-                            if torch.isfinite(out).all():
-                                self.dit_speed.note_counts(mode)
-                                _touch_anchor(engine_key)
-                                return _finish(out)
-                            self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
+                            res = _try_dit_out(self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype), mode)
+                            if res is not None:
+                                return res
                             dit_plan = None
                     elif mode in ("batched_cfg_drop", "batched_fastercache"):
                         run_groups = [(gi, slc, bkey) for gi, (slc, bkey, is_u, _) in enumerate(dit_plan["groups"]) if not is_u]
-                        synth_groups = [(gi, slc, bkey) for gi, (slc, bkey, is_u, _) in enumerate(dit_plan["groups"]) if is_u]
+                        synth_groups = [gi for gi, (_, _, is_u, _) in enumerate(dit_plan["groups"]) if is_u]
                         if run_groups and synth_groups:
                             x_sub = torch.cat([x[slc] for _, slc, _ in run_groups], dim=0)
                             b_sub = x_sub.shape[0]
@@ -2197,14 +1963,9 @@ class Pass:
                 if batched_cfg is not None and self.dit_speed is not None:
                     mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub = batched_cfg
                     out_sub = self._infer_with_room(feed_sub, sub_profile, stream, vol=b_sub * h * w)[:b_sub]
-                    if engine_key not in self.checked:
-                        self.checked.add(engine_key)
-                        if not torch.isfinite(out_sub).all():
-                            self.fall_back("The engine produced NaN/Inf values")
+                    _check_finite(out_sub)
                     with self._speed_hacks():
-                        assembled = [None] * len(dit_plan["groups"])
-                        off = 0
-                        cond_out = None
+                        assembled, off, cond_out = [None] * len(dit_plan["groups"]), 0, None
                         for gi, slc, bkey in run_groups:
                             n_rows = slc.stop - slc.start
                             o_slc = out_sub[off : off + n_rows]
@@ -2215,14 +1976,11 @@ class Pass:
                         if mode == "batched_fastercache" and not self.dit_speed.has_cfg_delta(dit_plan["skey"]):
                             dit_plan = None
                         else:
-                            for gi, slc, bkey in synth_groups:
+                            for gi in synth_groups:
                                 assembled[gi] = self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype)
-                            out = torch.cat(assembled, dim=0)
-                            if torch.isfinite(out).all():
-                                self.dit_speed.note_counts(mode)
-                                _touch_anchor(engine_key)
-                                return _finish(out)
-                            self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
+                            res = _try_dit_out(torch.cat(assembled, dim=0), mode)
+                            if res is not None:
+                                return res
                             dit_plan = None
 
         feed = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats)
@@ -2241,8 +1999,6 @@ class Pass:
                     if kind is not None and (not self.tracker.valid(stale[1]) or (entry is not None and not self.tracker.anchored(entry, stale[1]))):
                         stale = kind = None
                     if deep is not None and not (self.tracker.safe(entry, origin) and (entry is not None or self.schedule.step_known())):
-                        # Noise the fit can't remove for this call, or for a call the fit can't follow, noise not yet ruled
-                        # out. It runs in full, and a tracked one may also probe (fresh.Tracker.probe) when on the same path.
                         probe = (
                             entry is not None
                             and self.tracker.valid(origin)
@@ -2261,12 +2017,9 @@ class Pass:
                     self.started.ran_full()
 
         out = self._infer_with_room(feed, profile, stream, hack, vol=vol)
-        # A shallow call whose Speed Hacks failed ran on the full engine instead
         shallow = bool(hack) and hack[2] is not None and self.schedule is not None
-        if not shallow and engine_key not in self.checked:
-            self.checked.add(engine_key)
-            if not torch.isfinite(out).all():
-                self.fall_back("The engine produced NaN/Inf values")
+        if not shallow:
+            _check_finite(out)
         if shallow and engine_key not in self.shallow_checked:
             self.shallow_checked.add(engine_key)
             if not torch.isfinite(out).all():
@@ -2286,46 +2039,36 @@ class Pass:
         try:
             return self._infer(feed, profile, stream, hack)
         except torch.cuda.OutOfMemoryError as e:
-            _clear_traceback(e)
+            common.clear_traceback(e)
             dev = self.model.load_device
             before_free = common.free(dev)
             self.model.engine.release_activations()
             unloaded_torch = self._torch_partial
-            if self._torch_partial and not self._torch_mode:
+            if self._torch_partial:
                 self._no_coexist = True
             self._unload_torch_weights()
             active_other = [
                 m for m in _models.values()
                 if m is not self.model and m.loaded and (self._eval_id - self._engine_eval.get(m.record.key, -99)) <= 2
             ]
-            # Stage 1: evict non-engine models (CLIP/VAE) and stale engines while keeping active engines of this pass
-            # resident; only touch active engines in Stage 2 if retrying after freeing everything else still OOMs.
+            # Stage 1: evict non-engine models (CLIP/VAE) and stale engines while keeping active engines of this pass resident.
             if active_other:
-                with _evictable():
-                    freed = common.inference_mode(common.mm().free_memory)(
-                        sys.maxsize // 2, dev, keep_loaded=_loaded_entries(self.model, self.patcher, *active_other)
-                    )
-                common.mm().soft_empty_cache(force=True)
+                freed = _free_all(dev, _loaded_entries(self.model, self.patcher, *active_other), soft=True)
                 if unloaded_torch or freed or common.free(dev) > before_free:
                     try:
                         return self._infer(feed, profile, stream, hack, retry=False)
                     except torch.cuda.OutOfMemoryError as e1:
-                        _clear_traceback(e1)
+                        common.clear_traceback(e1)
                         self.model.engine.release_activations()
             active_before = {m.record.key: m for m in active_other if m.loaded}
-            with _evictable():
-                common.inference_mode(common.mm().free_memory)(sys.maxsize // 2, dev, keep_loaded=_loaded_entries(self.model, self.patcher))
-            common.mm().soft_empty_cache(force=True)
+            _free_all(dev, _loaded_entries(self.model, self.patcher), soft=True)
             evicted = [k for k, m in active_before.items() if not m.loaded]
             if evicted and self._anchor is not None and (self._eval_id - self._last_anchor_eval) <= 2:
-                if self._covers_anchor(self.model.record) or vol > self._anchor[4]:
-                    self._evicts_anchor.update(evicted)
-                else:
-                    self._evicts_anchor.add(self.model.record.key)
+                self._note_evictions(evicted, self.model.record, vol)
             try:
                 return self._infer(feed, profile, stream, hack, retry=True)
             except torch.cuda.OutOfMemoryError as e:
-                _clear_traceback(e)
+                common.clear_traceback(e)
                 if hack and hack[2] is not None and self.schedule is not None and self.started is not None:
                     self.started.ran_full()
                 if hack:
@@ -2335,15 +2078,11 @@ class Pass:
     def _infer(self, feed, profile, stream, hack=None, retry: bool = False):
         from . import engine as engine_mod
 
-        # hack: [slot, Schedule key, deep feature or None, index of the call that computed it, (deep feature, index) to
-        # check or probe this full call against or None, "check"/"probe"/"retry"/None, fresh.Entry or None, reForge's
-        # cond_or_uncond, rows before padding]
         slot, key, deep, origin, stale, kind, entry, cond_or_uncond, b = hack or (None,) * 9
         engine_mod.LOGGER.clear()
         failures = gpu.failures()
         try:
             if deep is not None and self.schedule is not None:
-                # A shallow call that fails runs in full below
                 with self._speed_hacks(rethrow_oom=not retry):
                     outputs = self.model.shallow.infer({**feed, "deep": deep, **self.tracker.inputs(entry, origin, feed["sample"])}, profile, stream)
                     if entry is not None:
@@ -2379,22 +2118,9 @@ class Pass:
         except torch.cuda.OutOfMemoryError:
             raise
         except Exception as e:
-            if gpu.failures() != failures or engine_mod.LOGGER.out_of_memory:
+            if _is_oom(e, failures):
                 raise torch.cuda.OutOfMemoryError(str(e)) from None
             self.fall_back(f"The engine failed ({e})", _unexpected(e))
-
-
-def _clear_traceback(error):
-    stack, seen = [error], set()
-    while stack:
-        cur = stack.pop()
-        if id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        for linked in (cur.__cause__, cur.__context__):
-            if linked is not None:
-                stack.append(linked)
-        cur.__traceback__ = cur.__cause__ = cur.__context__ = None
 
 
 def _has_ref_latents() -> bool:
@@ -2491,14 +2217,10 @@ def _begin(records, hacks, patcher, x, prepare):
             )
             index = choice[0] if choice else next(i for i, s in enumerate(p.shapes) if profiles.covers_size([s], h, w, b))
             record = p.slots[index][0]
-            _fits(model_for(record), p, x)
-            model = p.use(record)
-            _make_room_for_activations(model, patcher, x)
+            p._activate(record, x)
         except Exception as e:
             if record is not None:
-                failed = _models.get(record.key)
-                if failed is not None and failed.opened and not failed.loaded:
-                    _unload(failed, keep=False)
+                _drop_unloaded(record)
             notify(f"Couldn't run the engine ({e}), so this pass runs on PyTorch.", _unexpected(e))
             p.end()
             _load_torch_unet(patcher, (x.shape[0] * 2, *x.shape[1:]))
@@ -2506,12 +2228,9 @@ def _begin(records, hacks, patcher, x, prepare):
     return p
 
 
-def _sizes(x, arch=None) -> str:
-    if arch is not None:
-        b, _, h, w = arch.spatial(x.shape)
-        ds = arch.downscale
-    else:
-        b, h, w, ds = x.shape[0], x.shape[-2], x.shape[-1], 8
+def _sizes(x, arch) -> str:
+    b, _, h, w = arch.spatial(x.shape)
+    ds = arch.downscale
     return f"{w * ds}x{h * ds}" + (f", batch size {b}" if b > 1 else "")
 
 
@@ -2521,17 +2240,12 @@ def _unexpected(error):  # the error, for its traceback, unless a RuntimeError: 
 
 def _fits(model: TrtModel, p: Pass, x, unet_batch: int = None):
     arch = model.record.arch
-    shallow = p._wants_shallow(model)
-    key = _took_key(model, x, unet_batch=unet_batch)
-    calls = max(call_bytes(model, p.patcher, x, unet_batch=unet_batch), model.took.get(key, 0))
+    calls = _call_vram(model, p.patcher, x, unet_batch=unet_batch)
     held = model.loaded_size()
-    if model.loaded:
-        engine = held + (model._serialized_size("shallow") if shallow and not model.shallow_loaded else 0)
-    else:
-        engine = model.full(shallow, model._kept(p.weights))
-    need = held + common.padded(engine - held + calls)  # margin only on what isn't in VRAM yet
-    res = common.reserve()
-    room = common.obtainable(model.load_device, keep=[model], at_least=max(0, need - held + res)) - res + held
+    load_need = _load_bytes(model, p._wants_shallow(model), p.weights)
+    engine = held + load_need
+    need = held + common.padded(load_need + calls)  # margin only on what isn't in VRAM yet
+    room = _obtainable(model.load_device, keep=[model], at_least=need - held) + held
     logger.info(
         f"The {model.name} at {_sizes(x, arch)} needs {common.gib(need)} of VRAM ({common.gib(engine)} for the engine, {common.gib(calls)} "
         f"to run it, {common.gib(need - engine - calls)} margin); {common.gib(room)} can be freed."
@@ -2549,16 +2263,12 @@ def _make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = No
         return
     if not takes:
         return
-    counted = call_bytes(model, patcher, x, unet_batch=unet_batch)
+    counted = _call_vram(model, patcher, x, unet_batch=unet_batch, with_took=False)
     if takes > counted:
         most = " (the most for any size its profile takes: it gave no figure for this one)" if model.engine.size_is_most else ""
         logger.debug(f"TensorRT takes {common.gib(takes)} to run the {model.name} at {_sizes(x, arch)}{most}, more than the {common.gib(counted)} estimated.")
     need = common.padded(max(takes, counted))
-    keep = _loaded_entries(model, patcher)
-    free = common.make_room(need, model.load_device, keep)
-    if free < need:
-        with _evictable():
-            free = common.make_room(need, model.load_device, keep)
+    free = _make_room_evicting(need, model.load_device, _loaded_entries(model, patcher))
     if free < need:
         model.took[_took_key(model, x, unet_batch=unet_batch)] = takes  # so _fits rejects these sizes before loading next time
         raise RuntimeError(f"running it at {_sizes(x, arch)} needs {common.gib(need)} of VRAM besides the engine, and only {common.gib(free)} could be freed")
@@ -2566,17 +2276,16 @@ def _make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = No
 
 def _call_shapes(model: TrtModel, x, unet_batch: int = None):
     arch = model.record.arch
-    b, c, h, w = arch.spatial(x.shape)
+    b, c, h, w = arch.spatial(x.shape if hasattr(x, "shape") else x)
     h, w = _padded_hw(arch, h, w)
     held = model.record.profile_shapes
-    ctx = None
     rep = arch.allow_context_repeat
     if unet_batch is not None:
-        choice = profiles.select(held, unet_batch, h, w, ctx, allow_context_repeat=rep)
+        choice = profiles.select(held, unet_batch, h, w, None, allow_context_repeat=rep)
     else:
         choice = (
-            profiles.select(held, 2 * b, h, w, ctx, allow_context_repeat=rep)
-            or profiles.select(held, b, h, w, ctx, allow_context_repeat=rep)
+            profiles.select(held, 2 * b, h, w, None, allow_context_repeat=rep)
+            or profiles.select(held, b, h, w, None, allow_context_repeat=rep)
         )
     if choice is None:
         return None
@@ -2605,8 +2314,7 @@ def _call_bytes(model: TrtModel, x, unet_batch: int = None) -> int:
         return 0
     profile, shapes = found
     act = model.engine.estimate_activation_bytes(profile, shapes, torch.cuda.current_stream(model.load_device).cuda_stream)
-    io = model.engine.io_bytes()
-    return act + sum(io.values())
+    return act + sum(model.engine.io_bytes().values())
 
 
 def _note_torch_call(p: Pass, x, out, cond_or_uncond):
@@ -2620,13 +2328,13 @@ def _note_torch_call(p: Pass, x, out, cond_or_uncond):
             p.dit_speed.note_side_call()
 
 
-def _check_transformer_options(p: Pass, transformer_options: dict):
-    if any(v for g in ("patches", "patches_replace") for v in transformer_options.get(g, {}).values()):
-        p.fall_back("TensorRT engines can't apply model patches")
-    if any(transformer_options.get(k) for k in _EXTRA_TRANSFORMER_OPTIONS):
-        p.fall_back("TensorRT engines can't apply model patches")
+def _check_transformer_options(p: Pass, transformer_options: dict, kind: str = "model"):
+    if any(v for g in ("patches", "patches_replace") for v in transformer_options.get(g, {}).values()) or any(
+        transformer_options.get(k) for k in _EXTRA_TRANSFORMER_OPTIONS
+    ):
+        p.fall_back(f"TensorRT engines can't apply {kind} patches")
     if (transformer_options.get("wrappers") or {}).get("diffusion_model"):
-        p.fall_back("TensorRT engines can't apply model wrappers")
+        p.fall_back(f"TensorRT engines can't apply {kind} wrappers")
 
 
 def _run_torch_side_call(p: Pass, call, x, cond_or_uncond):
@@ -2635,7 +2343,7 @@ def _run_torch_side_call(p: Pass, call, x, cond_or_uncond):
         _note_torch_call(p, x, out, cond_or_uncond)
         return out
     except torch.cuda.OutOfMemoryError as e:
-        _clear_traceback(e)
+        common.clear_traceback(e)
         if p._torch_partial:
             if not p._torch_mode:
                 p._no_coexist = True
@@ -2645,96 +2353,76 @@ def _run_torch_side_call(p: Pass, call, x, cond_or_uncond):
                 _note_torch_call(p, x, out, cond_or_uncond)
                 return out
             except torch.cuda.OutOfMemoryError as e2:
-                _clear_traceback(e2)
-        try:
+                common.clear_traceback(e2)
+        with contextlib.suppress(Fallback):
             p.fall_back("Running a side call on PyTorch ran out of VRAM")
+    return None
+
+
+def _dispatch_forward(module, x, transformer_options, run_args, orig_call, check_fn):
+    p = _pass
+    if p is not None and p.fallback is None and module is p.module:
+        opts = transformer_options or {}
+        try:
+            check_fn(p, opts)
+            return p.run(*run_args, opts.get("cond_or_uncond"))
+        except _CallTorch:
+            res = _run_torch_side_call(p, orig_call, x, opts.get("cond_or_uncond"))
+            if res is not None:
+                return res
         except Fallback:
             pass
-    return None
+    return orig_call()
 
 
 def _wrap_forward(original):
     def forward(self, x, timesteps=None, context=None, y=None, control=None, transformer_options={}, **kwargs):
-        p = _pass
-        if p is not None and p.fallback is None and self is p.module:
-            try:
-                if control is not None:
-                    p.fall_back("TensorRT engines can't apply ControlNet")
-                if any(v for g in ("patches", "patches_replace") for v in transformer_options.get(g, {}).values()):
-                    p.fall_back("TensorRT engines can't apply UNet patches")
-                if any(transformer_options.get(k) for k in _EXTRA_TRANSFORMER_OPTIONS):
-                    p.fall_back("TensorRT engines can't apply UNet patches")
-                if (transformer_options.get("wrappers") or {}).get("diffusion_model"):
-                    p.fall_back("TensorRT engines can't apply UNet wrappers")
-                return p.run(x, timesteps, context, y, transformer_options.get("cond_or_uncond"))
-            except _CallTorch:
-                res = _run_torch_side_call(
-                    p, lambda: original(self, x, timesteps, context, y, control, transformer_options, **kwargs),
-                    x, transformer_options.get("cond_or_uncond"),
-                )
-                if res is not None:
-                    return res
-            except Fallback:
-                pass
-        return original(self, x, timesteps, context, y, control, transformer_options, **kwargs)
+        def _check(p, opts):
+            if control is not None:
+                p.fall_back("TensorRT engines can't apply ControlNet")
+            _check_transformer_options(p, opts, "UNet")
 
-    forward._trt_original = original
+        return _dispatch_forward(
+            self, x, transformer_options, (x, timesteps, context, y),
+            lambda: original(self, x, timesteps, context, y, control, transformer_options, **kwargs), _check,
+        )
+
     return forward
 
 
 def _wrap_anima_forward(original):
     def forward(self, x, timesteps, context, padding_mask=None, **kwargs):
-        p = _pass
-        if p is not None and p.fallback is None and self is p.module:
-            transformer_options = kwargs.get("transformer_options") or {}
-            try:
-                if _has_ref_latents():
-                    p.fall_back("TensorRT engines can't apply reference latents")
-                if x.ndim != 5 or x.shape[2] != 1:
-                    p.fall_back("TensorRT engines only support single-frame Anima latents")
-                if padding_mask is not None:
-                    p.fall_back("TensorRT engines can't apply a padding mask")
-                _check_transformer_options(p, transformer_options)
-                return p.run(x, timesteps, context, None, transformer_options.get("cond_or_uncond"))
-            except _CallTorch:
-                res = _run_torch_side_call(
-                    p, lambda: original(self, x, timesteps, context, padding_mask=padding_mask, **kwargs),
-                    x, transformer_options.get("cond_or_uncond"),
-                )
-                if res is not None:
-                    return res
-            except Fallback:
-                pass
-        return original(self, x, timesteps, context, padding_mask=padding_mask, **kwargs)
+        def _check(p, opts):
+            if _has_ref_latents():
+                p.fall_back("TensorRT engines can't apply reference latents")
+            if x.ndim != 5 or x.shape[2] != 1:
+                p.fall_back("TensorRT engines only support single-frame Anima latents")
+            if padding_mask is not None:
+                p.fall_back("TensorRT engines can't apply a padding mask")
+            _check_transformer_options(p, opts)
 
-    forward._trt_original = original
+        return _dispatch_forward(
+            self, x, kwargs.get("transformer_options"), (x, timesteps, context, None),
+            lambda: original(self, x, timesteps, context, padding_mask=padding_mask, **kwargs), _check,
+        )
+
     return forward
 
 
 def _wrap_moss_forward(original):
     def forward(self, x, timestep, context, transformer_options={}, **kwargs):
-        p = _pass
-        if p is not None and p.fallback is None and self is p.module:
-            opts = transformer_options or {}
-            try:
-                if _has_ref_latents():
-                    p.fall_back("TensorRT engines can't apply reference latents")
-                if x.ndim != 4:
-                    p.fall_back("TensorRT engines expect 4D MOSS-Image latents")
-                _check_transformer_options(p, opts)
-                return p.run(x, timestep, context, None, opts.get("cond_or_uncond"))
-            except _CallTorch:
-                res = _run_torch_side_call(
-                    p, lambda: original(self, x, timestep, context, transformer_options, **kwargs),
-                    x, opts.get("cond_or_uncond"),
-                )
-                if res is not None:
-                    return res
-            except Fallback:
-                pass
-        return original(self, x, timestep, context, transformer_options, **kwargs)
+        def _check(p, opts):
+            if _has_ref_latents():
+                p.fall_back("TensorRT engines can't apply reference latents")
+            if x.ndim != 4:
+                p.fall_back("TensorRT engines expect 4D MOSS-Image latents")
+            _check_transformer_options(p, opts)
 
-    forward._trt_original = original
+        return _dispatch_forward(
+            self, x, transformer_options, (x, timestep, context, None),
+            lambda: original(self, x, timestep, context, transformer_options, **kwargs), _check,
+        )
+
     return forward
 
 
@@ -2774,37 +2462,21 @@ def _wrap_prepare(original):
             _pass._eval_id = 1
             if _denoiser_state[2]:
                 _pass._remaining_steps = max(0, int(_denoiser_state[2]) - int(_denoiser_state[3]))
-            if _pass.schedule is not None or _pass.dit_speed is not None:
+            if (sched := _pass._sched) is not None:
                 # Refiner switch mid-denoiser: get_sigmas doesn't run again, and the switch step is already in flight.
                 if _latest_sigmas is not None:
-                    if _pass.schedule is not None:
-                        _pass.schedule.sigmas = list(_latest_sigmas)
-                    if _pass.dit_speed is not None:
-                        _pass.dit_speed.sigmas = list(_latest_sigmas)
+                    sched.sigmas = list(_latest_sigmas)
                 _begin_step(_pass, *_denoiser_state)
 
-    sampling_prepare._trt_original = original
     return sampling_prepare
 
 
-def _wrap_cleanup(original):
-    def sampling_cleanup(unet, *args, **kwargs):
+def _wrap_end_pass(original):
+    def wrapped(*args, **kwargs):
         end_pass()
-        return original(unet, *args, **kwargs)
+        return original(*args, **kwargs)
 
-    sampling_cleanup._trt_original = original
-    return sampling_cleanup
-
-
-def _wrap_close(original):
-    # reForge/Neo closes the processing object however a generation ended. One that failed mid-pass never reached
-    # sampling_cleanup, and its pass would keep the engine and UNet unevictable until the next generation.
-    def close(self, *args, **kwargs):
-        end_pass()
-        return original(self, *args, **kwargs)
-
-    close._trt_original = original
-    return close
+    return wrapped
 
 
 def _wrap_denoiser(original):
@@ -2821,14 +2493,10 @@ def _wrap_denoiser(original):
                 state = shared.state
                 cond_scale = kwargs.get("cond_scale") if "cond_scale" in kwargs else (args[2] if len(args) >= 3 else None)
                 proc = getattr(self, "p", None)
-                if proc is not None and getattr(proc, "is_hr_pass", False):
-                    hr_cfg = getattr(proc, "hr_cfg", None)
-                    if hr_cfg:
-                        cond_scale = hr_cfg
-                if getattr(self, "_refiner_pass", False) and proc is not None:
-                    ref_cfg = getattr(proc, "refiner_cfg", None)
-                    if ref_cfg:
-                        cond_scale = ref_cfg
+                if proc is not None and getattr(proc, "is_hr_pass", False) and (hr_cfg := getattr(proc, "hr_cfg", None)):
+                    cond_scale = hr_cfg
+                if getattr(self, "_refiner_pass", False) and proc is not None and (ref_cfg := getattr(proc, "refiner_cfg", None)):
+                    cond_scale = ref_cfg
                 current_state = (int(self.step), self.total_steps, state.sampling_steps, state.sampling_step, x, sigma, cond_scale)
                 if p is not None and p.fallback is None and state.sampling_steps:
                     step_now = int(state.sampling_step)
@@ -2841,10 +2509,10 @@ def _wrap_denoiser(original):
                         p._evals_per_step = max(1, p._step_evals)
                         p._last_step, p._step_evals = step_now, 1
             except Exception as e:
-                if p is not None and (p.schedule is not None or p.dit_speed is not None) and p.fallback is None:
+                if p is not None and p._sched is not None and p.fallback is None:
                     p.drop_speed_hacks(f"Speed Hacks failed ({e})", e)
             else:
-                if p is not None and (p.schedule is not None or p.dit_speed is not None) and p.fallback is None:
+                if p is not None and p._sched is not None and p.fallback is None:
                     _begin_step(p, *current_state)
         prev_state, _denoiser_state = _denoiser_state, current_state
         try:
@@ -2855,7 +2523,6 @@ def _wrap_denoiser(original):
         if active is not None and active.schedule is not None and active.tracker is not None and active.tracker.current is not None:
             try:
                 tiled = active.tracker.current.x is None
-                # Timestep samplers (DDIM, PLMS, UniPC) get eps back
                 checked = active.tracker.finish(denoised, x, sigma, eps=bool(getattr(self, "classic_ddim_eps_estimation", False)))
                 if (active.tracker.measured or (tiled and active.tracker.noisy)) and active.schedule.kind == "probe":
                     active.schedule.mark_probed()
@@ -2865,70 +2532,47 @@ def _wrap_denoiser(original):
                 active.drop_speed_hacks(f"Speed Hacks failed ({e})", e)
         return denoised
 
-    forward._trt_original = original
     return forward
 
 
 def _wrap_get_sigmas(original):
-    # The schedule speed.Schedule places its start and end shares on. KDiffusionSampler.sample and sample_img2img call
-    # get_sigmas after sampling_prepare, before the first denoiser call; a subclass's override that calls the base
-    # class's returns last, and its sigmas are the ones sampled.
     def get_sigmas(self, p, steps, *args, **kwargs):
         global _latest_sigmas
         sigmas = original(self, p, steps, *args, **kwargs)
+        sched = _pass._sched if _pass is not None else None
         try:
             values = [float(s) for s in sigmas.reshape(-1).tolist()]
         except Exception as e:
             _latest_sigmas = None
-            if _pass is not None and (
-                (_pass.schedule is not None and _pass.schedule.index is None)
-                or (_pass.dit_speed is not None and _pass.dit_speed.index is None)
-            ):
+            if sched is not None and sched.index is None:
                 _pass.drop_speed_hacks(f"Speed Hacks failed ({e})", _unexpected(e))
             return sigmas
         _latest_sigmas = values
-        if _pass is not None:
-            if _pass.schedule is not None and _pass.schedule.index is None:
-                _pass.schedule.sigmas = values
-            if _pass.dit_speed is not None and _pass.dit_speed.index is None:
-                _pass.dit_speed.sigmas = values
+        if sched is not None and sched.index is None:
+            sched.sigmas = values
         return sigmas
 
-    get_sigmas._trt_original = original
     return get_sigmas
 
 
-def _wrap_vae_decode(original):
-    def decode(self, samples_in, *args, **kwargs):
-        # Only on the generation's thread: reForge/Neo's progress endpoint decodes "Full" live previews on another
-        # thread while this one is sampling on the UNet engine.
-        vae_options = args[0] if args else kwargs.get("vae_options")
-        if not vae_options and setting() in (AUTOMATIC, SPEED_HACKS) and threading.get_ident() == _generation_thread:
-            try:
-                pixels = vae_run.decode(self, samples_in)
-                if pixels is not None:
-                    return pixels
-            except Exception as e:
-                notify(f"The VAE decoder engines failed ({e}), so this decode runs on PyTorch.", e)
-        return original(self, samples_in, *args, **kwargs)
+def _wrap_vae(fn, role: str, op: str, arg_name: str, *, check_options: bool = False):
+    def wrap(original):
+        def wrapped(self, *args, **kwargs):
+            # Only on the generation's thread: WebUI's progress endpoint decodes live previews on another thread.
+            x = args[0] if args else kwargs.get(arg_name)
+            opts = (args[1] if len(args) > 1 else kwargs.get("vae_options")) if check_options else None
+            if x is not None and not opts and setting() in (AUTOMATIC, SPEED_HACKS) and threading.get_ident() == _generation_thread:
+                try:
+                    out = fn(self, x)
+                    if out is not None:
+                        return out
+                except Exception as e:
+                    notify(f"The VAE {role} engines failed ({e}), so this {op} runs on PyTorch.", e)
+            return original(self, *args, **kwargs)
 
-    decode._trt_original = original
-    return decode
+        return wrapped
 
-
-def _wrap_vae_encode(original):
-    def encode(self, pixel_samples):
-        if setting() in (AUTOMATIC, SPEED_HACKS) and threading.get_ident() == _generation_thread:
-            try:
-                latents = vae_run.encode(self, pixel_samples)
-                if latents is not None:
-                    return latents
-            except Exception as e:
-                notify(f"The VAE encoder engines failed ({e}), so this encode runs on PyTorch.", e)
-        return original(self, pixel_samples)
-
-    encode._trt_original = original
-    return encode
+    return wrap
 
 
 def _wrap_vae_reload(original):
@@ -2938,44 +2582,32 @@ def _wrap_vae_reload(original):
         finally:
             vae_run.invalidate_weights()
 
-    wrapped._trt_original = original
     return wrapped
 
 
 _installed = set()  # (owner, name) hooks already installed, so another extension wrapping on top doesn't cause double-wrapping
 
 
-def _hook(owner, name, wrap):
-    key = (owner, name)
-    if key in _installed:
-        return
-    current = getattr(owner, name)
-    if not hasattr(current, "_trt_original"):
-        setattr(owner, name, wrap(current))
-    _installed.add(key)
-
-
-def _rebind(owner, name, wrap):  # also replaces references other modules took with `from ... import name`
+def _hook(owner, name, wrap, *, rebind: bool = False):
     key = (owner, name)
     if key in _installed:
         return
     current = getattr(owner, name)
     if not hasattr(current, "_trt_original"):
         replacement = wrap(current)
+        replacement._trt_original = current
         setattr(owner, name, replacement)
-        for module in list(sys.modules.values()):
-            namespace = getattr(module, "__dict__", None)
-            if isinstance(namespace, dict) and namespace.get(name) is current:
-                setattr(module, name, replacement)
+        if rebind:
+            for module in list(sys.modules.values()):
+                namespace = getattr(module, "__dict__", None)
+                if isinstance(namespace, dict) and namespace.get(name) is current:
+                    setattr(module, name, replacement)
     _installed.add(key)
 
 
 _hook_failures = set()  # install_hooks runs every generation: log each failure once
 
 
-# Per CFG denoiser call of a Speed Hacks pass, which scheduled prompt each prompt in the batch uses. For multi-entry
-# schedules (e.g. [a|b]), reForge slices each step into a fresh dict/tensor view, so equal conds are canonicalized by
-# value to a shared rep id; single-entry schedules take id() directly with no GPU work.
 _prompts = []
 _prompt_seen = {}  # id(cond) -> (cond, rep id), cleared at pass end, capped at 128
 _prompt_reps = []  # [(rep id, cond), ...], capped at 32
@@ -3024,11 +2656,10 @@ def _cond_key(schedule, step) -> int:
 
 
 def _note_prompts(schedules_of, step):
-    # schedules_of() -> one list of ScheduledPromptConditioning per prompt
     if _pass is None or _pass.fallback is not None:
         return
-    sched = _pass.schedule if _pass.schedule is not None else _pass.dit_speed
-    if sched is None or sched.idle or (sched.done and not (isinstance(sched, dit_speed.DiTSchedule) and sched.tail_cfg_active())):
+    sched = _pass._sched
+    if sched is None or not sched.active:
         return
     try:
         _prompts.append(tuple(_cond_key(s, step) for s in schedules_of()))
@@ -3041,7 +2672,6 @@ def _wrap_reconstruct_cond_batch(original):
         _note_prompts(lambda: c, current_step)
         return original(c, current_step)
 
-    reconstruct_cond_batch._trt_original = original
     return reconstruct_cond_batch
 
 
@@ -3049,22 +2679,17 @@ def _wrap_reconstruct_multicond_batch(original):
     def reconstruct_multicond_batch(c, current_step):
         _note_prompts(lambda: [prompt.schedules for prompts in c.batch for prompt in prompts], current_step)
         if _pass is not None and _pass.fallback is None and _pass.dit_speed is not None:
-            try:
+            with contextlib.suppress(Exception):
                 if any(len(prompts) > 1 for prompts in c.batch):
                     _pass.dit_speed.note_multi_cond()
-            except Exception:
-                pass
         return original(c, current_step)
 
-    reconstruct_multicond_batch._trt_original = original
     return reconstruct_multicond_batch
 
 
 def _needs_async_offload_fix(ldm_ops, mm) -> bool:
-    # With --async-offload (NUM_STREAMS > 1), reForge's cast_bias_weight allocates cast/offloaded weight and bias
-    # tensors on an offload stream and syncs current_stream onto it, without calling record_stream(current_stream).
-    # Under --cuda-malloc's shared driver pool, freeing those temporaries on the offload stream lets the next layer
-    # overwrite weights still being read by current_stream (corrupting large CLIP batches and alternating prompts).
+    # With --async-offload (NUM_STREAMS > 1), reForge's cast_bias_weight lacks record_stream(current_stream) on
+    # offload-stream temporaries, letting --cuda-malloc overwrite weights still read by current_stream.
     if getattr(mm, "NUM_STREAMS", 1) <= 1 or (ldm_ops, "cast_bias_weight") in _installed:
         return False
     cbw = getattr(ldm_ops, "cast_bias_weight", None)
@@ -3079,11 +2704,9 @@ def _needs_async_offload_fix(ldm_ops, mm) -> bool:
         return False
     cast_to = getattr(mm, "cast_to", None)
     if callable(cast_to):
-        try:
+        with contextlib.suppress(OSError, TypeError):
             if "record_stream" in inspect.getsource(cast_to):
                 return False
-        except (OSError, TypeError):
-            pass
     return True
 
 
@@ -3092,22 +2715,17 @@ def _wrap_cast_bias_weight(original):
         result = original(s, *args, **kwargs)
         if isinstance(result, tuple) and len(result) == 2 and getattr(common.mm(), "NUM_STREAMS", 1) > 1:
             weight, bias = result
-            orig_w = getattr(s, "weight", None)
-            if isinstance(weight, torch.Tensor) and weight is not orig_w and weight.is_cuda:
-                weight.record_stream(torch.cuda.current_stream(weight.device))
-            orig_b = getattr(s, "bias", None)
-            if isinstance(bias, torch.Tensor) and bias is not orig_b and bias.is_cuda:
-                bias.record_stream(torch.cuda.current_stream(bias.device))
+            for t, attr in ((weight, "weight"), (bias, "bias")):
+                if isinstance(t, torch.Tensor) and t is not getattr(s, attr, None) and t.is_cuda:
+                    t.record_stream(torch.cuda.current_stream(t.device))
         return result
 
-    cast_bias_weight._trt_original = original
     return cast_bias_weight
 
 
 def _wrap_calc_cond_uncond_batch(original):
-    # Forge Neo reverses [COND, UNCOND] before popping when 2*B doesn't fit memory_required (e.g. Anima batch_size >= 2
-    # on a batch_max=2 profile, or VRAM-split passes), running UNCOND before COND and starving unbatched CFG shortcuts.
-    # Only reorder when Forge Neo would split into two calls anyway, never splitting what it would batch into one call.
+    # Forge Neo reverses [COND, UNCOND] when 2*B splits by memory_required, starving unbatched CFG shortcuts.
+    # Only reorder when Forge Neo would split into two calls anyway.
     def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options):
         p = _pass
         split_cond_first = False
@@ -3133,18 +2751,14 @@ def _wrap_calc_cond_uncond_batch(original):
                 for k in ("control", "batch_indices", "area", "mask", "hooks")
             )
         ):
-            try:
-                free_mem = common.mm().get_free_memory(x_in.device)
-                split_cond_first = model.memory_required([2 * x_in.shape[0], *x_in.shape[1:]]) >= free_mem
-            except Exception:
-                split_cond_first = False
+            with contextlib.suppress(Exception):
+                split_cond_first = model.memory_required([2 * x_in.shape[0], *x_in.shape[1:]]) >= common.mm().get_free_memory(x_in.device)
         if split_cond_first:
             out_cond, _ = original(model, cond, None, x_in, timestep, model_options)
             _, out_uncond = original(model, [], uncond, x_in, timestep, model_options)
             return out_cond, out_uncond
         return original(model, cond, uncond, x_in, timestep, model_options)
 
-    calc_cond_uncond_batch._trt_original = original
     return calc_cond_uncond_batch
 
 
@@ -3162,18 +2776,18 @@ def install_hooks():
     for dit_cls, wrap_fn in ((compat.anima_class(), _wrap_anima_forward), (compat.moss_class(), _wrap_moss_forward)):
         if dit_cls is not None:
             _hook(dit_cls, "forward", wrap_fn)
-    _hook(processing.StableDiffusionProcessing, "close", _wrap_close)
-    _rebind(sampler_mod, "sampling_prepare", _wrap_prepare)
-    _rebind(sampler_mod, "sampling_cleanup", _wrap_cleanup)
-    _rebind(common.mm(), "free_memory", _wrap_free_memory)
-    _rebind(common.mm(), "get_free_memory", _wrap_get_free_memory)
-    _rebind(common.mm(), "unload_all_models", _wrap_unload_all)
+    _hook(processing.StableDiffusionProcessing, "close", _wrap_end_pass)
+    _hook(sampler_mod, "sampling_prepare", _wrap_prepare, rebind=True)
+    _hook(sampler_mod, "sampling_cleanup", _wrap_end_pass, rebind=True)
+    _hook(common.mm(), "free_memory", _wrap_free_memory, rebind=True)
+    _hook(common.mm(), "get_free_memory", _wrap_get_free_memory, rebind=True)
+    _hook(common.mm(), "unload_all_models", _wrap_unload_all, rebind=True)
     if compat.is_neo():
         try:
             from backend.sampling import sampling_function as neo_sf
 
             if callable(getattr(neo_sf, "calc_cond_uncond_batch", None)):
-                _rebind(neo_sf, "calc_cond_uncond_batch", _wrap_calc_cond_uncond_batch)
+                _hook(neo_sf, "calc_cond_uncond_batch", _wrap_calc_cond_uncond_batch, rebind=True)
         except Exception as e:
             logger.debug(f"Couldn't hook Forge Neo's calc_cond_uncond_batch for COND-first split ordering: {e}")
     else:
@@ -3181,14 +2795,14 @@ def install_hooks():
             from ldm_patched.modules import ops as ldm_ops
 
             if _needs_async_offload_fix(ldm_ops, common.mm()):
-                _rebind(ldm_ops, "cast_bias_weight", _wrap_cast_bias_weight)
+                _hook(ldm_ops, "cast_bias_weight", _wrap_cast_bias_weight, rebind=True)
                 logger.debug("Applied record_stream workaround for reForge's --async-offload cast_bias_weight.")
         except Exception as e:
             logger.debug(f"Couldn't check reForge's cast_bias_weight for --async-offload workaround: {e}")
     try:
         vae_cls = compat.vae_class()
-        _hook(vae_cls, "decode", _wrap_vae_decode)
-        _hook(vae_cls, "encode", _wrap_vae_encode)
+        _hook(vae_cls, "decode", _wrap_vae(vae_run.decode, "decoder", "decode", "samples_in", check_options=True))
+        _hook(vae_cls, "encode", _wrap_vae(vae_run.encode, "encoder", "encode", "pixel_samples"))
     except Exception as e:
         _hook_failed(f"Couldn't hook the WebUI's VAE, so it always runs on PyTorch: {e}")
     try:
@@ -3196,7 +2810,7 @@ def install_hooks():
 
         for fn_name in ("reload_vae_weights", "restore_vae_weights"):
             if callable(getattr(sd_vae, fn_name, None)):
-                _rebind(sd_vae, fn_name, _wrap_vae_reload)
+                _hook(sd_vae, fn_name, _wrap_vae_reload, rebind=True)
     except Exception as e:
         logger.debug(f"Couldn't hook sd_vae reload helpers: {e}")
     try:
@@ -3208,8 +2822,7 @@ def install_hooks():
     try:
         from modules import sd_samplers_kdiffusion
 
-        # AlterSampler (reForge's "alter" samplers) and LCMSampler subclass KDiffusionSampler; AlterSampler overrides
-        # get_sigmas without calling the base class's.
+        # AlterSampler and LCMSampler subclass KDiffusionSampler; AlterSampler overrides get_sigmas without calling super.
         classes = [sd_samplers_kdiffusion.KDiffusionSampler]
         for cls in classes:
             classes.extend(c for c in cls.__subclasses__() if c not in classes)
@@ -3220,8 +2833,8 @@ def install_hooks():
     try:
         from modules import prompt_parser
 
-        _rebind(prompt_parser, "reconstruct_cond_batch", _wrap_reconstruct_cond_batch)
-        _rebind(prompt_parser, "reconstruct_multicond_batch", _wrap_reconstruct_multicond_batch)
+        _hook(prompt_parser, "reconstruct_cond_batch", _wrap_reconstruct_cond_batch, rebind=True)
+        _hook(prompt_parser, "reconstruct_multicond_batch", _wrap_reconstruct_multicond_batch, rebind=True)
     except Exception as e:
         _hook_failed(f"Couldn't hook the WebUI's prompt schedules, so Speed Hacks see prompt edits a call late: {e}")
 

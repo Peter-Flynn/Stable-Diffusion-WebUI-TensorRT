@@ -1,44 +1,6 @@
-# Fresh noise for Speed Hacks. Ancestral, SDE and other noise-adding samplers add new noise to x between model calls. A
-# shallow call reuses the deep feature of an earlier call, computed before that noise was drawn, and the shallow UNet
-# alone attributes little of the new noise to its noise prediction: the denoised value keeps it as image content, a
-# burst of latent noise at the first shallow call. The shallow engine's graph (shallow() below) removes it.
-#
-# For every k-diffusion sampler, the x it passes to the model is a linear combination (per-image scalar coefficients) of
-# earlier calls' x and denoised values, plus the noise it draws. Here x and sigma are what reForge's apply_model got in
-# the step's first UNet call, after any edits by the CFG denoiser, its callbacks and conditioning modifiers. For a
-# timestep sampler such as DDIM, that is its x rescaled to k-diffusion's and the sigma of its timestep, which keeps the
-# combination linear. The denoised value is what the CFG denoiser returned, after any guidance (computed from the eps a
-# timestep sampler gets back), and the uncond rows' denoised value is a column of its own for CFG++ samplers: the fit
-# doesn't depend on how they were computed. For the calls after the deep feature's call j, write x_i = shadow_i + N_i,
-# N_i being the noise drawn since j as it stands in x_i (N_i = 0 for i <= j). A shallow call's denoised value is
-# computed on its shadow and holds none of N, so x = (a combination of the last WINDOW calls' shadows and denoised
-# values) + N, with N independent of all of those: least squares of x on them leaves N as the residual. A call whose N
-# isn't known (it ran on another deep feature, or its fit failed) leaves its x out: x_i is itself a combination of
-# earlier x and denoised values plus noise, so the fit still holds while an earlier call's x or shadow is in the window.
-# Every kind of model sampling reForge has scales x as noise_scaling does, alpha(sigma) * latent + sigma * noise, with
-# alpha = 1 but for flow models' CONST (1 - sigma): x - N holds noise sqrt(sigma^2 - var(N)) at the same alpha, which is
-# the point sigma_eff of the schedule with that ratio of noise to alpha, after scaling x - N by alpha(sigma_eff) /
-# alpha(sigma). The shallow UNet runs there, and its output is converted to the one that gives the same denoised value
-# at the call's real x and sigma. The sampler's x keeps N, which the next full call sees whole.
-#
-# The model sampling's own timestep, calculate_input, calculate_denoised and noise_scaling (linear in their tensor
-# arguments for every kind reForge has) come in as tables (see tables()), so the graph serves any of them. The fit is
-# classical Gram-Schmidt applied twice (CGS2) in FP32: TensorRT has no FP64 or QR, and consecutive calls' values are
-# nearly parallel, which rules out normal equations in FP32. The correction applies per image only where the graph finds
-# its assumptions hold: the UNet's input rows are calculate_input(sigma, x) (not in a later UNet call of the step on
-# another x), and the residual is white noise of the same variance across the image (a sampler the window doesn't cover
-# leaves structure; inpainting's "mask before denoising" adds fresh noise outside the inpainted area only). Elsewhere
-# the call runs the plain shallow UNet, and on a pass where noise was found Tracker.safe() has the runtime run such
-# calls in full instead.
-#
-# Engine inputs: x and sigma per image (see above); tables (see tables()); hx/hr/hv/hd/hu<m>: the m-th previous call's
-# x, N (zeros up to the deep feature's call), that call's reason per image (0 where its N is known; see below), denoised
-# value and uncond denoised value (zeros if none). Outputs: latent (the UNet output rows), removed (this call's N),
-# reason (per image: 0 where N was removed or is negligible, as with deterministic samplers, whose residual is FP32
-# rounding and may fail the evenness test; else why not: 1 the UNet input rows aren't calculate_input(sigma, x), 2 the
-# residual isn't white noise of even variance, 3 the residual exceeds sigma^2, or alpha is below LATENT), share (the
-# residual's variance less FLOOR times x's mean square, / sigma^2, white or not: a residual the fit can't explain may
-# hold noise).
+# Fresh-noise removal for UNet Speed Hacks: CGS2 residual fit inside the shallow engine strips ancestral/SDE noise
+# drawn since the deep feature's step, runs the shallow UNet at the denoised sigma_eff, and maps output back.
+import contextlib
 import math
 from collections import deque
 
@@ -47,47 +9,21 @@ import torch
 
 from .common import Readback
 
-# SA-Solver's corrector uses the last 4 calls' denoised values and DPM++ 3M SDE's update the last 3; DPM++ SDE, DPM++
-# 2S a and Heun step from the x of 2 calls back.
-WINDOW = 4
-# CFG++ samplers step with the uncond denoised value of the current call and, for DPM++ 2M CFG++ and res_multistep
-# CFG++, the previous one: only the newest UNCOND calls' are columns of the fit.
-UNCOND = 2
-# Lag-1 autocorrelation / energy of the residual: ~1 / sqrt(pixels) for noise (under 0.01 at 512x512), near 1 for
-# image structure.
-WHITE = 0.1
-# The residual's variance in every TILE x TILE patch of latent pixels must be within a factor UNEVEN of its mean. A
-# patch of 8 x 8 pixels and 4 channels holds 256 values, whose variance has a relative standard deviation of 9%.
+WINDOW = 4       # SA-Solver/DPM++ 3M SDE look back 3-4 steps
+UNCOND = 2       # CFG++ samplers use the newest 1-2 uncond denoised values
+WHITE = 0.1      # max lag-1 autocorrelation / energy for white noise
 TILE = 8
-UNEVEN = 2.0
-# CGS2 drops a column with less than this share of its norm outside the earlier columns' span. FP32 rounding is ~1e-7.
-DROP = 1e-4
-# Most var(N) may exceed sigma^2 by. A variance over d values has relative standard deviation sqrt(2 / d), 2.2% for
-# a 32x32 latent of 4 channels, and LCM's sampler redraws all of x's noise every call (var(N) = sigma^2).
-CEILING = 1.1
-# The UNet's input rows match calculate_input(sigma, x) to FP16 rounding, 2^-11 of the largest value.
-GATE = 0.01
-# A residual share of sigma^2 above which a call's x holds noise or structure the deep feature's call didn't see:
-# deterministic samplers leave FP32 rounding (~1e-12), ancestral and SDE samplers 0.01 to 0.5 (SDXL measurements).
-NOISY = 1e-4
-# The fit's own FP32 error, as a variance relative to x's mean square, subtracted before comparing with NOISY. Measured
-# up to (3.5e-5)^2 on deterministic samplers down to sigma 0.0015 (flow schedules), where consecutive calls' values are
-# nearly parallel; under (2.5e-7)^2 above sigma 0.03. Ancestral noise at a share of 0.01 exceeds it above sigma 0.003
-# for latents of unit mean square.
-FLOOR = 1e-7
-# Cosine similarity of a denoiser call's x with the previous call's of the same size below which the sampler has left
-# the path the earlier calls' deep features were computed on: Kohaku_LoNyu_Yog alternates between x and -x every call,
-# Euler Negative and Euler Negative Dy run steps 2 and 3 at -x (-1). Consecutive x of one path share their latent and
-# most of their noise; LCM, which redraws all its noise every call, leaves them uncorrelated at worst.
-JUMP = -0.5
-# Table points over log sigma, from sigma_min / 2 to sigma_max * 2: 0.0065 apart for a zero-terminal-SNR model
-# (sigma_max 4096), where linear interpolation of the smooth columns is exact to ~1e-5.
-GRID = 2048
-# The most evaluations between probes while they keep finding the fit failing (Tracker.probe)
-PROBES = 8
-# A latent scale alpha(sigma) below which a call's noise isn't removed: a flow model's first steps, near sigma = 1
-LATENT = 0.01
-# Engines record this; one built with another has a different shallow graph. Raise the version when shallow() changes.
+UNEVEN = 2.0     # max patch variance ratio vs mean across TILE x TILE patches
+DROP = 1e-4      # CGS2 orthogonal column drop threshold
+CEILING = 1.1    # max var(N) / sigma^2 (LCM redraws all noise: var(N) == sigma^2)
+GATE = 0.01      # UNet input match tolerance vs calculate_input(sigma, x)
+NOISY = 1e-4     # residual share of sigma^2 above which fresh noise is present
+FLOOR = 1e-7     # FP32 CGS2 residual floor relative to mean(x^2)
+JUMP = -0.5      # cosine threshold catching sign-flipping samplers (Euler Negative / Kohaku)
+GRID = 2048      # log-sigma interpolation table points
+PROBES = 8       # max evaluations between retry probes
+LATENT = 0.01    # minimum alpha(sigma) for noise removal (flow models near sigma=1)
+# Engines record this; raise version when shallow() changes.
 SIGNATURE = {"version": 12, "window": WINDOW, "uncond": UNCOND, "grid": GRID}
 
 IMAGES = [f"{name}{m}" for m in range(1, WINDOW + 1) for name in ("hx", "hr", "hd", "hu")[: 4 if m <= UNCOND else 3]]
@@ -96,10 +32,13 @@ INPUTS = ["x", "sigma", "tables", *IMAGES, *VECTORS]
 OUTPUTS = ["latent", "removed", "reason", "share"]
 
 
+def _f32(t: torch.Tensor) -> torch.Tensor:
+    return t.to(torch.float32, memory_format=torch.contiguous_format, copy=True)
+
+
 def tables(model_sampling, device) -> torch.Tensor:
-    # (8, GRID). Rows 0-5, at log sigma evenly spaced: log sigma, timestep, the coefficients of calculate_input
-    # (input = c_in * x) and calculate_denoised (denoised = a * x + b * output), and alpha (see the header). Rows 6-7, at
-    # log(sigma / alpha) evenly spaced over the sigmas where alpha >= LATENT: log(sigma / alpha), and sigma.
+    # (8, GRID): rows 0-5 at evenly spaced log(sigma): log(sigma), timestep, c_in, denoised a/b, and noise_scaling alpha;
+    # rows 6-7 at evenly spaced log(sigma/alpha) over alpha >= LATENT: log(sigma/alpha) and sigma.
     lo, hi = float(model_sampling.sigma_min), float(model_sampling.sigma_max)
     grid = torch.linspace(math.log(lo / 2), math.log(hi * 2), GRID, dtype=torch.float64)
     sigma = grid.exp().float().to(device)
@@ -250,8 +189,6 @@ def input_shapes(unet_shapes: dict, channels: int) -> dict:
 
 
 class Entry:
-    # One CFG denoiser call: the shape of its images, x and sigma (see the header), the denoised value, the uncond rows'
-    # denoised value, and for a step that ran shallow its N, reasons and the index of the deep feature's call.
     __slots__ = ("index", "shape", "x", "sigma", "denoised", "uncond", "uncond_rows", "removed", "reason", "origin")
 
     def __init__(self, index, shape):
@@ -259,8 +196,7 @@ class Entry:
         self.x = self.sigma = self.denoised = self.uncond = self.uncond_rows = self.removed = self.reason = self.origin = None
 
     def uncond_value(self, sampling):
-        # The uncond rows' denoised value, from the UNet output rows kept for it when first needed: most steps' is never
-        # a column of the fit (only the newest UNCOND calls' are, and only before a shallow call or check)
+        # Compute uncond denoised lazily: only the newest UNCOND calls are needed before a shallow call or check.
         if self.uncond is None and self.uncond_rows is not None:
             self.uncond = sampling.calculate_denoised(self.sigma, self.uncond_rows.float(), self.x)
             self.uncond_rows = None
@@ -268,33 +204,28 @@ class Entry:
 
 
 class Tracker:
-    # One sampling pass's state between Speed Hacks engine calls. Calls are numbered by speed.Schedule's index, as deep
-    # features' origins are. Statuses (reason, share) of shallow-graph runs are read back without a sync, a call or more
-    # later.
+    # Tracks per-step latents and async shallow-graph readbacks across a sampling pass.
     def __init__(self, model_sampling, device, channels: int):
         self.sampling = model_sampling
         self.device = device
         self.channels = channels
         self.tables = tables(model_sampling, device)
-        self.history = deque(maxlen=WINDOW)  # complete Entries, newest last
-        self.current = None  # the Entry of the denoiser call in progress
-        self.noisy = False  # a fit in this pass left a residual above NOISY
-        self.read = False  # a status has been read
-        self.measured = False  # finish() ran _measure() on the latest step
-        self.blocked = False  # a status read for the latest step had noise left in on some image
-        self.check = None  # (Entry, age, [full output rows], [checked rows]) until the denoiser's output is in
-        self.jump = -1  # index of the latest denoiser call read whose x fell below JUMP against the latest of its size
-        self._last = {}  # x's shape -> x in FP32 of the latest denoiser call of that size
-        self._statuses = Readback()  # (reasons, shares) of shallow-graph runs
-        self._jumps = Readback()  # JUMP comparisons
+        self.history = deque(maxlen=WINDOW)
+        self.current = None
+        self.noisy = self.read = self.measured = self.blocked = False
+        self.check = None  # (Entry, age, [full rows], [checked rows])
+        self.jump = -1
+        self._last = {}
+        self._statuses = Readback()
+        self._jumps = Readback()
         self._probe_at, self._probe_gap, self._probe_step = 0, 1, None
         self._status_step, self._bad = None, set()
         self._constants = {}
 
-    def _constant(self, shape, value=0.0, dtype=torch.float32):
-        key = (tuple(shape), value, dtype)
+    def _constant(self, shape, value: float = 0.0):
+        key = (tuple(shape), value)
         if key not in self._constants:
-            self._constants[key] = torch.full(shape, value, dtype=dtype, device=self.device)
+            self._constants[key] = torch.full(shape, value, dtype=torch.float32, device=self.device)
         return self._constants[key]
 
     def begin(self, index: int, x):
@@ -307,7 +238,7 @@ class Tracker:
         # Against the latest call of the same size: Euler Negative Dy's half-size calls sit between its flips
         shape = tuple(x.shape)
         last = self._last.get(shape)
-        self._last[shape] = x.to(torch.float32, memory_format=torch.contiguous_format, copy=True)
+        self._last[shape] = _f32(x)
         if last is not None:
             a, b = self._last[shape].flatten(1), last.flatten(1)
             self._jumps.send(index, ((a * b).sum(1) / (a.norm(dim=1) * b.norm(dim=1)).clamp_min(1e-30)).min())
@@ -319,7 +250,7 @@ class Tracker:
         if entry is None or entry.x is not None or x.shape[0] % entry.shape[0] or tuple(x.shape[1:]) != entry.shape[1:]:
             return
         n = entry.shape[0]
-        entry.x = x[:n].to(torch.float32, memory_format=torch.contiguous_format, copy=True)
+        entry.x = _f32(x[:n])
         sigma = sigma.reshape(-1).to(torch.float32)
         entry.sigma = (sigma[:n] if sigma.shape[0] >= n else sigma.expand(n)).clone(memory_format=torch.contiguous_format)
 
@@ -355,9 +286,6 @@ class Tracker:
         )
 
     def safe(self, entry, origin) -> bool:
-        # Whether a shallow call may run: on a deep feature that is valid(). One the fit can't follow (entry None) only
-        # once a status showed the pass adds no noise. A tracked one needs an anchor in history (and, with noise, no
-        # status saying the fit failed).
         if not self.valid(origin):
             return False
         if entry is None:
@@ -454,8 +382,6 @@ class Tracker:
         self.check[3].append(checked)
 
     def finish(self, output, x=None, sigma=None, eps: bool = False):
-        # After the denoiser returned its output (eps for a timestep sampler) for x and sigma, its arguments: completes the
-        # step's Entry, and returns a pending check's (error, age) or None
         self.measured = False
         entry, self.current = self.current, None
         check, self.check = self.check, None
@@ -468,7 +394,7 @@ class Tracker:
             # No UNet call of the step was on the whole image (tiled diffusion sends tiles): the denoiser's own x and
             # sigma, and the fit in PyTorch until a step shows fresh noise (2-call ancestral/churn samplers add noise
             # after step 0's second call, so stopping at the first read misses them)
-            entry.x = x.to(torch.float32, memory_format=torch.contiguous_format, copy=True)
+            entry.x = _f32(x)
             entry.sigma = sigma.reshape(-1).to(torch.float32).expand(entry.shape[0]).clone(memory_format=torch.contiguous_format)
             if not self.noisy:
                 self._measure(entry)
@@ -476,7 +402,7 @@ class Tracker:
             entry.denoised = entry.x - entry.sigma.reshape(-1, 1, 1, 1) * output.float()
         else:
             # Copied: LCM's sampler adds its noise to the denoised value in place
-            entry.denoised = output.to(torch.float32, memory_format=torch.contiguous_format, copy=True)
+            entry.denoised = _f32(output)
         self.history.append(entry)
         if check is None or check[0] is not entry:
             return None
@@ -495,6 +421,43 @@ class Tracker:
         reason = torch.where(_white(noise) | (share <= NOISY), 0.0, 2.0)
         self.status({"reason": reason, "share": share})
         self.measured = True
+
+    @contextlib.contextmanager
+    def park(self):
+        """Temporarily moves CUDA tensors to CPU while resuming TRT from PyTorch mode."""
+        dev = self.device
+        self._jumps.wait()
+        self._statuses.wait()
+        self._constants.clear()
+        moved = []
+
+        def _move_cpu(obj, attr):
+            t = getattr(obj, attr, None)
+            if isinstance(t, torch.Tensor) and t.is_cuda:
+                setattr(obj, attr, t.cpu())
+                moved.append((obj, attr))
+
+        _move_cpu(self, "tables")
+        for entry in (*self.history, self.current):
+            if entry is not None:
+                for attr in Entry.__slots__:
+                    _move_cpu(entry, attr)
+        last_keys = [k for k, t in list(self._last.items()) if isinstance(t, torch.Tensor) and t.is_cuda]
+        for k in last_keys:
+            self._last[k] = self._last[k].cpu()
+        ok = False
+        try:
+            yield
+            ok = True
+        finally:
+            if ok:
+                for obj, attr in moved:
+                    t = getattr(obj, attr, None)
+                    if isinstance(t, torch.Tensor):
+                        setattr(obj, attr, t.to(dev))
+                for k in last_keys:
+                    if isinstance(self._last.get(k), torch.Tensor):
+                        self._last[k] = self._last[k].to(dev)
 
     def release(self):
         self.history.clear()

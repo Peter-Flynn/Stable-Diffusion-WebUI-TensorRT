@@ -176,23 +176,18 @@ class NoEngine(RuntimeError):
 def _load_timing_cache(builder, cache_path, logger):
     config = builder.create_builder_config()
     try:
-        try:
-            data = b""
-            if cache_path and os.path.isfile(cache_path):
-                with open(cache_path, "rb") as f:
-                    data = f.read()
-            cache = config.create_timing_cache(data)
-            if cache is None:
-                raise ValueError("TensorRT rejected the timing cache")
-        except Exception as e:
-            log("WARNING", f"The timing cache couldn't be read, so this build starts without it: {e}")
-            logger.errors.clear()
-            cache = config.create_timing_cache(b"")
-        finally:
-            data = b""
+        data = b""
+        if cache_path and os.path.isfile(cache_path):
+            with open(cache_path, "rb") as f:
+                data = f.read()
+        cache = config.create_timing_cache(data)
+        if cache is None:
+            raise ValueError("TensorRT rejected the timing cache")
         return cache
-    finally:
-        del config
+    except Exception as e:
+        log("WARNING", f"The timing cache couldn't be read, so this build starts without it: {e}")
+        logger.errors.clear()
+        return config.create_timing_cache(b"")
 
 
 def _save_timing_cache(cache, cache_path):
@@ -212,7 +207,7 @@ def _save_timing_cache(cache, cache_path):
 
 
 def _build_one(builder, cache, job, logger, progress, strip=True):
-    network = builder.create_network(0)  # strongly typed: layer precisions come from the FP16 ONNX graph
+    network = builder.create_network(0)  # strongly typed: layer precisions come from the ONNX graph
     parser = trt.OnnxParser(network, logger)
     # The ONNX parser opens files through narrow (ANSI) paths on Windows, which fail on e.g. a Japanese user folder name:
     # parse from the file's folder by a relative name.
@@ -264,58 +259,49 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
     del plan, config, parser, network
 
 
-def build(job, logger, progress, strip=True):
+def _fail(e: Exception, logger, strip: bool) -> dict:
+    if not isinstance(e, RuntimeError):
+        log("DEBUG", f"The build failed:\n{traceback.format_exc().rstrip()}")
+    retry = strip and isinstance(e, NoEngine) and any(w in " ".join(logger.errors).lower() for w in ("refit", "strip", "weight"))
+    return {"ok": False, "error": str(e) or type(e).__name__, "retry_without_strip": retry}
+
+
+def build_jobs(job, logger, send_progress) -> dict:
+    is_batch = "jobs" in job
+    items = job["jobs"] if is_batch else [job]
     builder = trt.Builder(logger)
     cache_path = job.get("timing_cache")
     cache = _load_timing_cache(builder, cache_path, logger)
-    timed = False
+    default_strip = job.get("strip", True)
+    default_opt = job.get("optimization_level")
+    results, n, timed = [], max(1, len(items)), False
     try:
-        _build_one(builder, cache, job, logger, progress, strip=strip)
-        timed = True
-    except NoEngine:
-        timed = True
-        raise
-    finally:
-        if timed:
-            _save_timing_cache(cache, cache_path)
-
-
-def build_batch(batch_job, logger, send_progress):
-    # Builds a group of small engines (VAE strips) in one process sharing one trt.Builder and one in-memory
-    # ITimingCache, avoiding per-engine CUDA/TRT startup and repeated cache serialization.
-    jobs = batch_job["jobs"]
-    builder = trt.Builder(logger)
-    cache_path = batch_job.get("timing_cache")
-    cache = _load_timing_cache(builder, cache_path, logger)
-    default_strip = batch_job.get("strip", True)
-    default_opt = batch_job.get("optimization_level")
-    results, n = [], max(1, len(jobs))
-    any_built = False
-    try:
-        for i, sub in enumerate(jobs):
+        for i, sub in enumerate(items):
             sub_strip = sub.get("strip", default_strip)
-            sub_job = {
-                **sub,
-                "optimization_level": sub.get("optimization_level", default_opt),
-            }
-            label = sub.get("label") or os.path.basename(sub["plan"])
+            sub_job = {**sub, "optimization_level": sub.get("optimization_level", default_opt)}
             log("DEBUG", f"Building {os.path.basename(sub['plan'])} with TensorRT {trt.__version__}.")
             logger.errors.clear()
             logger.memory_example = None
-            sub_send = lambda f, t, i=i, label=label: send_progress((i + f) / n, f"{label}: {t}")
+            if is_batch:
+                label = sub.get("label") or os.path.basename(sub["plan"])
+                cb = lambda f, t, i=i, label=label: send_progress((i + f) / n, f"{label}: {t}")
+            else:
+                cb = send_progress
             try:
-                _build_one(builder, cache, sub_job, logger, Progress(sub_send), strip=sub_strip)
-                any_built = True
-                results.append({"key": sub["key"], "ok": True, "stripped": sub_strip})
+                _build_one(builder, cache, sub_job, logger, Progress(cb), strip=sub_strip)
+                timed = True
+                if is_batch:
+                    results.append({"key": sub["key"], "ok": True, "stripped": sub_strip})
             except Exception as e:
-                error = str(e) or type(e).__name__
-                if not isinstance(e, RuntimeError):
-                    log("DEBUG", f"The build failed:\n{traceback.format_exc().rstrip()}")
-                retry = sub_strip and isinstance(e, NoEngine) and any(w in " ".join(logger.errors).lower() for w in ("refit", "strip", "weight"))
-                return {"ok": False, "error": error, "failed_key": sub["key"], "retry_without_strip": retry, "results": results}
-        return {"ok": True, "error": None, "results": results}
+                if isinstance(e, NoEngine):
+                    timed = True
+                err = _fail(e, logger, sub_strip)
+                if is_batch:
+                    err.update(failed_key=sub["key"], results=results)
+                return err
+        return {"ok": True, "error": None, "results": results} if is_batch else {"ok": True, "error": None}
     finally:
-        if any_built:
+        if timed:
             _save_timing_cache(cache, cache_path)
 
 
@@ -338,23 +324,13 @@ def _exit_with_parent():
 
 def main(job_path):
     _exit_with_parent()
-    logger, strip = Logger(), True
-    result = {"ok": False, "error": None}
+    logger = Logger()
     try:
         with open(job_path, encoding="utf-8") as f:
             job = json.load(f)
-        if "jobs" in job:
-            result = build_batch(job, logger, _progress_sender())
-        else:
-            strip = job.get("strip", True)
-            log("DEBUG", f"Building {os.path.basename(job['plan'])} with TensorRT {trt.__version__}.")
-            build(job, logger, Progress(_progress_sender()), strip=strip)
-            result["ok"] = True
+        result = build_jobs(job, logger, _progress_sender())
     except Exception as e:
-        result["error"] = str(e) or type(e).__name__
-        if not isinstance(e, RuntimeError):
-            log("DEBUG", f"The build failed:\n{traceback.format_exc().rstrip()}")
-        result["retry_without_strip"] = strip and isinstance(e, NoEngine) and any(w in " ".join(logger.errors).lower() for w in ("refit", "strip", "weight"))
+        result = _fail(e, logger, True)
     result["memory_warnings"] = logger.memory_warnings
     _send(RESULT, result)
     return 0 if result["ok"] else 1

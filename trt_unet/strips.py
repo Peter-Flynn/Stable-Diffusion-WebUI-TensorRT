@@ -1,56 +1,30 @@
-# Runs the VAE decoder's "post" part (vae.py) in horizontal strips, for decodes too large to run whole, and the encoder
-# up to its mid-block attention likewise. Results match the whole decode/encode up to rounding.
-#
-# The network is cut into stages at its GroupNorms, which need statistics over their whole input. Each stage outputs,
-# per strip, the mean and sum of squared deviations of its output per group; these combine across strips (Chan et
-# al.'s parallel variance, Stats) into the next GroupNorm's statistics over the whole image. So a stage finishes before
-# the next starts, and the tensors between stages are held whole (in a VRAM slab, or pinned RAM when VRAM is short,
-# copied in and out on a side stream while the engine computes the previous strip). A stage computes one strip of rows
-# at a time from its input's rows plus the `halo` rows its 3x3 convs reach on each side.
-#
-# Each resnet block runs one of three ways, chosen by Decode.plan as the fastest that fits:
-#   STORE: one stage per conv; the first conv's output is held.
-#   RECOMPUTE: the first conv's stage runs only for its statistics, then a BLOCK stage computes both convs from the
-#     block's input, so only the input is held (the first conv runs twice).
-#   FUSED (a block right after an upsampling): UP and UPCONV stages run only for statistics, then UPBLOCK computes the
-#     upsampling and both convs, so the upsampled tensor, the largest in the decoder, is never held.
-# Stages with the same layout share one engine plan (a Kind), each loaded with its own weights.
-#
-# In FP16, tensors between GroupNorms are multiplied by `scale` (a power of two; vae.py explains why that's exact): conv
-# inputs are multiplied through the `keep` row masks, the attention output is scaled on the way in, and each
-# GroupNorm's epsilon is scaled with the variance it's added to (Stats.affine).
+# Runs VAE decoder post-attention and encoder pre-attention in horizontal strips when whole-image VRAM doesn't fit.
+# Cuts the network at GroupNorms, combining per-strip Chan stats across strips, and plans per-block STORE/RECOMPUTE/FUSED
+# plus optional pinned-RAM offload with async side-stream double buffering. In FP16, tensors between GroupNorms are scaled
+# by `scale` (power of 2) via `keep` row masks and scaled GroupNorm eps (Stats.affine).
 import atexit
 import contextlib
 import math
-import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn.functional as F
 
 from . import common
 
-STRIP_BYTES = 128 * 2**20  # a strip of a stage's largest tensor is at most this; engines' profiles are sized from it
+STRIP_BYTES = 128 * 2**20  # max strip bytes for a stage's largest tensor (sizes engine profiles)
 CONV, UP, PROJ, OUT, BLOCK, UPCONV, UPBLOCK = "conv", "up", "proj", "out", "block", "upconv", "upblock"
 IN, DOWN = "in", "down"
 CONVS = {PROJ: 0, CONV: 1, OUT: 1, UP: 1, BLOCK: 2, UPCONV: 2, UPBLOCK: 3, IN: 1, DOWN: 1}  # 3x3 convs in a row = halo rows
 UPSAMPLING = (UP, UPCONV, UPBLOCK)
 TWO_NORMS = (BLOCK, UPBLOCK)
 PADDINGS = ("zeros", "reflect", "replicate", "circular")
-CHAINED = ("zeros", "circular")  # the paddings that compose across several 3x3 convs in one stage
+CHAINED = ("zeros", "circular")  # paddings that compose across multiple 3x3 convs in one stage
 STORE, RECOMPUTE, FUSED = "store", "recompute", "fused"
 
 
 @dataclass(frozen=True)
 class Kind:
-    # One engine plan. "GN" below is GroupNorm (statistics given as center/scale/shift inputs) + SiLU.
-    #   CONV: GN, 3x3 conv, plus a residual ("res" channels, through the 1x1 nin_shortcut if res != cout).
-    #   OUT: GN, the final 3x3 conv to the image.  PROJ: 1x1 conv + residual.  UP: nearest 2x upsample, 3x3 conv.
-    #   BLOCK: a whole resnet block: GN, conv, GN, conv, plus shortcut.
-    #   UPCONV: UP, then the next block's first GN and conv; outputs only statistics.  UPBLOCK: UP, then the whole block.
-    #   Encoder: IN: the first 3x3 conv on the image.  DOWN: 3x3 stride-2 conv, input zero-padded at bottom and right.
-    # With `groups`, also outputs per-group mean and m2 (sum of squared deviations). `pad` is the convs' horizontal
-    # padding; vertical padding comes from the rows each strip is given.
     op: str
     cin: int
     cout: int
@@ -94,22 +68,18 @@ class Kind:
             return ("mean", "m2")
         return ("out",) + (("mean", "m2") if self.groups else ())
 
-    def to_dict(self) -> dict:
-        return asdict(self)
-
 
 @dataclass
 class Stage:
     kind: Kind
     weights: dict
     scale: int
-    src: int  # held tensor key of its input: the index of the stage that made it, or -2/-1 (decoder: mid-block input /
-    # attention output; encoder: -1 is the image)
+    src: int  # held tensor key: producer stage index, or -2/-1 (decoder: mid input / attn; encoder: -1 = image)
     res: int = None
-    norms: tuple = ()  # ((GroupNorm module name, key of the stage whose output statistics it uses), ...)
+    norms: tuple = ()  # ((GroupNorm module name, producer stage key), ...)
     pad: str = "zeros"
-    keep: bool = True  # whether its output is held for later stages (False: only its statistics are used)
-    block: int = None  # index of the resnet block it belongs to (an upsampling belongs to the block after it)
+    keep: bool = True  # False: only statistics are kept
+    block: int = None
 
     @property
     def in_scale(self) -> int:
@@ -122,7 +92,21 @@ class Stage:
         return (self.kind.name, tuple(sorted(self.weights.items())))
 
 
-def blocks(fsm) -> list:
+def _blocks(fsm, encoding: bool = False) -> list:
+    if encoding:
+        e = fsm.encoder
+        scale, found = 2 ** (e.num_resolutions - 1), []
+        for i in range(e.num_resolutions):
+            if len(getattr(e.down[i], "attn", ())):
+                raise ValueError("attention in the encoder's downsampling")
+            last = len(e.down[i].block) - 1
+            down = f"encoder.down.{i}.downsample." if i != e.num_resolutions - 1 else None
+            for j, blk in enumerate(e.down[i].block):
+                found.append((f"encoder.down.{i}.block.{j}.", blk, scale, down if j == last else None))
+            if down is not None:
+                scale //= 2
+        found.append(("encoder.mid.block_1.", e.mid.block_1, 1, None))
+        return found
     d = fsm.decoder
     found, scale, up = [("decoder.mid.block_2.", d.mid.block_2, 1, None)], 1, None
     for i in reversed(range(d.num_resolutions)):
@@ -134,50 +118,57 @@ def blocks(fsm) -> list:
     return found
 
 
-def choices(fsm, padding: dict) -> list:
+ATTENTION_NORM = "encoder.mid.attn_1.norm"
+
+
+def choices(fsm, padding: dict, encoding: bool = False) -> list:
     pad = lambda name: padding.get(name, "zeros")  # noqa: E731
     out = []
-    for prefix, blk, _, up in blocks(fsm):
+    for prefix, blk, _, link in _blocks(fsm, encoding):
         pads = {pad(prefix + "conv1"), pad(prefix + "conv2")}
         chained = len(pads) == 1 and pads <= set(CHAINED) and not getattr(blk, "use_conv_shortcut", False)
         ways = [STORE] + ([RECOMPUTE] if chained else [])
-        if chained and up is not None and pad(up + "conv") in pads:
+        if not encoding and chained and link is not None and pad(link + "conv") in pads:
             ways.append(FUSED)
         out.append(tuple(ways))
     return out
 
 
-def stages(fsm, padding: dict, modes: dict = None) -> list:
-    d = fsm.decoder
+def stages(fsm, padding: dict, modes: dict = None, encoding: bool = False) -> list:
     modes = modes or {}
     pad = lambda name: padding.get(name, "zeros")  # noqa: E731
     found = []
 
-    def add(op, cin, cout, convs, scale, src, block, res=None, res_channels=0, norms=(), keep=True):
+    def add(op, cin, cout, convs, scale, src, block, res=None, res_channels=0, norms=(), keep=True, padded=None):
         weights = {}
         for local, module in convs.items():
             weights[f"{local}.weight"], weights[f"{local}.bias"] = f"{module}.weight", f"{module}.bias"
-        main = convs.get("conv") or convs.get("conv1") or convs["up"]
-        found.append(Stage(Kind(op, cin, cout, res_channels, 0, pad(main)), weights, scale, src, res, tuple(norms), pad(main), keep, block))
+        mode = padded or pad(convs.get("conv") or convs.get("conv1") or convs["up"])
+        found.append(Stage(Kind(op, cin, cout, res_channels, 0, mode), weights, scale, src, res, tuple(norms), mode, keep, block))
         return len(found) - 1
 
-    c = int(d.mid.attn_1.in_channels)
-    x = add(PROJ, c, c, {"conv": "decoder.mid.attn_1.proj_out"}, 1, -1, 0, res=-2, res_channels=c)
-    listed = blocks(fsm)
-    for b, (prefix, blk, scale, up) in enumerate(listed):
+    if encoding:
+        e = fsm.encoder
+        x = add(IN, int(e.conv_in.in_channels), int(e.conv_in.out_channels), {"conv": "encoder.conv_in"}, 2 ** (e.num_resolutions - 1), -1, None)
+    else:
+        d = fsm.decoder
+        c = int(d.mid.attn_1.in_channels)
+        x = add(PROJ, c, c, {"conv": "decoder.mid.attn_1.proj_out"}, 1, -1, 0, res=-2, res_channels=c)
+    listed = _blocks(fsm, encoding)
+    for b, (prefix, blk, scale, link) in enumerate(listed):
         cin, cout = int(blk.in_channels), int(blk.out_channels)
         if getattr(blk, "use_conv_shortcut", False) and cin != cout:
             raise ValueError("a resnet block with a 3x3 shortcut")
         mode = modes.get(b, STORE)
         tail = {"nin": prefix + "nin_shortcut"} if cin != cout else {}
-        if up is not None and mode == FUSED:
-            u = add(UP, cin, cin, {"conv": up + "conv"}, scale, x, b, keep=False)
-            h = add(UPCONV, cin, cout, {"up": up + "conv", "conv1": prefix + "conv1"}, scale, x, b, norms=((prefix + "norm1", u),), keep=False)
-            convs = {"up": up + "conv", "conv1": prefix + "conv1", "conv2": prefix + "conv2", **tail}
+        if not encoding and link is not None and mode == FUSED:
+            u = add(UP, cin, cin, {"conv": link + "conv"}, scale, x, b, keep=False)
+            h = add(UPCONV, cin, cout, {"up": link + "conv", "conv1": prefix + "conv1"}, scale, x, b, norms=((prefix + "norm1", u),), keep=False)
+            convs = {"up": link + "conv", "conv1": prefix + "conv1", "conv2": prefix + "conv2", **tail}
             x = add(UPBLOCK, cin, cout, convs, scale, x, b, norms=((prefix + "norm1", u), (prefix + "norm2", h)))
             continue
-        if up is not None:
-            x = add(UP, cin, cin, {"conv": up + "conv"}, scale, x, b)
+        if not encoding and link is not None:
+            x = add(UP, cin, cin, {"conv": link + "conv"}, scale, x, b)
         if mode == STORE:
             h = add(CONV, cin, cout, {"conv": prefix + "conv1"}, scale, x, b, norms=((prefix + "norm1", x),))
             x = add(CONV, cout, cout, {"conv": prefix + "conv2", **tail}, scale, h, b, res=x, res_channels=cin, norms=((prefix + "norm2", h),))
@@ -185,9 +176,12 @@ def stages(fsm, padding: dict, modes: dict = None) -> list:
             h = add(CONV, cin, cout, {"conv": prefix + "conv1"}, scale, x, b, norms=((prefix + "norm1", x),), keep=False)
             convs = {"conv1": prefix + "conv1", "conv2": prefix + "conv2", **tail}
             x = add(BLOCK, cin, cout, convs, scale, x, b, norms=((prefix + "norm1", x), (prefix + "norm2", h)))
-    c = int(d.norm_out.num_channels)
-    add(OUT, c, int(d.conv_out.out_channels), {"conv": "decoder.conv_out"}, listed[-1][2], x, len(listed), norms=(("decoder.norm_out", x),))
-    _groups(found, fsm)
+        if encoding and link is not None:
+            x = add(DOWN, cout, cout, {"conv": link + "conv"}, scale // 2, x, b, padded="zeros")
+    if not encoding:
+        c = int(d.norm_out.num_channels)
+        add(OUT, c, int(d.conv_out.out_channels), {"conv": "decoder.conv_out"}, listed[-1][2], x, len(listed), norms=(("decoder.norm_out", x),))
+    _groups(found, fsm, ATTENTION_NORM if encoding else None)
     return found
 
 
@@ -198,88 +192,17 @@ def _groups(found: list, fsm, last: str = None):
             continue
         reader = next((name for s in found[n + 1:] for name, key in s.norms if key == n), None)
         if reader is None:
-            # No GroupNorm reads this output (it precedes an upsampling); still give it the next GroupNorm's groups so
-            # that stages of the same layout share a Kind
+            # Precedes upsampling: assign next GroupNorm's groups so identical layouts share one Kind.
             reader = next((name for s in found[n + 1:] for name, _ in s.norms), last)
         stage.kind = replace(stage.kind, groups=int(modules[reader].num_groups))
 
 
-ATTENTION_NORM = "encoder.mid.attn_1.norm"
-
-
-def encoder_blocks(fsm) -> list:
-    e = fsm.encoder
-    scale, found = 2 ** (e.num_resolutions - 1), []
-    for i in range(e.num_resolutions):
-        if len(getattr(e.down[i], "attn", ())):
-            raise ValueError("attention in the encoder's downsampling")
-        last = len(e.down[i].block) - 1
-        down = f"encoder.down.{i}.downsample." if i != e.num_resolutions - 1 else None
-        for j, blk in enumerate(e.down[i].block):
-            found.append((f"encoder.down.{i}.block.{j}.", blk, scale, down if j == last else None))
-        if down is not None:
-            scale //= 2
-    found.append(("encoder.mid.block_1.", e.mid.block_1, 1, None))
-    return found
-
-
-def encoder_choices(fsm, padding: dict) -> list:
-    pad = lambda name: padding.get(name, "zeros")  # noqa: E731
-    out = []
-    for prefix, blk, _, _ in encoder_blocks(fsm):
-        pads = {pad(prefix + "conv1"), pad(prefix + "conv2")}
-        chained = len(pads) == 1 and pads <= set(CHAINED) and not getattr(blk, "use_conv_shortcut", False)
-        out.append((STORE, RECOMPUTE) if chained else (STORE,))
-    return out
-
-
-def encoder_stages(fsm, padding: dict, modes: dict = None) -> list:
-    e = fsm.encoder
-    modes = modes or {}
-    pad = lambda name: padding.get(name, "zeros")  # noqa: E731
-    found = []
-
-    def add(op, cin, cout, convs, scale, src, block, res=None, res_channels=0, norms=(), keep=True, padded=None):
-        weights = {}
-        for local, module in convs.items():
-            weights[f"{local}.weight"], weights[f"{local}.bias"] = f"{module}.weight", f"{module}.bias"
-        mode = padded or pad(convs.get("conv") or convs["conv1"])
-        found.append(Stage(Kind(op, cin, cout, res_channels, 0, mode), weights, scale, src, res, tuple(norms), mode, keep, block))
-        return len(found) - 1
-
-    top = 2 ** (e.num_resolutions - 1)
-    x = add(IN, int(e.conv_in.in_channels), int(e.conv_in.out_channels), {"conv": "encoder.conv_in"}, top, -1, None)
-    for b, (prefix, blk, scale, down) in enumerate(encoder_blocks(fsm)):
-        cin, cout = int(blk.in_channels), int(blk.out_channels)
-        if getattr(blk, "use_conv_shortcut", False) and cin != cout:
-            raise ValueError("a resnet block with a 3x3 shortcut")
-        tail = {"nin": prefix + "nin_shortcut"} if cin != cout else {}
-        if modes.get(b, STORE) == STORE:
-            h = add(CONV, cin, cout, {"conv": prefix + "conv1"}, scale, x, b, norms=((prefix + "norm1", x),))
-            x = add(CONV, cout, cout, {"conv": prefix + "conv2", **tail}, scale, h, b, res=x, res_channels=cin, norms=((prefix + "norm2", h),))
-        else:
-            h = add(CONV, cin, cout, {"conv": prefix + "conv1"}, scale, x, b, norms=((prefix + "norm1", x),), keep=False)
-            x = add(BLOCK, cin, cout, {"conv1": prefix + "conv1", "conv2": prefix + "conv2", **tail}, scale, x, b, norms=((prefix + "norm1", x), (prefix + "norm2", h)))
-        if down is not None:
-            x = add(DOWN, cout, cout, {"conv": down + "conv"}, scale // 2, x, b, padded="zeros")
-    _groups(found, fsm, ATTENTION_NORM)
-    return found
-
-
-def encoder_every_way(fsm, padding: dict) -> list:
-    lists = [encoder_stages(fsm, padding)]
-    ways = encoder_choices(fsm, padding)
+def every_way(fsm, padding: dict, encoding: bool = False) -> list:
+    ways = choices(fsm, padding, encoding=encoding)
+    lists = [stages(fsm, padding, encoding=encoding)]
     if any(RECOMPUTE in w for w in ways):
-        lists.append(encoder_stages(fsm, padding, {b: RECOMPUTE for b, w in enumerate(ways) if RECOMPUTE in w}))
-    return lists
-
-
-def every_way(fsm, padding: dict) -> list:
-    ways = choices(fsm, padding)
-    lists = [stages(fsm, padding)]
-    if any(RECOMPUTE in w for w in ways):
-        lists.append(stages(fsm, padding, {b: RECOMPUTE for b, w in enumerate(ways) if RECOMPUTE in w}))
-    if any(FUSED in w for w in ways):
+        lists.append(stages(fsm, padding, {b: RECOMPUTE for b, w in enumerate(ways) if RECOMPUTE in w}, encoding=encoding))
+    if not encoding and any(FUSED in w for w in ways):
         lists.append(stages(fsm, padding, {b: w[-1] for b, w in enumerate(ways)}))
     return lists
 
@@ -314,13 +237,12 @@ def _conv3(x, conv, pad: str):
     return F.conv2d(x, conv.weight, conv.bias)
 
 
-def _normed(x, center, scale, shift, keep):  # `keep` zeroes rows outside the image, as a zero-padded conv would see them
+def _normed(x, center, scale, shift, keep):  # `keep` zeroes rows outside the image and applies FP16 scale
     return F.silu(((x.float() - center) * scale + shift).to(x.dtype)) * keep
 
 
 def _stats(out, groups: int):
-    # Row-wise mean and m2 along contiguous W, then Chan merge over (C//G, H): launches C*H parallel blocks instead
-    # of one block per group (32), cutting strip engine time by ~30% with exact FP32 accuracy.
+    # Row-wise mean/m2 along contiguous W then Chan merge over (C//G, H) for high GPU occupancy.
     b, c, h, w = out.shape
     o = out.float().reshape(b, groups, c // groups, h, w)
     row_m = o.mean(dim=-1)
@@ -348,24 +270,22 @@ class StageModule(torch.nn.Module):
             out = F.conv2d(F.pad(x, (0, 1)), self.conv.weight, self.conv.bias, stride=2)
         elif k.op == PROJ:
             out = feed["res"] + F.conv2d(x, self.conv.weight, self.conv.bias)
-        elif k.op in UPSAMPLING:
-            up = F.interpolate(x, scale_factor=2.0, mode="nearest")
-            if k.halo % 2:
-                up = up[:, :, 1:-1]
-            if k.op == UP:
-                out = _conv3(up, self.conv, k.pad)
+        elif k.op in UPSAMPLING or k.op == BLOCK:
+            if k.op in UPSAMPLING:
+                up = F.interpolate(x, scale_factor=2.0, mode="nearest")
+                if k.halo % 2:
+                    up = up[:, :, 1:-1]
+                if k.op == UP:
+                    out = _conv3(up, self.conv, k.pad)
+                    return (out,) + (_stats(out, k.groups) if k.groups else ())
+                base = _conv3(up, self.up, k.pad)
             else:
-                u = _conv3(up, self.up, k.pad)
-                h = _conv3(_normed(u, feed["center"], feed["scale"], feed["shift"], feed["keep"]), self.conv1, k.pad)
-                if k.op == UPCONV:
-                    return _stats(h, k.groups)
-                out = _conv3(_normed(h, feed["center2"], feed["scale2"], feed["shift2"], feed["keep2"]), self.conv2, k.pad)
-                core = u[:, :, 2:-2]
-                out = out + (self.nin(core) if k.shortcut else core)
-        elif k.op == BLOCK:
-            h = _conv3(_normed(x, feed["center"], feed["scale"], feed["shift"], feed["keep"]), self.conv1, k.pad)
+                base = x
+            h = _conv3(_normed(base, feed["center"], feed["scale"], feed["shift"], feed["keep"]), self.conv1, k.pad)
+            if k.op == UPCONV:
+                return _stats(h, k.groups)
             out = _conv3(_normed(h, feed["center2"], feed["scale2"], feed["shift2"], feed["keep2"]), self.conv2, k.pad)
-            core = x[:, :, 2:-2]
+            core = base[:, :, 2:-2]
             out = out + (self.nin(core) if k.shortcut else core)
         else:
             out = _conv3(_normed(x, feed["center"], feed["scale"], feed["shift"], feed["keep"]), self.conv, k.pad)
@@ -379,7 +299,7 @@ def feed_shapes(kind: Kind, rows: int, width: int) -> dict:
     shapes = {}
     for name in kind.inputs():
         if name == "x":
-            if kind.op == DOWN:  # twice the rows, plus the row below for the stride-2 conv's reach
+            if kind.op == DOWN:  # twice the rows plus 1 below for stride-2 conv reach
                 shapes[name] = (1, kind.cin, 2 * rows + 1, 2 * width)
             elif kind.op in UPSAMPLING:
                 shapes[name] = (1, kind.cin, rows // 2 + 2 * ((k + 1) // 2), width // 2)
@@ -423,7 +343,7 @@ def dynamic_axes(kind: Kind) -> dict:
     return axes
 
 
-def min_rows(kind: Kind) -> int:  # BLOCK: 2, since its output can overwrite its input one strip behind (Decode._in_place)
+def min_rows(kind: Kind) -> int:  # BLOCK: 2, since output can overwrite input one strip behind (Decode._in_place)
     return 2 if kind.op == BLOCK else kind.step
 
 
@@ -446,11 +366,6 @@ def kind_shapes(kind: Kind, scales: list, lo_w: int, opt: tuple, hi: tuple, item
     return {name: [list(lo[name]), list(mid[name]), list(top[name])] for name in kind.inputs()}
 
 
-def covers(shapes: dict, kind: Kind, rows: int, width: int) -> bool:
-    want = feed_shapes(kind, rows, width)
-    return all(all(lo <= w <= hi for lo, w, hi in zip(shapes[n][0], want[n], shapes[n][2])) for n in kind.inputs())
-
-
 def engine_rows(shapes: dict, kind: Kind, width: int) -> int:
     x_lo, _, x_hi = shapes["x"]
     up, down = kind.op in UPSAMPLING, kind.op == DOWN
@@ -471,20 +386,9 @@ class Stats:
     def __init__(self):
         self.n, self.mean, self.m2 = 0, None, None
 
-    def add(self, count: int, mean, m2):
-        mean, m2 = mean.double(), m2.double()
-        if not self.n:
-            self.n, self.mean, self.m2 = count, mean, m2
-            return
-        n = self.n + count
-        delta = mean - self.mean
-        self.mean = self.mean + delta * (count / n)
-        self.m2 = self.m2 + m2 + delta.square() * (self.n * count / n)
-        self.n = n
-
     @classmethod
     def from_strips(cls, counts: list, means, m2s) -> "Stats":
-        # Exact parallel Chan merge over all strips of a stage in one vectorized FP64 GPU launch.
+        # Exact parallel Chan merge over all strips in one vectorized FP64 launch.
         s = cls()
         s.n = int(sum(counts))
         if not s.n:
@@ -506,10 +410,6 @@ class Stats:
         scale = weight.view(1, -1) * rstd.repeat_interleave(per, dim=1)
         shift = bias.view(1, -1).expand_as(scale)
         return tuple(t.float().reshape(1, -1, 1, 1).contiguous() for t in (center, scale, shift))
-
-
-def norms(fsm, found: list, device) -> dict:
-    return norms_of(fsm, [name for s in found for name, _ in s.norms], device)
 
 
 def norms_of(fsm, names, device) -> dict:
@@ -546,7 +446,7 @@ def source_rows(stage: Stage, a: int, b: int, rows_in: int) -> list:
         if 0 <= r < rows_in:
             out.append(r)
         elif k == 1:
-            # Only one of r's two upsampled rows is read (the one nearer the image): map it through the upsampled padding
+            # Only the upsampled row nearer the image is read: map it through upsampled padding.
             mapped = _row(2 * r + 1 if r < 0 else 2 * r, rows_in * 2, stage.pad)
             out.append(None if mapped is None else mapped // 2)
         else:
@@ -561,34 +461,22 @@ def _keep_reach(stage: Stage, second: bool = False) -> int:
     return k - 1 if stage.kind.op in (UPCONV, UPBLOCK) else k
 
 
-def _keep_rows(stage: Stage, a: int, b: int, rows_out: int, second: bool = False) -> list:
-    reach = _keep_reach(stage, second)
-    return [stage.pad != "zeros" or 0 <= r < rows_out for r in range(a - reach, b + reach)]
-
-
 def _runs(rows: list):
-    runs, zeros, i = [], [], 0
-    while i < len(rows):
+    runs, zeros, i, n = [], [], 0, len(rows)
+    while i < n:
         if rows[i] is None:
-            zeros.append(i)
-            i += 1
+            j = i + 1
+            while j < n and rows[j] is None:
+                j += 1
+            zeros.append((i, j))
+            i = j
             continue
         j = i + 1
-        while j < len(rows) and rows[j] is not None and rows[j] == rows[j - 1] + 1:
+        while j < n and rows[j] is not None and rows[j] == rows[j - 1] + 1:
             j += 1
         runs.append((i, rows[i], j - i))
         i = j
     return runs, zeros
-
-
-def _zero_ranges(zeros: list):
-    i, n = 0, len(zeros)
-    while i < n:
-        j = i + 1
-        while j < n and zeros[j] == zeros[j - 1] + 1:
-            j += 1
-        yield zeros[i], zeros[j - 1] + 1
-        i = j
 
 
 ALIGN = 256
@@ -599,9 +487,7 @@ def _align(n: int) -> int:
 
 
 def _layout(events: list, sizes: dict) -> tuple:
-    # Packs tensors into one slab. `events` in order: (key, True) allocates, (key, False) frees, (key, other_key)
-    # allocates `key` in `other_key`'s memory (an in-place output; other_key stays allocated until freed itself).
-    # Returns ({key: offset}, slab size, the key allocated at peak usage).
+    # Packs tensors into one slab. Events: (key, True)=alloc, (key, False)=free, (key, other)=in-place reuse.
     members, group_of, groups, t = {}, {}, {}, 0
     for key, what in events:
         t += 1
@@ -619,17 +505,16 @@ def _layout(events: list, sizes: dict) -> tuple:
         if what is False:
             continue
         when = members[key]["start"]
-        live = 0
-        for keys in groups.values():
-            alive = [members[k]["size"] for k in keys if members[k]["start"] <= when < members[k]["end"]]
-            live += max(alive, default=0)
+        live = sum(
+            max((members[k]["size"] for k in keys if members[k]["start"] <= when < members[k]["end"]), default=0)
+            for keys in groups.values()
+        )
         if live > most:
             most, at = live, key
     placed, offsets, size = [], {}, 0
-    for first, keys in sorted(groups.items(), key=lambda g: (-max(members[k]["size"] for k in g[1]), members[g[0]]["start"])):
+    for _, keys in sorted(groups.items(), key=lambda g: (-max(members[k]["size"] for k in g[1]), members[g[0]]["start"])):
         mine = [members[k] for k in keys]
-        candidates = sorted({0} | {o + m["size"] for o, m in placed})
-        for offset in candidates:
+        for offset in sorted({0} | {o + m["size"] for o, m in placed}):
             if all(not (m["start"] < p["end"] and p["start"] < m["end"] and offset < o + p["size"] and o < offset + m["size"]) for m in mine for o, p in placed):
                 break
         for k in keys:
@@ -639,29 +524,25 @@ def _layout(events: list, sizes: dict) -> tuple:
     return offsets, size, at
 
 
-_pinned = {"tensor": None, "kind": None, "seconds": 0.0, "used": False}
+_pinned = {"tensor": None, "kind": None, "used": False}
 
 
 def _host_slab(nbytes: int):
-    # Pinned by cudaHostRegister, not PyTorch's pinned allocator, which rounds up to a power of two. Kept warm for the
-    # next generation, then released by trim_pinned() if a generation passes without using it.
+    # Pinned via cudaHostRegister (avoids PyTorch's power-of-2 pinned allocator rounding); trimmed after 1 idle generation.
     t = _pinned["tensor"]
     if t is not None and t.numel() >= nbytes:
         _pinned["used"] = True
         return t
     release_pinned()
-    start = time.perf_counter()
     size = max(nbytes, 1)
     t, kind = torch.empty(size, dtype=torch.uint8), "pageable"
-    try:
+    with contextlib.suppress(Exception):
         with common.on_device():
             cudart = torch.cuda.cudart()
             if int(cudart.cudaHostRegister(t.data_ptr(), t.numel(), 0)) == 0:
                 kind = "registered"
             else:
                 cudart.cudaGetLastError()
-    except Exception:
-        pass
     if kind == "pageable":
         del t
         try:
@@ -669,21 +550,19 @@ def _host_slab(nbytes: int):
                 t, kind = torch.empty(size, dtype=torch.uint8, pin_memory=True), "pinned"
         except RuntimeError:
             t = torch.empty(size, dtype=torch.uint8)
-    _pinned.update(tensor=t, kind=kind, seconds=time.perf_counter() - start, used=True)
+    _pinned.update(tensor=t, kind=kind, used=True)
     return t
 
 
 def release_pinned():
     t = _pinned["tensor"]
     if t is not None and _pinned["kind"] == "registered":
-        try:
+        with contextlib.suppress(Exception):
             dev = common.device()
             with common.on_device(dev):
                 torch.cuda.synchronize(dev)
                 torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
-        except Exception:
-            pass
-    _pinned.update(tensor=None, kind=None, seconds=0.0, used=False)
+    _pinned.update(tensor=None, kind=None, used=False)
 
 
 def trim_pinned():
@@ -697,9 +576,16 @@ def trim_pinned():
 atexit.register(release_pinned)
 
 
-def host_memory() -> tuple:
+def host_memory() -> int:
     t = _pinned["tensor"]
-    return _pinned["kind"], 0 if t is None else t.numel(), _pinned["seconds"]
+    return 0 if t is None else t.numel()
+
+
+def _record_stream(stream, *tensors):
+    if stream is not None:
+        for t in tensors:
+            if t is not None and t.is_cuda:
+                t.record_stream(stream)
 
 
 class Held:
@@ -733,17 +619,8 @@ class Plan:
 
 
 class Decode:
-    # runner_for(stage) returns an object with: __call__(feed, outputs, last) running one strip (`last`: the shorter
-    # final strip), rows(width) -> max output rows at that width, activation(shapes) -> TensorRT activation bytes.
     inputs = (-2, -1)
-
-    @staticmethod
-    def _choices(fsm, padding: dict) -> list:
-        return choices(fsm, padding)
-
-    @staticmethod
-    def _list(fsm, padding: dict, modes: dict = None) -> list:
-        return stages(fsm, padding, modes)
+    encoding = False
 
     def __init__(self, fsm, padding: dict, runner_for, dtype, device, copy_stream=None, arena=None, cache=None, available=None, scale: float = 1.0):
         self.fsm, self.padding, self.runner_for = fsm, padding, runner_for
@@ -751,17 +628,24 @@ class Decode:
         self.scale = scale
         self.size = dtype.itemsize
         self.cache = cache if cache is not None else {}
-        self.ways = self._choices(fsm, padding)
+        self.ways = choices(fsm, padding, encoding=self.encoding)
+        base = stages(fsm, padding, encoding=self.encoding)
         if available is not None:
-            for b, ways in enumerate(self.ways):
-                self.ways[b] = tuple(m for m in ways if all(s.kind.name in available for s in self._list(fsm, padding, {b: m}) if s.block == b))
+            by_mode = {STORE: base}
+            for m in (RECOMPUTE, FUSED):
+                if any(m in w for w in self.ways):
+                    by_mode[m] = stages(fsm, padding, {b: m for b, w in enumerate(self.ways) if m in w}, encoding=self.encoding)
+            self.ways = [
+                tuple(m for m in ways if all(s.kind.name in available for s in by_mode[m] if s.block == b))
+                for b, ways in enumerate(self.ways)
+            ]
         self._lists = {}
-        self.norms = norms(fsm, self._list(fsm, padding), device)
+        self.norms = norms_of(fsm, [name for s in base for name, _ in s.norms], device)
 
     def _stages(self, modes: dict):
         key = tuple(sorted(modes.items()))
         if key not in self._lists:
-            found = self._list(self.fsm, self.padding, modes)
+            found = stages(self.fsm, self.padding, modes, encoding=self.encoding)
             self._lists[key] = (found, [self.runner_for(s) for s in found])
         return self._lists[key]
 
@@ -791,9 +675,7 @@ class Decode:
         return shapes
 
     def _in_place(self, found: list, host: set) -> dict:
-        # {stage: strips behind} for outputs that can overwrite their input's memory as they're written: the input's
-        # last use, no wider per row, held in the same place (VRAM or RAM). A residual (no halo) is overwritten in step;
-        # BLOCK's input (halo 2) one strip behind, after the next strip has read the rows it needs.
+        # {stage: strips behind} for outputs overwriting their last-use input in-place (residual: lag 0; BLOCK+zeros: lag 1).
         last = self.last_use(found)
         out = {}
         for n, st in enumerate(found):
@@ -802,16 +684,14 @@ class Decode:
             if st.res is not None and last[st.res] == n and st.kind.cout <= st.kind.res and (n in host) == (st.res in host):
                 out[n] = 0
             elif st.kind.op == BLOCK and st.pad == "zeros" and last[st.src] == n and st.kind.cout <= st.kind.cin and (n in host) == (st.src in host):
-                out[n] = 1  # zero padding only: wrapped, the last strip reads rows the first strips overwrote
+                out[n] = 1  # zero padding only: circular/reflect last strip reads first rows
         return out
 
     def _events(self, found: list, in_place: dict) -> list:
         last = self.last_use(found)
         events = [(key, True) for key in self.inputs]
         for n, st in enumerate(found):
-            took = None
-            if n in in_place:
-                took = st.res if in_place[n] == 0 else st.src
+            took = (st.res if in_place[n] == 0 else st.src) if n in in_place else None
             if st.keep:
                 events.append((n, took if took is not None else True))
             events += [(key, False) for key in (st.src, st.res) if key is not None and last[key] == n]
@@ -828,15 +708,14 @@ class Decode:
         x = math.prod(shapes["x"]) * self.size
         res = math.prod(shapes["res"]) * self.size if "res" in shapes else 0
         out = st.kind.cout * rows * width * self.size if "out" in st.kind.outputs() else 0
-        keeps = sum(_align(shapes[k][2] * self.size) for k in ("keep", "keep2") if k in shapes)
-        total = _align(x) + _align(res) + _align(out) * (2 if lag else 1) + keeps
+        total = _align(x) + _align(res) + _align(out) * (2 if lag else 1)
         total += 2 * _align(x) if st.src in host else 0
         total += 2 * _align(res) if st.res is not None and st.res in host else 0
         return total + (2 * _align(out) if st.keep and n in host else 0)
 
     def _evaluate(self, modes: dict, div: int, host: set, h: int, w: int):
         found, runners = self._stages(modes)
-        rows = []
+        rows, widths = [], []
         for n, st in enumerate(found):
             out_rows, width, _ = self.geometry(st, h, w)
             cap = min(out_rows, runners[n].rows(width))
@@ -844,21 +723,18 @@ class Decode:
             lo = min_rows(st.kind)
             if cap < lo or (lo > st.kind.step and cap == lo and 0 < out_rows % cap < lo):
                 return None
-            r0 = min(cap, max(lo, cap // div // st.kind.step * st.kind.step))
-            r = r0
+            r0 = r = min(cap, max(lo, cap // div // st.kind.step * st.kind.step))
             if lo > st.kind.step and 0 < out_rows % r < lo:
                 while r > lo and 0 < out_rows % r < lo:
                     r -= st.kind.step
                 if 0 < out_rows % r < lo:
                     r = r0 if r0 > lo else min(cap, lo + st.kind.step)
             rows.append(r)
-        widths = [self.geometry(st, h, w)[1] for st in found]
-        acts = [self._activation(runners[n], st.kind, rows[n], widths[n]) for n, st in enumerate(found)]
-        act = max(acts)
+            widths.append(width)
+        act = max(self._activation(runners[n], st.kind, rows[n], widths[n]) for n, st in enumerate(found))
         in_place = self._in_place(found, host)
         io = [self._io(st, n, rows[n], widths[n], host, in_place.get(n, 0)) for n, st in enumerate(found)]
-        shapes = self._shapes(found, h, w)
-        sizes = {k: math.prod(v) * self.size for k, v in shapes.items()}
+        sizes = {k: math.prod(v) * self.size for k, v in self._shapes(found, h, w).items()}
         events = self._events(found, in_place)
         offsets, peak, at = _layout([e for e in events if e[0] not in host], sizes)
         host_offsets, host_bytes, _ = _layout([e for e in events if e[0] in host], sizes)
@@ -866,9 +742,7 @@ class Decode:
         return plan, at, sizes
 
     def plan(self, h: int, w: int, budget: int, ram: bool = True):
-        # The fastest plan within `budget` bytes of VRAM, or None. Tries, in order: every block STORE with strips as
-        # tall as the engines take (down to 1/8 of that); then repeatedly switching the block whose held tensor is
-        # largest at peak usage to RECOMPUTE or FUSED; then (if `ram`) moving the largest tensors held at peak to RAM.
+        # Fastest plan within `budget`: try STORE with shrinking strips, then RECOMPUTE/FUSED at peak, then RAM offload.
         modes = {b: ways[0] for b, ways in enumerate(self.ways)}
         initial = True
         while True:
@@ -889,13 +763,8 @@ class Decode:
                 if st is None or st.block is None or st.block >= len(self.ways):
                     continue
                 ways, now = self.ways[st.block], modes[st.block]
-                if st.kind.op == CONV and st.res is None and st.keep:
-                    want = RECOMPUTE
-                elif st.kind.op == UP and st.keep:
-                    want = FUSED
-                else:
-                    continue
-                if want in ways and ways.index(want) > ways.index(now):
+                want = RECOMPUTE if (st.kind.op == CONV and st.res is None and st.keep) else (FUSED if st.kind.op == UP and st.keep else None)
+                if want and want in ways and ways.index(want) > ways.index(now):
                     better.append((sizes[key], st.block, want))
             if not better:
                 break
@@ -931,17 +800,16 @@ class Decode:
     def _live_at(self, plan: Plan, at) -> list:
         if at is None:
             return []
-        events = self._events(plan.stages, plan.in_place)
         live = set()
-        for key, what in events:
+        for key, what in self._events(plan.stages, plan.in_place):
             if key in plan.host:
                 continue
             if what is False:
                 live.discard(key)
             else:
                 live.add(key)
-            if key == at and what is not False:
-                return list(live)
+                if key == at:
+                    return list(live)
         return list(live)
 
     def _run_on_stream(self, fn):
@@ -960,31 +828,34 @@ class Decode:
             return result, orig
 
     def run(self, inputs: list, plan: Plan):
-        # Caller passes [x, attention] and drops its own refs so fill() frees them before io and arena allocate.
-        h, w = inputs[0].shape[2], inputs[0].shape[3]
+        # Caller passes inputs and drops its own refs so fill() frees them before io and arena allocate.
+        div = plan.stages[0].in_scale if self.encoding else 1
+        h, w = inputs[0].shape[2] // div, inputs[0].shape[3] // div
 
         def execute(side):
             def fill(held):
-                x, attention = inputs.pop(0), inputs.pop(0)
-                if side is not None:
-                    if x.is_cuda:
-                        x.record_stream(side)
-                    if attention.is_cuda:
-                        attention.record_stream(side)
-                held[-2].t.copy_(x[0].permute(1, 0, 2))
-                held[-1].t.copy_(attention[0].permute(1, 0, 2))
+                for key in self.inputs:
+                    t = inputs.pop(0)
+                    _record_stream(side, t)
+                    held[key].t.copy_(t[0].permute(1, 0, 2))
+                if self.encoding and self.scale != 1.0:
+                    held[-1].t.mul_(self.scale)
 
-            held, _ = self._run(plan, h, w, fill)
-            return self._out(held[len(plan.stages) - 1].t)
+            held, stats = self._run(plan, h, w, fill)
+            out = self._out(held[len(plan.stages) - 1].t)
+            return (out, stats) if self.encoding else out
 
-        out, orig = self._run_on_stream(execute)
-        if orig is not None and out.is_cuda:
-            out.record_stream(orig)
-        return out
+        res, orig = self._run_on_stream(execute)
+        if self.encoding:
+            out, stats = res
+            _record_stream(orig, out, stats.mean if stats is not None else None, stats.m2 if stats is not None else None)
+        else:
+            _record_stream(orig, res)
+        return res
 
     def _out(self, t):
         if not t.is_cuda and self.copy_stream is not None:
-            self.copy_stream.synchronize()  # permute() below materializes on CPU before the H2D copy
+            self.copy_stream.synchronize()  # permute() below materializes on CPU before H2D copy
         out = torch.empty((1, t.shape[1], t.shape[0], t.shape[2]), dtype=t.dtype, device=self.device)
         out[0].copy_(t.permute(1, 0, 2))
         return out
@@ -1002,15 +873,12 @@ class Decode:
         fill(held)
         io = torch.empty(max(max(plan.io), 1), dtype=torch.uint8, device=self.device)
         if self.arena is not None:
-            self.arena.get(plan.act)  # once, at the largest any stage needs, so no engine rebinds it
-        stats_last = {}
-        for n, st in enumerate(found):
-            for _, key in st.norms:
-                stats_last[key] = n
+            self.arena.get(plan.act)  # sized once to max stage activation so no engine rebinds
+        stats_last = {key: n for n, st in enumerate(found) for _, key in st.norms}
         stats = {}
         try:
             for n, stage in enumerate(found):
-                stats[n] = self._sweep(n, stage, held, stats, plan, io)
+                stats[n] = self._sweep(n, stage, h, w, held, stats, plan, io)
                 for _, key in stage.norms:
                     if stats_last[key] == n:
                         stats.pop(key, None)
@@ -1024,14 +892,13 @@ class Decode:
                 torch.cuda.current_stream(self.device).wait_stream(self.copy_stream)
         return held, stats.get(len(found) - 1)
 
-    def _sweep(self, n: int, stage: Stage, held: dict, stats: dict, plan: Plan, io):
+    def _sweep(self, n: int, stage: Stage, h: int, w: int, held: dict, stats: dict, plan: Plan, io):
         kind, runner = stage.kind, plan.runners[n]
         src = held[stage.src]
         res = held[stage.res] if stage.res is not None else None
         out = held.get(n)
-        out_rows, width = self._out_size(stage, src)
-        rows = plan.rows[n]
-        lag = plan.in_place.get(n, 0)
+        out_rows, width, rows_in = self.geometry(stage, h, w)
+        rows, lag = plan.rows[n], plan.in_place.get(n, 0)
         shapes_r = feed_shapes(kind, rows, width)
         offset = [0]
 
@@ -1045,9 +912,6 @@ class Decode:
         res_flat = take(math.prod(shapes_r["res"])) if "res" in shapes_r else None
         has_out = "out" in kind.outputs()
         out_flats = [take(kind.cout * rows * width) for _ in range(2 if lag else 1)] if has_out else []
-        for k in ("keep", "keep2"):
-            if k in shapes_r:
-                take(shapes_r[k][2])
         x_stage = [take(math.prod(shapes_r["x"])) for _ in range(2)] if src.host else None
         res_stage = [take(math.prod(shapes_r["res"])) for _ in range(2)] if res is not None and res.host else None
         out_stage = [take(kind.cout * rows * width) for _ in range(2)] if out is not None and out.host else None
@@ -1080,9 +944,8 @@ class Decode:
         copy = self.copy_stream if (x_stage or res_stage or out_stage) else None
         compute = torch.cuda.current_stream(self.device) if copy is not None else None
         if copy is not None:
-            copy.wait_stream(compute)  # the previous stage is done with the working slab
+            copy.wait_stream(compute)  # previous stage is done with working slab
         loaded, consumed, stored = {}, [None, None], [None, None]
-        rows_in = src.t.shape[0]
 
         def load(k):
             a, b = strips[k]
@@ -1094,14 +957,14 @@ class Decode:
                 parts.append(("res", res, list(range(a, b)), res_stage[slot]))
             with (torch.cuda.stream(copy) if copy is not None else contextlib.nullcontext()):
                 if copy is not None and consumed[slot] is not None:
-                    copy.wait_event(consumed[slot])  # staging is double-buffered: wait for the strip two back
+                    copy.wait_event(consumed[slot])  # double-buffered: wait for strip two back
                 views = {}
                 for name, held_t, want, flat in parts:
                     view = flat[:len(want) * held_t.t[0].numel()].view((len(want),) + tuple(held_t.t.shape[1:]))
                     runs, zeros = _runs(want)
                     for d, start, length in runs:
                         view[d:d + length].copy_(held_t.t[start:start + length], non_blocking=True)
-                    for z0, z1 in _zero_ranges(zeros):
+                    for z0, z1 in zeros:
                         view[z0:z1].zero_()
                     views[name] = view
                 event = None
@@ -1114,7 +977,7 @@ class Decode:
             runs, zeros = _runs(want)
             for d, start, length in runs:
                 dst[0, :, d:d + length, :].copy_(held_t.t[start:start + length].permute(1, 0, 2))
-            for z0, z1 in _zero_ranges(zeros):
+            for z0, z1 in zeros:
                 dst[0, :, z0:z1, :].zero_()
 
         def store(k, a, b, result_out):
@@ -1141,7 +1004,7 @@ class Decode:
         try:
             if x_stage or res_stage:
                 load(0)
-            pending = None  # an in-place output, stored only after the next strip has read the input rows it overwrites
+            pending = None  # in-place output stored after the next strip finishes reading its rows
             for k, (a, b) in enumerate(strips):
                 r = b - a
                 sh = feed_shapes(kind, r, width)
@@ -1202,57 +1065,16 @@ class Decode:
             return None
         return Stats.from_strips([per_group * (b - a) for a, b in strips], s_means, s_m2s)
 
-    def _out_size(self, stage: Stage, src: Held) -> tuple:
-        rows, width = src.t.shape[0], src.t.shape[2]
-        if stage.kind.op == DOWN:
-            return rows // 2, width // 2
-        return (rows * 2, width * 2) if stage.kind.op in UPSAMPLING else (rows, width)
-
 
 class Encode(Decode):
     inputs = (-1,)
-
-    @staticmethod
-    def _choices(fsm, padding: dict) -> list:
-        return encoder_choices(fsm, padding)
-
-    @staticmethod
-    def _list(fsm, padding: dict, modes: dict = None) -> list:
-        return encoder_stages(fsm, padding, modes)
-
-    def run(self, inputs: list, plan: Plan) -> tuple:
-        first = plan.stages[0]
-        h, w = inputs[0].shape[2] // first.in_scale, inputs[0].shape[3] // first.in_scale
-
-        def execute(side):
-            def fill(held):
-                image = inputs.pop(0)
-                if side is not None and image.is_cuda:
-                    image.record_stream(side)
-                held[-1].t.copy_(image[0].permute(1, 0, 2))
-                if self.scale != 1.0:
-                    held[-1].t.mul_(self.scale)
-
-            held, stats = self._run(plan, h, w, fill)
-            return self._out(held[len(plan.stages) - 1].t), stats
-
-        (out, stats), orig = self._run_on_stream(execute)
-        if orig is not None:
-            if out.is_cuda:
-                out.record_stream(orig)
-            if stats is not None:
-                if stats.mean is not None and stats.mean.is_cuda:
-                    stats.mean.record_stream(orig)
-                if stats.m2 is not None and stats.m2.is_cuda:
-                    stats.m2.record_stream(orig)
-        return out, stats
+    encoding = True
 
 
 class EngineRunner:
-    # load() returns two execution contexts on the stage's engine: one for full strips, one for the shorter last strip,
-    # so neither changes shapes between decodes of the same size.
-    def __init__(self, load, probe, shapes: dict, kind: Kind):
-        self.load, self.probe, self.shapes, self.kind = load, probe, shapes, kind
+    # load() returns (full_strip_ctx, last_strip_ctx) so alternating strip heights don't thrash shapes.
+    def __init__(self, load, shapes: dict, kind: Kind):
+        self.load, self.shapes, self.kind = load, shapes, kind
         self.engines = None
         self._device = common.device()
 
@@ -1265,7 +1087,7 @@ class EngineRunner:
         return self.engines[1 if last else 0].infer(feed, 0, self._stream(), outputs)
 
     def activation(self, shapes: dict) -> int:
-        return self.probe().estimate_activation_bytes(0, {n: tuple(s) for n, s in shapes.items()}, self._stream())
+        return (self.engines or self.load())[0].estimate_activation_bytes(0, {n: tuple(s) for n, s in shapes.items()}, self._stream())
 
     def rows(self, width: int) -> int:
         return engine_rows(self.shapes, self.kind, width)
