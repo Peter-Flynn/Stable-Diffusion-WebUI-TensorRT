@@ -139,6 +139,13 @@ class Schedule:
     def active(self) -> bool:
         return not self.idle and not self.done
 
+    def reset_weights(self):
+        self.deep.clear()
+        self._missed.clear()
+        self._moved.clear()
+        self.latest = None
+        self._readback.clear()
+
     def begin(self, index: int, total, steps, step, sigma):
         self.index, self.slot = index, 0
         self._collect()

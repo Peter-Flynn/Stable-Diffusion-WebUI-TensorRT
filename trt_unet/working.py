@@ -86,27 +86,17 @@ def measure(config: dict, in_channels: int, context_dim: int, adm_channels: int,
 
 
 def measure_dit(arch, config: dict, dtype=torch.bfloat16, fp32_residual: bool = False) -> float:
-    from . import arch as arch_mod
-    from . import compat, dit
+    from . import compat, dit_specs
 
+    spec = dit_specs.spec_for(arch.kind)
+    if spec is None:
+        raise ValueError(f"Unsupported DiT kind {arch.kind!r}")
     model = compat.fresh_dit(arch.kind, config, "meta", dtype)
     side = 512 // arch.downscale
-    head_half = arch_mod.dit_head_dim(arch.kind, model) // 2
-    x = torch.empty(arch.latent_shape(1, side, side), dtype=dtype, device="meta")
-    t = torch.empty(1, dtype=torch.float32, device="meta")
+    _, inputs, _ = spec.trace_inputs(arch, model, dtype, "meta", side=side)
     alive = _Alive()
     with torch.no_grad(), alive:
-        if arch.kind == "anima":
-            ctx = torch.empty(1, 512, arch.context_dim, dtype=dtype, device="meta")
-            rope = torch.empty(1, side // 2, side // 2, 1, head_half, 2, dtype=torch.float32, device="meta")
-            dit.anima_traceable_forward(model, x, t, ctx, rope, fp32_residual=fp32_residual, attn_fn=_attention)
-        elif arch.kind == "moss_image":
-            ctx = torch.empty(1, 256, arch.context_dim, dtype=dtype, device="meta")
-            r_img = torch.empty(1, side, side, 1, head_half, 2, dtype=torch.float32, device="meta")
-            r_txt = torch.empty(1, 256, 1, head_half, 2, dtype=torch.float32, device="meta")
-            dit.moss_traceable_forward(model, x, t, ctx, r_img, r_txt, fp32_residual=fp32_residual, attn_fn=_attention)
-        else:
-            raise ValueError(f"Unsupported DiT kind {arch.kind!r}")
+        spec.trace_forward(model, *inputs, fp32_residual=fp32_residual, attn_fn=_attention)
     return alive.most / (512 * 512)
 
 

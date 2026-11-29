@@ -3,6 +3,7 @@
 import contextlib
 import gc
 import hashlib
+import math
 import os
 import sys
 import time
@@ -10,12 +11,12 @@ import traceback
 
 import torch
 
-from . import common, compat, gpu, store, strips
+from . import common, compat, gpu, store, strips, wan_vae
 from .common import logger, notify
 from .vae import (
     ENCODE_POST, ENCODE_PRE, ENCODER, EXPONENT, EXPONENT_MAX, EXPONENT_STEP, POST, PRE, Record, digest, dtype_name,
-    encoder_unsupported, engine_dtype, is_decoder_weight, is_encoder_weight, label, precisions, record_for, scaled,
-    scaled_bias, unsupported, weight_bytes,
+    encoder_unsupported, engine_dtype, is_decoder_weight, is_encoder_weight, is_flux2_vae, label, precisions,
+    record_for, scaled, scaled_bias, unsupported, weight_bytes,
 )
 
 
@@ -95,7 +96,7 @@ class _Side:
                 self.refits, self.refit_seconds = self.refits + 1, self.refit_seconds + time.time() - start
             return e
         start = time.time()
-        room = weight_bytes(model.vae, listed, model.record.strips_dtype if weights is not None else model.record.dtype)
+        room = weight_bytes(model.vae, listed, model.record.strips_dtype if weights is not None else model.record.dtype, encoding=self.encoding)
         with contextlib.suppress(OSError):
             room += os.path.getsize(plan)
         e = Engine(plan, model.arena, model.owner)
@@ -107,9 +108,12 @@ class _Side:
             try:
                 with gpu.loading(model.owner) as load:
                     e.load()
-                    state = model.vae.first_stage_model.state_dict(keep_vars=True)
-                    own = weights if weights is not None else {n: n for n in e.weight_names if n in state}
-                    self.names[which] = {n: own[n] for n in e.weight_names if n in own}
+                    if weights is not None:
+                        own = weights
+                        self.names[which] = {n: own[n] for n in e.weight_names if n in own}
+                    elif not model.record.is_wan:
+                        state = model.vae.first_stage_model.state_dict(keep_vars=True)
+                        self.names[which] = {n: n for n in e.weight_names if n in state}
                     self._refit(which, e)
                 break
             except Exception as error:
@@ -146,10 +150,13 @@ class _Side:
 
     def _refit(self, which, e):
         key, exponent = self._holds(which)
+        if self.model.record.is_wan:
+            own = wan_vae.weight_map(self.model.vae.first_stage_model, encoding=self.encoding)
+            self.names[which] = {n: own[n] for n in e.weight_names if n in own}
         get, names = self.model.weights(2.0 ** -exponent), self.names[which]
         self.applied.pop(which, None)
         torch.cuda.current_stream(self.model.load_device).synchronize()
-        e.refit(list(names), lambda name, device: get(names[name], device))
+        e.refit(list(names), lambda name, device: get(names[name], device, name))
         self.applied[which] = (key, exponent)
 
     def _kept(self, which, keep) -> bool:
@@ -209,8 +216,11 @@ class VaeModel:
 
     def weights(self, scale: float):
         state = self.vae.first_stage_model.state_dict(keep_vars=True)
+        is_wan = self.record.is_wan
 
-        def get(name, device):
+        def get(name, device, canonical=None):
+            if is_wan:
+                return wan_vae.extract_weight(state[name], canonical or name, device, scale)
             t = state[name].data
             if device is not None:
                 t = t.to(device)
@@ -376,10 +386,14 @@ def _key(vae, encoder: bool = False) -> str:
         return known[2]
     state = fsm.state_dict(keep_vars=True)
     h = hashlib.sha1()
-    pred = is_encoder_weight if encoder else is_decoder_weight
-    for name in sorted(n for n in state if pred(n)):
-        t = state[name].data
-        h.update(f"{name} {t.dtype} {tuple(t.shape)} {checksum(t)};".encode())
+    if wan_vae.is_wan_vae(vae):
+        items = sorted(wan_vae.weight_map(fsm, encoding=encoder).items())
+    else:
+        pred = is_encoder_weight if encoder else is_decoder_weight
+        items = [(n, n) for n in sorted(n for n in state if pred(n))]
+    for canon, src in items:
+        t = state[src].data
+        h.update(f"{canon} {t.dtype} {tuple(t.shape)} {checksum(t)};".encode())
     key = h.hexdigest()
     _weights_keys[encoder] = (_Same(fsm), common.generation, key)
     return key
@@ -555,7 +569,12 @@ def _outgrew(side: _Side, what: str) -> bool:
     return True
 
 
+_WAN_STRIPS = object()
+
+
 def _find_strips(vae, record: Record, encoding: bool, c: int, h: int, w: int):
+    if record.is_wan:
+        return _WAN_STRIPS if record.wan_strips_cover(c, h, w, encoding=encoding) else None
     have = record.encoder_strips if encoding else record.strips
     if not have:
         return None
@@ -580,7 +599,18 @@ def _start(vae, record: Record, encoding: bool, size: tuple, whole: bool, found,
 def decode(vae, samples_in):
     from . import arch as arch_mod
 
-    if unsupported(vae) or samples_in.ndim != 4:
+    if unsupported(vae):
+        return None
+    is_wan = wan_vae.is_wan_vae(vae)
+    was_5d = False
+    if is_wan:
+        if samples_in.ndim == 5:
+            if samples_in.shape[2] != 1:
+                return None
+            was_5d, samples_in = True, samples_in.squeeze(2)
+        elif samples_in.ndim != 4 or type(vae.first_stage_model).__name__ != "Qwen2DVAE":
+            return None
+    elif samples_in.ndim != 4:
         return None
     arch = arch_mod.detect()
     if arch is None:
@@ -591,6 +621,15 @@ def decode(vae, samples_in):
             _told.add(arch.id)
             logger.info("There are no engines for this VAE yet, so it runs on PyTorch. Building in the TensorRT tab adds them.")
         return None
+    if not is_wan:
+        if is_flux2_vae(vae):
+            fsm = vae.first_stage_model
+            exp_ch = 32 if getattr(fsm, "mugen", False) else int(fsm.bn.running_mean.shape[0])
+            if samples_in.shape[1] != exp_ch:
+                return None
+        samples_in = compat.vae_to_latent(vae, samples_in)
+        if samples_in.ndim != 4:
+            return None
     _, c, h, w = samples_in.shape
     found, whole = _find_strips(vae, record, False, c, h, w), record.covers(c, h, w)
     if not whole and found is None:
@@ -602,26 +641,55 @@ def decode(vae, samples_in):
             f"The VAE engines were built in {precisions(record.dtype, record.strips_dtype)}, and would now be built in "
             f"{label(dtype_name(dtype))}. Building again in the TensorRT tab matches them."
         )
-    return _start(vae, record, False, (h, w), whole, found, samples_in)
+    out = _start(vae, record, False, (h, w), whole, found, samples_in)
+    return out.unsqueeze(1) if (out is not None and was_5d) else out
 
 
 def encode(vae, pixel_samples):
     from . import arch as arch_mod
 
-    if unsupported(vae) or pixel_samples.ndim != 4 or encoder_unsupported(vae):
+    if unsupported(vae) or encoder_unsupported(vae):
         return None
+    is_wan = wan_vae.is_wan_vae(vae)
+    return_5d = False
+    if is_wan:
+        if pixel_samples.ndim == 4:
+            if getattr(vae, "is_wan", False) or getattr(vae, "latent_dim", 2) == 3:
+                # Forge Neo (is_wan=True) and reForge (latent_dim=3) VAE.encode convert 4D (B, H, W, C) to 5D (1, C, B, H, W), so B > 1 is multi-frame video.
+                if pixel_samples.shape[0] != 1:
+                    return None
+                return_5d = True
+            elif type(vae.first_stage_model).__name__ != "Qwen2DVAE":
+                return None
+            pixels = pixel_samples.movedim(-1, 1)
+        elif pixel_samples.ndim == 5:
+            if pixel_samples.shape[1] != 1:
+                return None
+            pixels = pixel_samples.movedim(-1, 1).squeeze(2)
+            return_5d = True
+        else:
+            return None
+    else:
+        if pixel_samples.ndim != 4:
+            return None
+        pixels = compat.vae_crop_pixels(vae, pixel_samples).movedim(-1, 1)
     arch = arch_mod.detect()
     record = record_for(arch.id, vae) if arch is not None else None
     if record is None or record.encoder is None:
         return None
-    pixels = compat.vae_crop_pixels(vae, pixel_samples).movedim(-1, 1)
+    if is_wan and record.encoder["config"]["in_channels"] == 4 and pixels.shape[1] == 3:
+        pixels = torch.cat((pixels, torch.ones_like(pixels[:, :1])), dim=1)
     _, c, h, w = pixels.shape
+    req = 16 if is_flux2_vae(vae) else 8
+    if h % req != 0 or w % req != 0:
+        return None
     if not record.has_encoder(digest(vae, encoding=True), c):
         return None
     found, whole = _find_strips(vae, record, True, c, h, w), record.encodes(h, w)
     if not whole and found is None:
         return None
-    return _start(vae, record, True, (h // 8, w // 8), whole, found, pixels)
+    out = _start(vae, record, True, (h // 8, w // 8), whole, found, pixels)
+    return out.unsqueeze(2) if (out is not None and return_5d) else out
 
 
 def _run_with_retries(model: VaeModel, side: _Side, vae, key: str, size: tuple, whole: bool, found, fn):
@@ -635,7 +703,9 @@ def _run_with_retries(model: VaeModel, side: _Side, vae, key: str, size: tuple, 
         while True:
             if whole and ((not decoding, *size) in model.failed or (model.record.whole_exponent and (not decoding, side.key) in _whole_overflowed)):
                 whole = False
-            if found is not None and model.record.scaled and _exponents.get(side.key, EXPONENT) is None:
+            if found is not None and model.record.is_wan and model.record.whole_exponent and (not decoding, side.key) in _whole_overflowed:
+                found = None
+            if found is not None and not model.record.is_wan and model.record.scaled and _exponents.get(side.key, EXPONENT) is None:
                 found = None
             if not whole and found is None:
                 return None
@@ -646,6 +716,8 @@ def _run_with_retries(model: VaeModel, side: _Side, vae, key: str, size: tuple, 
                 model.release()
                 _whole_overflowed.add((not decoding, side.key))
                 whole = False
+                if model.record.is_wan:
+                    found = None
                 dest = "in strips" if found is not None else "on PyTorch"
                 logger.info(
                     f"The VAE {role} engines produced NaN/Inf values in {_whole_label(model.record)}, so this VAE's {role} runs {dest} from now on."
@@ -709,15 +781,18 @@ def _dispatch(model: VaeModel, vae, encoding: bool, data, whole: bool, found, re
     common.register(model)
     if encoding:
         side, verb, past = model.encoder, "encode", "Encoded"
-        whole_parts, strip_parts, max_b = ENCODER, (ENCODE_POST,), record.encode_batch
+        whole_parts, strip_parts, max_b = ENCODER, (ENCODER if record.is_wan else (ENCODE_POST,)), record.encode_batch
         size_str, fail_hw = f"{w}x{h}", (h // 8, w // 8)
         pixels_gpu = data.is_cuda
         need_for = lambda n: model.need_encode(n, h, w, pixels_gpu)
-        run_strips = lambda eng: _encode_strips(model, vae, data, eng)
+        run_strips = (
+            (lambda eng: _run_wan_encode_strips(model, vae, data, eng))
+            if record.is_wan else (lambda eng: _encode_strips(model, vae, data, eng))
+        )
         passed = "" if whole else " (larger than the engines take whole)"
     else:
         side, verb, past = model.decoder, "decode", "Decoded"
-        whole_parts, strip_parts, max_b = (PRE, POST), (PRE,), record.max_batch
+        whole_parts, strip_parts, max_b = (PRE, POST), ((PRE, POST) if record.is_wan else (PRE,)), record.max_batch
         size_str, fail_hw = f"{w * 8}x{h * 8}", (h, w)
         out_gpu = torch.device(vae.output_device).type == "cuda"
         held_out = b * record.meta["config"]["out_ch"] * 64 * h * w * 4 if out_gpu else 0
@@ -726,7 +801,10 @@ def _dispatch(model: VaeModel, vae, encoding: bool, data, whole: bool, found, re
             need, act = model.need(n, h, w, out_gpu)
             return need + held_out, act
 
-        run_strips = lambda eng: _run_strips(model, vae, data, out_gpu, eng)
+        run_strips = (
+            (lambda eng: _run_wan_decode_strips(model, vae, data, out_gpu, eng))
+            if record.is_wan else (lambda eng: _run_strips(model, vae, data, out_gpu, eng))
+        )
         passed = ""
 
     images = f"{b} image{'' if b == 1 else 's'} of {size_str}"
@@ -751,7 +829,7 @@ def _dispatch(model: VaeModel, vae, encoding: bool, data, whole: bool, found, re
         beside_txt = "with any UNet engine evicted" if engines else "beside any UNet engine"
         model.beside = not engines
         if engines and beside_oom:
-            model.use(side, whole_parts if whole else strip_parts, strips=not whole, load=False)
+            model.use(side, whole_parts if whole else strip_parts, strips=not whole and not record.is_wan, load=False)
             model.free_all()
         if whole:
             model.use(side, whole_parts, load=False)
@@ -791,7 +869,7 @@ def _dispatch(model: VaeModel, vae, encoding: bool, data, whole: bool, found, re
                         )
                     return out
         if found is not None:
-            model.use(side, strip_parts, strips=True, load=False)
+            model.use(side, strip_parts, strips=not record.is_wan, load=False)
             model.release()
             start = time.time()
             engine_mod.LOGGER.clear()
@@ -811,7 +889,11 @@ def _dispatch(model: VaeModel, vae, encoding: bool, data, whole: bool, found, re
             if result is not _NO_ROOM:
                 out, report = result
                 if out is not None:
-                    strip_lbl = label(dtype_name(record.strips_dtype)) + (f" scaled by 2^-{side.exponent}" if record.scaled else "")
+                    strip_lbl = (
+                        _whole_label(record)
+                        if record.is_wan
+                        else label(dtype_name(record.strips_dtype)) + (f" scaled by 2^-{side.exponent}" if record.scaled else "")
+                    )
                     did = f"; {said}" if (said := side.report()) else ""
                     logger.info(
                         f"{past} {images} on the VAE engines in {time.time() - start:.2f}s: in strips, in {strip_lbl}, "
@@ -990,7 +1072,7 @@ def _run_whole(model: VaeModel, vae, encoding: bool, data, n: int):
     b, buf = data.shape[0], None
     for start in range(0, b, n):
         chunk = data[start:start + n]
-        inp = _scale_in(vae.process_input(chunk) if encoding else compat.vae_to_latent(vae, chunk), device, dtype, wscale)
+        inp = _scale_in(vae.process_input(chunk) if encoding else chunk, device, dtype, wscale)
         mid = pre.infer({in_name: inp}, 0, stream)
         del inp
         h = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"), encoding=encoding)
@@ -1004,10 +1086,15 @@ def _run_whole(model: VaeModel, vae, encoding: bool, data, n: int):
             role, noun = ("encoder", "encode") if encoding else ("decoder", "decode")
             notify(f"The VAE {role} engines produced NaN/Inf values in {label(record.meta['dtype'])}, so this {noun} runs on PyTorch.")
             return None
-        out = (
-            compat.vae_from_latent(vae, compat.vae_regularize(vae.first_stage_model, raw).to(vae.output_device).float())
-            if encoding else _finish_output(vae, raw, device)
-        )
+        if encoding:
+            if record.is_wan:
+                out = raw[:, :record.encoder["config"]["latent_channels"]].to(vae.output_device).float()
+            else:
+                out = compat.vae_from_latent(vae, compat.vae_regularize(vae.first_stage_model, raw).to(vae.output_device).float())
+        else:
+            if record.is_wan:
+                raw = raw.clamp(-1.0, 1.0)
+            out = _finish_output(vae, raw, device)
         del raw
         if start == 0 and n >= b:
             return out if encoding else out.movedim(1, -1)
@@ -1043,7 +1130,7 @@ def _run_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engines: bool):
     for i in range(b):
         if not _ensure_room(model, i, before, release=True):
             return _NO_ROOM
-        z = _scale_in(compat.vae_to_latent(vae, samples_in[i:i + 1]), device, dtype, wscale)
+        z = _scale_in(samples_in[i:i + 1], device, dtype, wscale)
         mid = side.engine(PRE).infer({"latent": z}, 0, stream)
         del z
         x = mid.pop("x")
@@ -1141,6 +1228,218 @@ def _encode_strips(model: VaeModel, vae, pixels, engines: bool):
         samples = _put_batch(samples, out, i, 1, b, vae.output_device)
         del out
     return samples, report
+
+
+def _wan_strip_slices(total: int, max_strip: int, top_halo: int, bot_halo: int, min_strip: int):
+    """Yields balanced (core_lo, core_hi, in_lo, in_hi) latent-row slices for bit-exact Wan2D halo strips."""
+    max_core = max(1, max_strip - top_halo - bot_halo)
+    k = max(1, math.ceil(total / max_core))
+    step = math.ceil(total / k)
+    for a in range(0, total, step):
+        b = min(total, a + step)
+        lo = max(0, a - top_halo)
+        hi = min(total, b + bot_halo)
+        if hi - lo < min_strip and total >= min_strip:
+            need = min_strip - (hi - lo)
+            add_lo = min(lo, need)
+            lo -= add_lo
+            hi = min(total, hi + (need - add_lo))
+        yield a, b, lo, hi
+
+
+def _pick_wan_strip_h(total: int, max_h: int, min_h: int, top_h: int, bot_h: int, need_fn, budget: int):
+    # Pick the largest strip plan in [max(min_h, top_h + bot_h + 2), max_h] whose actual max slice height fits budget.
+    halo_sum = top_h + bot_h
+    floor_h = max(min_h, halo_sum + 2)
+    if max_h < floor_h:
+        return None, 0, 0, 0
+    cand = max_h
+    cands = []
+    while cand > floor_h:
+        cands.append(cand)
+        core = cand - halo_sum
+        next_core = max(2, core // 2)
+        cand = max(floor_h, halo_sum + next_core)
+    cands.append(floor_h)
+    seen = set()
+    for sh in cands:
+        slices = list(_wan_strip_slices(total, sh, top_h, bot_h, min_h))
+        actual_h = max(hi - lo for _, _, lo, hi in slices)
+        if actual_h in seen:
+            continue
+        seen.add(actual_h)
+        need, act = need_fn(actual_h)
+        if common.padded(need) <= budget:
+            return slices, actual_h, need, act
+    return None, 0, 0, 0
+
+
+def _run_wan_decode_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engines: bool):
+    model.beside = not engines
+    side, record, device = model.decoder, model.record, model.load_device
+    dtype, wscale = record.dtype, record.whole_scale
+    stream = torch.cuda.current_stream(device).cuda_stream
+    cfg = record.meta["config"]
+    b, _, h, w = samples_in.shape
+    c_mid, out_ch = cfg["mid_channels"], cfg["out_ch"]
+    halo = wan_vae.decode_halo(cfg["num_res_blocks"], len(cfg["dim_mult"]))
+    post_span = record.meta["shapes"][POST]["x"]
+    min_h, max_h = int(post_span[0][2]), min(h, int(post_span[2][2]))
+    if max_h < max(min_h, 2 * halo + 2):
+        return _NO_ROOM
+    pre, post = side.engine(PRE), side.engine(POST)
+    held_mid = 2 * c_mid * h * w * dtype.itemsize
+    held_out = b * out_ch * 64 * h * w * 4 if out_gpu else 0
+    before = common.padded(model.need(1, h, w, whole=False)[0] + (held_out if b > 1 else 0))
+
+    def strip_need(sh: int):
+        act = post.estimate_activation_bytes(0, {"x": (1, c_mid, sh, w), "attention": (1, c_mid, sh, w)}, stream)
+        io = (2 * c_mid * sh * w + out_ch * 64 * sh * w) * dtype.itemsize + out_ch * 64 * sh * w * 4
+        return act + io + held_mid + held_out, act
+
+    best_k = max(1, math.ceil(h / max(1, max_h - 2 * halo)))
+    can = model.obtainable(engines, trim=False)
+    slices, strip_h, s_need, s_act = _pick_wan_strip_h(h, max_h, min_h, halo, halo, strip_need, can) if before <= can else (None, 0, 0, 0)
+    if (before > can or slices is None or len(slices) > best_k) and common.pooled():
+        common.trim()
+        can = model.obtainable(engines, trim=False)
+        slices, strip_h, s_need, s_act = _pick_wan_strip_h(h, max_h, min_h, halo, halo, strip_need, can) if before <= can else (None, 0, 0, 0)
+    if before > can or slices is None:
+        return _NO_ROOM
+    # x and attended (held_mid bytes) are already allocated before _ensure_room runs after PRE + attention.
+    strip_room = common.padded(max(0, s_need - held_mid))
+    pixels = None
+    peak_held = 0
+    for i in range(b):
+        if not _ensure_room(model, i, before, release=True):
+            return _NO_ROOM
+        z = _scale_in(samples_in[i:i + 1], device, dtype, wscale)
+        mid = pre.infer({"latent": z}, 0, stream)
+        del z
+        x = mid.pop("x")
+        attended = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"))
+        del mid
+        if not torch.isfinite(x).all() or not torch.isfinite(attended).all():
+            if record.whole_exponent:
+                raise _WholeOverflow()
+            notify(f"The VAE decoder's pre engine produced NaN/Inf values in {_whole_label(record)}, so this decode runs on PyTorch.")
+            return None, ""
+        if wscale != 1.0:
+            attended = (attended.float() * wscale).to(dtype)
+        model.release()
+        if not _ensure_room(model, i, strip_room):
+            return _NO_ROOM
+        model.arena.get(s_act)
+        if pixels is None:
+            pixels = torch.empty((b, out_ch, h * 8, w * 8), device=vae.output_device, dtype=torch.float32)
+        with _Peak() as peak:
+            for a, b_row, lo, hi in slices:
+                raw = post.infer(
+                    {"x": x[:, :, lo:hi, :].contiguous(), "attention": attended[:, :, lo:hi, :].contiguous()},
+                    0,
+                    stream,
+                )["image"]
+                if not torch.isfinite(raw).all():
+                    if record.whole_exponent:
+                        raise _WholeOverflow()
+                    notify(f"The VAE decoder engines produced NaN/Inf values in {label(record.meta['dtype'])}, so this decode runs on PyTorch.")
+                    return None, ""
+                core = raw[:, :, (a - lo) * 8 : (b_row - lo) * 8, :].clamp(-1.0, 1.0)
+                pixels[i:i + 1, :, a * 8 : b_row * 8, :] = _finish_output(vae, core, device)
+                del raw, core
+        if i == 0:
+            peak_held = peak.held + s_act
+        del x, attended
+    return pixels.movedim(1, -1), f"{_counted(peak_held, s_need)}; {len(slices)} strips of up to {strip_h * 8}px"
+
+
+def _run_wan_encode_strips(model: VaeModel, vae, pixels, engines: bool):
+    model.beside = not engines
+    side, record, device = model.encoder, model.record, model.load_device
+    dtype, wscale = record.dtype, record.whole_scale
+    stream = torch.cuda.current_stream(device).cuda_stream
+    cfg = record.encoder["config"]
+    b, c, h, w = pixels.shape
+    mh, mw = h // 8, w // 8
+    c_mid, z_dim = cfg["mid_channels"], cfg["latent_channels"]
+    top_h, bot_h = wan_vae.encode_halo(cfg["num_res_blocks"], len(cfg["dim_mult"]))
+    pre_span = record.encoder["shapes"][ENCODE_PRE]["image"]
+    min_h, max_h = int(pre_span[0][2]) // 8, min(mh, int(pre_span[2][2]) // 8)
+    if max_h < max(min_h, top_h + bot_h + 2):
+        return _NO_ROOM
+    encode_pre, encode_post = side.engine(ENCODE_PRE), side.engine(ENCODE_POST)
+    held_mid = 4 * c_mid * mh * mw * dtype.itemsize
+    after_total = model.need_after_strips(mh, mw)
+    after = common.padded(after_total)
+
+    def strip_need(sh: int):
+        act = encode_pre.estimate_activation_bytes(0, {"image": (1, c, sh * 8, w)}, stream)
+        io = c * sh * 8 * w * (dtype.itemsize + 4) + 4 * c_mid * sh * w * dtype.itemsize
+        return act + io + held_mid, act
+
+    best_k = max(1, math.ceil(mh / max(1, max_h - (top_h + bot_h))))
+    can = model.obtainable(engines, trim=False)
+    slices, strip_h, s_need, s_act = _pick_wan_strip_h(mh, max_h, min_h, top_h, bot_h, strip_need, can) if after <= can else (None, 0, 0, 0)
+    if (after > can or slices is None or len(slices) > best_k) and common.pooled():
+        common.trim()
+        can = model.obtainable(engines, trim=False)
+        slices, strip_h, s_need, s_act = _pick_wan_strip_h(mh, max_h, min_h, top_h, bot_h, strip_need, can) if after <= can else (None, 0, 0, 0)
+    if after > can or slices is None:
+        return _NO_ROOM
+    strip_room = common.padded(s_need)
+    # x_full/q_full/k_full/v_full (held_mid bytes) are already allocated before _ensure_room runs after ENCODE_PRE strips.
+    after_extra = common.padded(max(0, after_total - held_mid))
+    act_post = encode_post.estimate_activation_bytes(0, {"x": (1, c_mid, mh, mw), "attention": (1, c_mid, mh, mw)}, stream)
+    samples = None
+    peak_held = 0
+    for i in range(b):
+        if not _ensure_room(model, i, strip_room, release=True):
+            return _NO_ROOM
+        x_full = torch.empty((1, c_mid, mh, mw), device=device, dtype=dtype)
+        q_full = torch.empty((1, c_mid, mh, mw), device=device, dtype=dtype)
+        k_full = torch.empty((1, c_mid, mh, mw), device=device, dtype=dtype)
+        v_full = torch.empty((1, c_mid, mh, mw), device=device, dtype=dtype)
+        model.arena.get(s_act)
+        with _Peak() as peak:
+            for a, b_row, lo, hi in slices:
+                inp = _scale_in(vae.process_input(pixels[i:i + 1, :, lo * 8 : hi * 8, :]), device, dtype, wscale)
+                mid = encode_pre.infer({"image": inp}, 0, stream)
+                del inp
+                sl = slice(a - lo, b_row - lo)
+                x_full[:, :, a:b_row, :] = mid["x"][:, :, sl, :]
+                q_full[:, :, a:b_row, :] = mid["q"][:, :, sl, :]
+                k_full[:, :, a:b_row, :] = mid["k"][:, :, sl, :]
+                v_full[:, :, a:b_row, :] = mid["v"][:, :, sl, :]
+                del mid
+        if i == 0:
+            peak_held = peak.held + s_act
+        model.release()
+        if not torch.isfinite(x_full).all():
+            if record.whole_exponent:
+                raise _WholeOverflow()
+            notify(f"The VAE encoder engines produced NaN/Inf values in {label(record.meta['dtype'])}, so this encode runs on PyTorch.")
+            return None, ""
+        if not _ensure_room(model, i, after_extra):
+            return _NO_ROOM
+        attended = _attention(model, vae, q_full, k_full, v_full, encoding=True)
+        del q_full, k_full, v_full
+        if wscale != 1.0:
+            attended = (attended.float() * wscale).to(dtype)
+        model.arena.get(act_post)
+        moments = encode_post.infer({"x": x_full, "attention": attended}, 0, stream)["moments"]
+        del x_full, attended
+        if not torch.isfinite(moments).all():
+            if record.whole_exponent:
+                raise _WholeOverflow()
+            notify(f"The VAE encoder engines produced NaN/Inf values in {_whole_label(record)}, so this encode runs on PyTorch.")
+            return None, ""
+        out = moments[:, :z_dim].to(vae.output_device).float()
+        del moments
+        if b == 1:
+            return out, f"{_counted(peak_held, s_need)}; {len(slices)} strips of up to {strip_h * 8}px"
+        samples = _put_batch(samples, out, i, 1, b, vae.output_device)
+        del out
+    return samples, f"{_counted(peak_held, s_need)}; {len(slices)} strips of up to {strip_h * 8}px"
 
 
 def _strips_report(plan, held: int, need: int) -> str:

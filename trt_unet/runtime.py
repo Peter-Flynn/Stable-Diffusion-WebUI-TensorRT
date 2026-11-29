@@ -20,7 +20,7 @@ import torch
 from modules import sd_unet
 
 from . import arch as arch_mod
-from . import common, compat, dit, dit_speed, fresh, gpu, profiles, quant, refits, speed, store, strips, working
+from . import common, compat, dit_specs, dit_speed, fresh, gpu, profiles, quant, refits, speed, store, strips, working
 from . import vae_run
 from .common import inference_mode, logger, notify
 from .weights import EffectiveWeights
@@ -32,7 +32,6 @@ _use_tick = 0
 _pass = None
 _unet_arenas = {}  # (device.type, device.index) -> shared Arena across co-resident UNet TrtModels
 _BackupWeight = collections.namedtuple("Dimension", ["weight", "inplace_update"])
-_NO_BATCH_REPEAT = {"rope", "rope_img", "rope_txt"}
 
 
 def _unet_arena(dev):
@@ -74,8 +73,10 @@ class TensorRTUNet:
 
 
 def _padded_hw(arch, h: int, w: int) -> tuple:
-    if arch.kind == "anima":
-        return h + (h & 1), w + (w & 1)
+    spec = dit_specs.spec_for(arch.kind) if arch.is_dit else None
+    ps = spec.patch_spatial if spec is not None else 1
+    if ps > 1:
+        return h + ((-h) % ps), w + ((-w) % ps)
     return h, w
 
 
@@ -159,6 +160,7 @@ class TrtModel:
         self.shallow_failed = False
         self.weights = None
         self.applied = {}
+        self._sync_seq = 0
         self._plan_bytes = {}
         self.took = {}  # latent (batch, h, w) -> VRAM TensorRT actually needed to run it, recorded when it didn't fit
         self.keep = True  # whether unloading serializes the engine to RAM first (refits.py)
@@ -321,7 +323,7 @@ class TrtModel:
                     raise
                 notify(f"Couldn't load the Speed Hacks part of the {self.name}, so it runs without Speed Hacks: {e}")
                 self._drop_shallow()
-        refit = self.sync(quiet=True, retry_shallow_oom=retry_oom)
+        refit = self.sync(quiet=True, retry_shallow_oom=retry_oom, keep_act_scales=bool(getattr(self, "_keep_act_scales", False)))
         return refit, plan_seconds, kept
 
     def _discard(self):
@@ -475,11 +477,11 @@ class TrtModel:
             logger.info(f"Unloaded the {self.name}.")
         return self.model
 
-    def sync(self, quiet=False, retry_shallow_oom: bool = False, drop_shallow: bool = True):
+    def sync(self, quiet=False, retry_shallow_oom: bool = False, drop_shallow: bool = True, keep_act_scales: bool = False):
         from . import engine as engine_mod
 
         weights = self.weights
-        weights.refresh()
+        weights.refresh(keep_act_scales=True) if keep_act_scales else weights.refresh()
         total = None
         for role, engine in (("unet", self.engine), ("shallow", self.shallow)):
             if engine is None or not engine.loaded:
@@ -528,6 +530,8 @@ class TrtModel:
                 "passthrough": pt_count,
             }
             total = refit if total is None else {k: total[k] + refit[k] for k in refit}
+        if self.applied.get("unet"):
+            self._sync_seq += 1
         if total is not None and not quiet:
             logger.info(f"The {self.name} {_refit_times(total)}.")
         return total
@@ -677,6 +681,34 @@ _EXTRA_TRANSFORMER_OPTIONS = (
 )
 
 
+def _is_nonempty_dm_wrappers(wrappers) -> bool:
+    dm = (wrappers or {}).get("diffusion_model")
+    if not dm:
+        return False
+    return any(bool(v) for v in dm.values()) if isinstance(dm, dict) else True
+
+
+def _is_spectrum_wrapper(patcher) -> bool:
+    w = (getattr(patcher, "model_options", None) or {}).get("model_function_wrapper")
+    if w is None:
+        return False
+    name = (getattr(w, "__name__", "") or getattr(type(w), "__name__", "")).lower()
+    mod = (getattr(w, "__module__", "") or "").lower()
+    return "spectrum" in name or "spectrum" in mod
+
+
+def _current_steps():
+    if _latest_sigmas is not None and len(_latest_sigmas) >= 2:
+        return len(_latest_sigmas) - 1
+    proc = _generation() if _generation is not None else None
+    if proc is not None and getattr(proc, "is_hr_pass", False):
+        hr = getattr(proc, "hr_second_pass_steps", None)
+        if isinstance(hr, int) and hr > 0:
+            return int(hr)
+    steps = getattr(proc, "steps", None) if proc is not None else None
+    return int(steps) if isinstance(steps, int) and steps > 0 else None
+
+
 def _unsupported(patcher, arch=None) -> str:
     if getattr(patcher, "controlnet_linked_list", None) is not None:
         return "ControlNet"
@@ -686,7 +718,7 @@ def _unsupported(patcher, arch=None) -> str:
     if getattr(kmodel, "_torch_compile_config", None) or getattr(getattr(kmodel, "apply_model", None), "_torch_compile_wrapper", False):
         return "torch.compile"
     if patcher.model_options.get("sampler_calc_cond_batch_function") is not None:
-        return "Skip Layer Guidance"
+        return "custom sampler conditioning (e.g. Skip Layer Guidance)"
     if arch is not None and arch.is_dit and _has_ref_latents():
         return "reference images (Edit mode)"
     module = getattr(kmodel, "diffusion_model", None)
@@ -699,7 +731,7 @@ def _unsupported(patcher, arch=None) -> str:
     for extra in _EXTRA_TRANSFORMER_OPTIONS:
         if options.get(extra):
             kinds.append(extra)
-    if options.get("wrappers", {}).get("diffusion_model"):
+    if _is_nonempty_dm_wrappers(options.get("wrappers")) or _is_nonempty_dm_wrappers(getattr(patcher, "wrappers", None)):
         kinds.append("UNet wrappers")
     if any(k.startswith("diffusion_model.") for k in getattr(patcher, "object_patches", {})):
         kinds.append("replaced UNet modules")
@@ -710,8 +742,10 @@ def _unsupported(patcher, arch=None) -> str:
     if wrappers:
         if not all(compat.is_online_lora_patch(w) for w in wrappers):
             kinds.append("weight wrappers")
-        elif compat.has_scheduled_lora():
-            kinds.append("scheduled LoRAs")
+        else:
+            has_sched, n_trans = compat.scheduled_lora_transitions(patcher, _current_steps())
+            if has_sched and n_trans > 4:
+                kinds.append("scheduled LoRAs (continuous ramp)")
     if getattr(patcher, "hook_patches", None):
         kinds.append("scheduled weights")
     return f"UNet patches ({', '.join(kinds)})" if kinds else ""
@@ -852,10 +886,17 @@ class Pass:
         self.schedule = self.tracker = self.dit_speed = None
         self._rope_cache = {}
         self._apply_sigma = None
+        if hacks and _is_spectrum_wrapper(patcher):
+            logger.debug("Disabled TensorRT Speed Hacks while Spectrum wrapper is active.")
+            hacks = False
         if hacks:
             try:
                 if arch.is_dit:
-                    self.dit_speed = dit_speed.DiTSchedule(compat.model_sampling(model), *speed_settings())
+                    if dit_specs.out_channels(model.diffusion_model, arch) == arch.in_channels:
+                        self.dit_speed = dit_speed.DiTSchedule(compat.model_sampling(model), *speed_settings())
+                    else:
+                        logger.debug(f"Disabled TensorRT Speed Hacks for {arch.name} (in_channels != out_channels).")
+                        hacks = False
                 else:
                     self.tracker = fresh.Tracker(compat.model_sampling(model), common.device(), model.diffusion_model.out_channels)
                     self.schedule = speed.Schedule(*speed_settings())
@@ -866,8 +907,14 @@ class Pass:
         self.slots = store.slots(records)
         self.model = None
         self.weights = EffectiveWeights(patcher)
+        self._sched_lora_handles = compat.scheduled_lora_handles(patcher)
+        self._sched_lora_strengths = tuple(float(e[0]) for e in self._sched_lora_handles) if self._sched_lora_handles else ()
+        self._lora_synced = set()
+        self._lora_transitioned = False
         self.module = patcher.model.diffusion_model
         self.shapes, self.takes_y = [r.profile_shapes[j] for r, j in self.slots], bool(arch.adm_channels)
+        self.takes_guidance = bool(getattr(arch, "has_guidance", False))
+        self._dit_spec = dit_specs.spec_for(arch.kind) if arch.is_dit else None
         self.channels, self.context_dim = arch.in_channels, arch.context_dim
         self._x_shape = tuple(x.shape)
         self.shape = (x.shape[0] * 2, *x.shape[1:])
@@ -1523,6 +1570,7 @@ class Pass:
         global _use_tick
         model = model_for(record)
         want_shallow = self._wants_shallow(model)
+        freshly_synced = False
         if model is not self.model or not model.loaded:
             was_loaded = model.loaded
             if not was_loaded:
@@ -1551,8 +1599,14 @@ class Pass:
                 common.make_room(need, model.load_device, _loaded_entries(model, self.patcher, engines=True))
             model.weights = self.weights
             model.want_shallow = want_shallow
-            with torch.inference_mode(), _keeping(self.patcher):
-                common.register(model)
+            model._keep_act_scales = self._lora_transitioned
+            sync_before = getattr(model, "_sync_seq", 0)
+            try:
+                with torch.inference_mode(), _keeping(self.patcher):
+                    common.register(model)
+            finally:
+                model._keep_act_scales = False
+            freshly_synced = getattr(model, "_sync_seq", 0) != sync_before
             if was_loaded and _use_order.get(record.key) != _use_tick:
                 refits.used(record.key)
             self.model = model
@@ -1561,10 +1615,18 @@ class Pass:
         _use_tick += 1
         _use_order[record.key] = _use_tick
         uuid = getattr(self.patcher, "patches_uuid", None)
-        if uuid is None or self._synced.get(record.key) != (uuid, model.shallow_loaded) or not model.applied.get("unet"):
-            model.sync()
+        if freshly_synced:
             if uuid is not None:
                 self._synced[record.key] = (uuid, model.shallow_loaded)
+            self._lora_synced.add(record.key)
+        elif uuid is None or self._synced.get(record.key) != (uuid, model.shallow_loaded) or not model.applied.get("unet"):
+            model.sync(keep_act_scales=True) if self._lora_transitioned else model.sync()
+            if uuid is not None:
+                self._synced[record.key] = (uuid, model.shallow_loaded)
+            self._lora_synced.add(record.key)
+        elif self._sched_lora_handles and record.key not in self._lora_synced:
+            model.sync(keep_act_scales=True) if self._lora_transitioned else model.sync()
+            self._lora_synced.add(record.key)
         if self._wants_shallow(model) and not model.shallow_loaded:
             model.want_shallow = True
             try:
@@ -1702,7 +1764,7 @@ class Pass:
         def memory_required(input_shape, cond_shapes={}):
             b, _, h, w = arch.spatial(input_shape)
             h, w = _padded_hw(arch, h, w)
-            lengths = [math.prod(s[1:-1]) for s in cond_shapes.get("c_crossattn", ()) if len(s) >= 3]
+            lengths = [int(s[1]) if arch.context_extra else math.prod(s[1:-1]) for s in cond_shapes.get("c_crossattn", ()) if len(s) >= 3]
             context = math.lcm(*lengths) if lengths else None
             if profiles.select(shapes, b, h, w, context, allow_context_repeat=arch.allow_context_repeat) is None:
                 return float("inf")
@@ -1750,14 +1812,6 @@ class Pass:
         _load_torch_unet(self.patcher, self.shape)
         raise Fallback(reason)
 
-    def _dit_feed_rope(self, feed: dict, h: int, w: int):
-        if self.arch.kind == "anima":
-            feed["rope"] = dit.anima_rope(self.module, h, w, self.model.load_device, self._rope_cache)
-        elif self.arch.kind == "moss_image":
-            feed["rope_img"], feed["rope_txt"] = dit.moss_rope(
-                self.module, h, w, feed["encoder_hidden_states"].shape[1], self.model.load_device, self._rope_cache
-            )
-
     def _dit_sigma_for(self, timesteps: torch.Tensor, b: int) -> torch.Tensor:
         if self._apply_sigma is not None:
             st = torch.as_tensor(self._apply_sigma, device=timesteps.device, dtype=torch.float32).reshape(-1)
@@ -1766,7 +1820,7 @@ class Pass:
         sig = dit_speed.sigma_from_timesteps(self.dit_speed.predictor, timesteps).reshape(-1)
         return sig[:b] if sig.numel() >= b else (sig.expand(b) if sig.numel() == 1 else sig[-1:].expand(b))
 
-    def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int) -> dict:
+    def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int, extra_conds=None) -> dict:
         t = timesteps.reshape(-1)
         feed = {
             "sample": x,
@@ -1774,12 +1828,17 @@ class Pass:
             "encoder_hidden_states": context.repeat(1, repeats, 1) if repeats > 1 else context,
         }
         if y is not None and self.takes_y:
-            feed["y"] = y
-        if self.arch.is_dit:
-            self._dit_feed_rope(feed, h, w)
+            feed["y"] = y if y.shape[0] == b else y.expand(b, *y.shape[1:])
+        if self.takes_guidance and extra_conds and extra_conds.get("guidance") is not None:
+            g = extra_conds["guidance"].reshape(-1).float()
+            feed["guidance"] = g if g.shape[0] == b else g.expand(b)
+        spec = self._dit_spec
+        if spec is not None and spec.runtime_extra_feed is not None:
+            spec.runtime_extra_feed(self.arch, self.module, feed, h, w, self._rope_cache, self.model.load_device)
         if padded > b:
+            no_rep = spec.no_batch_repeat if spec is not None else frozenset()
             feed = {
-                k: v if k in _NO_BATCH_REPEAT else v.repeat(-(-padded // b), *([1] * (v.dim() - 1)))[:padded]
+                k: v if k in no_rep else v.repeat(-(-padded // b), *([1] * (v.dim() - 1)))[:padded]
                 for k, v in feed.items()
             }
         return feed
@@ -1790,20 +1849,39 @@ class Pass:
         else:
             self._evicts_anchor.add(record.key)
 
-    def run(self, x, timesteps, context, y, cond_or_uncond=None):
+    def run(self, x, timesteps, context, y, cond_or_uncond=None, extra_conds=None):
+        if self._sched_lora_handles:
+            cur_strengths = tuple(float(e[0]) for e in self._sched_lora_handles)
+            if cur_strengths != self._sched_lora_strengths:
+                self._sched_lora_strengths = cur_strengths
+                self._lora_transitioned = True
+                self.weights.refresh(keep_act_scales=True)
+                self._synced.clear()
+                self._lora_synced.clear()
+                if self.schedule is not None:
+                    self.schedule.reset_weights()
+                if self.dit_speed is not None:
+                    self.dit_speed.reset_weights()
         orig_spatial = None
-        if self.arch.kind == "anima":
-            if context.ndim > 3:
+        spec = self._dit_spec
+        if spec is not None:
+            if spec.context_ndim == 3 and context.ndim > 3:
                 context = context.reshape(context.shape[0], -1, context.shape[-1])
-            orig_t, orig_h, orig_w = x.shape[2], x.shape[3], x.shape[4]
-            pad_h, pad_w = orig_h & 1, orig_w & 1
-            if pad_h or pad_w:
-                orig_spatial = (orig_t, orig_h, orig_w)
-                x = torch.nn.functional.pad(x, (0, pad_w, 0, pad_h, 0, 0), mode="circular")
+            ps = spec.patch_spatial
+            if ps > 1:
+                orig_h, orig_w = x.shape[-2], x.shape[-1]
+                pad_h, pad_w = (-orig_h) % ps, (-orig_w) % ps
+                if pad_h or pad_w:
+                    orig_spatial = (x.shape[2], orig_h, orig_w) if x.ndim == 5 else (orig_h, orig_w)
+                    pad_spec = (0, pad_w, 0, pad_h, 0, 0) if x.ndim == 5 else (0, pad_w, 0, pad_h)
+                    x = torch.nn.functional.pad(x, pad_spec, mode=spec.pad_mode)
         b, c, h, w = self.arch.spatial(x.shape)
         ds = self.arch.downscale
-        if c != self.channels or context.shape[2] != self.context_dim:
-            self.fall_back(f"The model was given {c} input channels and {context.shape[2]}-wide prompts, but the engine takes {self.channels} and {self.context_dim}")
+        exp_ctx_ndim = spec.context_ndim if spec is not None else 3
+        if c != self.channels or context.ndim != exp_ctx_ndim or context.shape[-1] != self.context_dim or tuple(context.shape[2:-1]) != self.arch.context_extra:
+            self.fall_back(f"The model was given {c} input channels and {tuple(context.shape[2:])}-wide prompts, but the engine takes {self.channels} and {(*self.arch.context_extra, self.context_dim)}")
+        if y is not None and self.takes_y and (y.ndim != 2 or y.shape[0] not in (1, b) or y.shape[1] != self.arch.adm_channels):
+            self.fall_back(f"The model was given a conditioning vector of shape {tuple(y.shape)}, which doesn't match the engine's ({b}, {self.arch.adm_channels})")
         ctx_len = context.shape[1]
         cur_shape = (b, h, w, ctx_len)
         if self._deferred:
@@ -1834,6 +1912,7 @@ class Pass:
         index, padded, repeats = choice
         record, profile = self.slots[index]
         prev_model = self.model
+        did_sync = False
         if prev_model is None or prev_model.record.key != record.key or not prev_model.loaded:
             target = model_for(record)
             want_shallow = self._wants_shallow(target)
@@ -1874,6 +1953,7 @@ class Pass:
                             self._no_coexist = True
                             self._unload_torch_weights()
                     self._activate(record, x, padded=padded, call_shape=(padded, h, w), fit=prev_model is None)
+                    did_sync = True
                 except Exception as e:
                     _drop_unloaded(record)
                     self.fall_back(f"Couldn't load the {record.arch.name} {record.label} ({e})", _unexpected(e))
@@ -1883,12 +1963,26 @@ class Pass:
                 if not anchor_recent and prev_model is not None and prev_model is not self.model:
                     self._anchor = None
                     self._evicts_anchor.clear()
+        if self._sched_lora_handles and not did_sync and self.model is not None and self.model.loaded and self.model.record.key not in self._lora_synced:
+            try:
+                self.model.sync(keep_act_scales=True) if self._lora_transitioned else self.model.sync()
+                uuid = getattr(self.patcher, "patches_uuid", None)
+                if uuid is not None:
+                    self._synced[self.model.record.key] = (uuid, self.model.shallow_loaded)
+                self._lora_synced.add(self.model.record.key)
+            except Exception as e:
+                _drop_unloaded(self.model.record)
+                self.fall_back(f"Couldn't refit scheduled LoRA ({e})", _unexpected(e))
 
         def _finish(out_tensor):
             res = out_tensor[:b].to(x.dtype)
             if orig_spatial is not None:
-                ot, oh, ow = orig_spatial
-                res = res[:, :, :ot, :oh, :ow]
+                if len(orig_spatial) == 3:
+                    ot, oh, ow = orig_spatial
+                    res = res[:, :, :ot, :oh, :ow]
+                else:
+                    oh, ow = orig_spatial
+                    res = res[:, :, :oh, :ow]
             return res
 
         def _touch_anchor(engine_key):
@@ -1958,7 +2052,21 @@ class Pass:
                                 t_full = t_flat if t_flat.shape[0] == b else t_flat.expand(b)
                                 t_sub = torch.cat([t_full[slc] for _, slc, _ in run_groups], dim=0)
                                 ctx_sub = torch.cat([context[slc] for _, slc, _ in run_groups], dim=0)
-                                feed_sub = self._build_feed(x_sub, t_sub, ctx_sub, None, b_sub, h, w, sub_padded, sub_repeats)
+                                if y is None:
+                                    y_sub = None
+                                else:
+                                    y_full = y if y.shape[0] == b else y.expand(b, *y.shape[1:])
+                                    y_sub = torch.cat([y_full[slc] for _, slc, _ in run_groups], dim=0)
+                                extra_sub = None
+                                if extra_conds:
+                                    extra_sub = {}
+                                    for ek, ev in extra_conds.items():
+                                        if ev is None:
+                                            continue
+                                        ef = ev.reshape(-1) if ev.ndim <= 1 else ev
+                                        ef = ef if ef.shape[0] == b else ef.expand(b, *ef.shape[1:])
+                                        extra_sub[ek] = torch.cat([ef[slc] for _, slc, _ in run_groups], dim=0)
+                                feed_sub = self._build_feed(x_sub, t_sub, ctx_sub, y_sub, b_sub, h, w, sub_padded, sub_repeats, extra_sub)
                                 batched_cfg = (mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub)
                 if batched_cfg is not None and self.dit_speed is not None:
                     mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub = batched_cfg
@@ -1983,7 +2091,7 @@ class Pass:
                                 return res
                             dit_plan = None
 
-        feed = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats)
+        feed = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds)
         hack = None
         if self.schedule is not None and not self.schedule.idle and self.model.shallow_loaded:
             if self.schedule.done:
@@ -2158,8 +2266,8 @@ def _engine_records(patcher, x):
     if reason:
         notify(f"TensorRT engines can't apply {reason}, so this pass runs on PyTorch.")
         return None, False
-    if arch.kind == "anima" and (x.ndim != 5 or x.shape[2] != 1):
-        notify("TensorRT engines only support single-frame Anima latents, so this pass runs on PyTorch.")
+    if arch.is_dit and arch.latent_ndim == 5 and (x.ndim != 5 or x.shape[2] != 1):
+        notify(f"TensorRT engines only support single-frame {arch.name} latents, so this pass runs on PyTorch.")
         return None, False
     b, _, h, w = arch.spatial(x.shape)
     ph, pw = _padded_hw(arch, h, w)
@@ -2172,6 +2280,9 @@ def _engine_records(patcher, x):
         detail = "an older graph" if arch.is_dit else "an older UNet graph that can produce artifacts on TensorRT 11"
         notify(f"{stale_graph} of the {arch.name} engines were built with {detail}. Build again in the TensorRT tab to update them.")
     hacks = chosen == SPEED_HACKS and any(r.supports_speed_hacks for r in records)
+    if hacks and _is_spectrum_wrapper(patcher):
+        logger.debug("Disabled TensorRT Speed Hacks while Spectrum wrapper is active.")
+        hacks = False
     stale = sum(r.stale_speed_hacks for r in records) if chosen == SPEED_HACKS else 0
     failed = sum(not r.supports_speed_hacks for r in records) - stale if chosen == SPEED_HACKS else 0
     if stale:
@@ -2196,6 +2307,9 @@ def _begin(records, hacks, patcher, x, prepare):
         finally:
             _no_free -= 1
             mm.vram_state = prev_state
+        # Pre-apply initial scheduled LoRA weights (at current progress during mid-generation refiner switches) to avoid double-refit.
+        start_t = float(_denoiser_state[3]) / float(_denoiser_state[2]) if (_denoiser_state is not None and _denoiser_state[2]) else 0.0
+        compat.apply_scheduled_lora_step0(patcher, start_t)
         p = Pass(records, patcher, x, hacks)
         if p._deferred:
             # Wrappers such as MultiDiffusion rewrite x into smaller tiles before the UNet runs: wait for the first
@@ -2276,7 +2390,7 @@ def _make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = No
 
 def _call_shapes(model: TrtModel, x, unet_batch: int = None):
     arch = model.record.arch
-    b, c, h, w = arch.spatial(x.shape if hasattr(x, "shape") else x)
+    b, _, h, w = arch.spatial(x.shape if hasattr(x, "shape") else x)
     h, w = _padded_hw(arch, h, w)
     held = model.record.profile_shapes
     rep = arch.allow_context_repeat
@@ -2292,19 +2406,21 @@ def _call_shapes(model: TrtModel, x, unet_batch: int = None):
     profile, padded, _ = choice
     s = held[profile]
     ctx_opt = s["encoder_hidden_states"][1][1]
+    ctx_tail = tuple(s["encoder_hidden_states"][0][2:])
     shapes = {
-        "sample": arch.latent_shape(padded, h, w, c),
+        "sample": arch.latent_shape(padded, h, w),
         "timesteps": (padded,),
-        "encoder_hidden_states": (padded, ctx_opt, s["encoder_hidden_states"][0][2]),
+        "encoder_hidden_states": (padded, ctx_opt, *ctx_tail),
     }
     if "y" in s:
         shapes["y"] = (padded, s["y"][0][1])
-    if "rope" in s:
-        shapes["rope"] = (1, h // 2, w // 2, 1, s["rope"][0][4], 2)
-    if "rope_img" in s:
-        shapes["rope_img"] = (1, h, w, 1, s["rope_img"][0][4], 2)
-    if "rope_txt" in s:
-        shapes["rope_txt"] = (1, ctx_opt, 1, s["rope_txt"][0][3], 2)
+    if "guidance" in s:
+        shapes["guidance"] = (padded,)
+    if arch.is_dit:
+        spec = dit_specs.spec_for(arch.kind)
+        if spec is not None and spec.call_extra_shapes is not None:
+            dm = getattr(getattr(model, "weights", None), "module", None)
+            shapes.update(spec.call_extra_shapes(s, h, w, ctx_opt, dm))
     return profile, shapes
 
 
@@ -2333,7 +2449,7 @@ def _check_transformer_options(p: Pass, transformer_options: dict, kind: str = "
         transformer_options.get(k) for k in _EXTRA_TRANSFORMER_OPTIONS
     ):
         p.fall_back(f"TensorRT engines can't apply {kind} patches")
-    if (transformer_options.get("wrappers") or {}).get("diffusion_model"):
+    if _is_nonempty_dm_wrappers(transformer_options.get("wrappers")):
         p.fall_back(f"TensorRT engines can't apply {kind} wrappers")
 
 
@@ -2359,13 +2475,13 @@ def _run_torch_side_call(p: Pass, call, x, cond_or_uncond):
     return None
 
 
-def _dispatch_forward(module, x, transformer_options, run_args, orig_call, check_fn):
+def _dispatch_forward(module, x, transformer_options, run_args, orig_call, check_fn, extra_conds=None):
     p = _pass
     if p is not None and p.fallback is None and module is p.module:
         opts = transformer_options or {}
         try:
             check_fn(p, opts)
-            return p.run(*run_args, opts.get("cond_or_uncond"))
+            return p.run(*run_args, opts.get("cond_or_uncond"), extra_conds=extra_conds)
         except _CallTorch:
             res = _run_torch_side_call(p, orig_call, x, opts.get("cond_or_uncond"))
             if res is not None:
@@ -2390,38 +2506,27 @@ def _wrap_forward(original):
     return forward
 
 
-def _wrap_anima_forward(original):
-    def forward(self, x, timesteps, context, padding_mask=None, **kwargs):
-        def _check(p, opts):
+def _wrap_dit_forward(original):
+    def forward(self, *args, **kwargs):
+        p = _pass
+        if p is not None and p.fallback is None and self is p.module and p._dit_spec is not None:
+            orig = lambda: original(self, *args, **kwargs)
             if _has_ref_latents():
-                p.fall_back("TensorRT engines can't apply reference latents")
-            if x.ndim != 5 or x.shape[2] != 1:
-                p.fall_back("TensorRT engines only support single-frame Anima latents")
-            if padding_mask is not None:
-                p.fall_back("TensorRT engines can't apply a padding mask")
-            _check_transformer_options(p, opts)
-
-        return _dispatch_forward(
-            self, x, kwargs.get("transformer_options"), (x, timesteps, context, None),
-            lambda: original(self, x, timesteps, context, padding_mask=padding_mask, **kwargs), _check,
-        )
-
-    return forward
-
-
-def _wrap_moss_forward(original):
-    def forward(self, x, timestep, context, transformer_options={}, **kwargs):
-        def _check(p, opts):
-            if _has_ref_latents():
-                p.fall_back("TensorRT engines can't apply reference latents")
-            if x.ndim != 4:
-                p.fall_back("TensorRT engines expect 4D MOSS-Image latents")
-            _check_transformer_options(p, opts)
-
-        return _dispatch_forward(
-            self, x, transformer_options, (x, timestep, context, None),
-            lambda: original(self, x, timestep, context, transformer_options, **kwargs), _check,
-        )
+                with contextlib.suppress(Fallback):
+                    p.fall_back("TensorRT engines can't apply reference latents")
+                return orig()
+            parsed = p._dit_spec.extract_call(self, p.arch, *args, **kwargs)
+            if parsed is None:
+                with contextlib.suppress(Fallback):
+                    p.fall_back(f"TensorRT engines can't run this {p.arch.name} call")
+                return orig()
+            x, timesteps, context, y, extra_conds, t_opts = parsed
+            return _dispatch_forward(
+                self, x, t_opts, (x, timesteps, context, y), orig,
+                lambda p_, opts: _check_transformer_options(p_, opts, p_.arch.name),
+                extra_conds=extra_conds,
+            )
+        return original(self, *args, **kwargs)
 
     return forward
 
@@ -2466,7 +2571,11 @@ def _wrap_prepare(original):
                 # Refiner switch mid-denoiser: get_sigmas doesn't run again, and the switch step is already in flight.
                 if _latest_sigmas is not None:
                     sched.sigmas = list(_latest_sigmas)
-                _begin_step(_pass, *_denoiser_state)
+                state_args = _denoiser_state
+                proc = _generation() if _generation is not None else None
+                if proc is not None and (ref_cfg := getattr(proc, "refiner_cfg", None)):
+                    state_args = (*state_args[:-1], ref_cfg)
+                _begin_step(_pass, *state_args)
 
     return sampling_prepare
 
@@ -2773,9 +2882,12 @@ def install_hooks():
 
     sampler_mod = compat.sampling_module()
     _hook(compat.unet_class(), "forward", _wrap_forward)
-    for dit_cls, wrap_fn in ((compat.anima_class(), _wrap_anima_forward), (compat.moss_class(), _wrap_moss_forward)):
-        if dit_cls is not None:
-            _hook(dit_cls, "forward", wrap_fn)
+    seen_dit = set()
+    for spec in dit_specs.all_specs():
+        dit_cls = compat.dit_class(spec.kind)
+        if dit_cls is not None and dit_cls not in seen_dit:
+            seen_dit.add(dit_cls)
+            _hook(dit_cls, "forward", _wrap_dit_forward)
     _hook(processing.StableDiffusionProcessing, "close", _wrap_end_pass)
     _hook(sampler_mod, "sampling_prepare", _wrap_prepare, rebind=True)
     _hook(sampler_mod, "sampling_cleanup", _wrap_end_pass, rebind=True)

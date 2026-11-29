@@ -279,8 +279,13 @@ def _safe_tag(s) -> bool:
 def _valid_shapes(shapes, arch: Arch = None) -> bool:
     if not isinstance(shapes, dict):
         return False
-    checks = [("sample", arch.latent_ndim if arch is not None else 4), ("encoder_hidden_states", 3)]
-    for opt_name, opt_dims in (("y", 2), ("rope", 6), ("rope_img", 6), ("rope_txt", 5)):
+    from . import dit_specs
+
+    spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
+    ctx_ndim = spec.context_ndim if spec is not None else 3
+    checks = [("sample", arch.latent_ndim if arch is not None else 4), ("encoder_hidden_states", ctx_ndim)]
+    extra_ranks = spec.extra_input_ranks if spec is not None else {"y": 2, "rope": 6, "rope_img": 6, "rope_txt": 5}
+    for opt_name, opt_dims in extra_ranks.items():
         if opt_name in shapes:
             checks.append((opt_name, opt_dims))
     for name, dims in checks:

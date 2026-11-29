@@ -75,31 +75,31 @@ class Profile:
         return f"{size}, batch {span(self.batch)}, {span(self.tokens)} tokens{' (fixed size)' if self.fixed_size else ''}"
 
     def engine_shapes(self, arch, module=None) -> dict:
-        # Cond+uncond make 2 rows per image (min stays 1 for CFG-1 samplers); MOSS-Image cond/uncond usually have
-        # distinct Qwen token lengths (opt=opt unbatched, max=2*hi when equal).
+        from . import dit_specs
+
+        # Cond+uncond make 2 rows per image (min stays 1 for CFG-1 samplers); LLM/joint-attn DiTs default opt=opt
+        # because cond/uncond often have distinct lengths or CFG=1, while max=2*hi covers batched CFG.
         lo, opt, hi = self.batch
         is_dit = getattr(arch, "is_dit", False)
         kind = getattr(arch, "kind", "unet")
-        batch = (lo, opt if kind == "moss_image" else 2 * opt, 2 * hi)
+        spec = dit_specs.spec_for(kind) if is_dit else None
+        opt_mult = spec.opt_batch_mult if spec is not None else 2
+        batch = (lo, opt_mult * opt, 2 * hi)
         down = getattr(arch, "downscale", 8)
+        ctx_extra = list(getattr(arch, "context_extra", ()))
         shapes = {
             "sample": [list(arch.latent_shape(b, h // down, w // down)) for b, h, w in zip(batch, self.height, self.width)],
             "timesteps": [[b] for b in batch],
-            "encoder_hidden_states": [[b, t if is_dit else context_length(t), arch.context_dim] for b, t in zip(batch, self.tokens)],
+            "encoder_hidden_states": [[b, t if is_dit else context_length(t), *ctx_extra, arch.context_dim] for b, t in zip(batch, self.tokens)],
         }
         if not is_dit:
             if arch.adm_channels:
                 shapes["y"] = [[b, arch.adm_channels] for b in batch]
             return shapes
-        rope_half = arch_mod.dit_head_dim(kind, module) // 2
-        if kind == "anima":
-            shapes["rope"] = [[1, h // 16, w // 16, 1, rope_half, 2] for h, w in zip(self.height, self.width)]
-            return shapes
-        if kind == "moss_image":
-            shapes["rope_img"] = [[1, h // 16, w // 16, 1, rope_half, 2] for h, w in zip(self.height, self.width)]
-            shapes["rope_txt"] = [[1, t, 1, rope_half, 2] for t in self.tokens]
-            return shapes
-        raise ValueError(f"Unsupported architecture kind {kind!r}")
+        if spec is None:
+            raise ValueError(f"Unsupported architecture kind {kind!r}")
+        shapes.update(spec.engine_extra_shapes(arch, self, module, batch))
+        return shapes
 
 
 def fit(shapes: dict, batch: int, height: int, width: int, context, *, allow_context_repeat: bool = True):
@@ -166,6 +166,19 @@ def _dit_presets(name: str, pw: int, ph: int, tokens: tuple) -> dict:
     }
 
 
+def _all_dit_presets():
+    from . import dit_specs
+
+    presets, defaults = {}, {}
+    for s in dit_specs.all_specs():
+        pw, ph = s.preset_portrait
+        presets[s.kind] = _dit_presets(s.preset_name, pw, ph, s.preset_tokens)
+        defaults[s.kind] = (f"512-1536 (every {s.preset_name} resolution)",)
+    return presets, defaults
+
+
+_DIT_PRESETS, _DIT_DEFAULTS = _all_dit_presets()
+
 PRESETS = {
     "xl": {
         "320-1536 (every SDXL resolution, and half sizes)": _p((320, 1024, 1536), (320, 1024, 1536)),
@@ -183,8 +196,7 @@ PRESETS = {
         "256-1536 (Hires. fix up to 2x of every SD 1.5 resolution)": _p((256, 1024, 1536), (256, 1024, 1536)),
         "256-768, batch 1-4": _p((256, 512, 768), (256, 512, 768), (1, 1, 4)),
     },
-    "anima": _dit_presets("Anima", 832, 1216, (1, 512, 1024)),
-    "moss_image": _dit_presets("MOSS-Image", 896, 1152, (1, 256, 1024)),
+    **_DIT_PRESETS,
 }
 # The size ranges start at half the smallest base size: Euler Dy, Euler SMEA Dy, Euler Negative Dy and their CFG++
 # versions call the UNet at half size in steps 0-3, and DPM++ 2S Ancestral CFG++ Intern in every step, and a call no
@@ -193,8 +205,7 @@ PRESETS = {
 DEFAULTS = {
     "xl": ("320-1536 (every SDXL resolution, and half sizes)", "320-3072 (Hires. fix up to 2x of every SDXL resolution)"),
     "sd": ("256-768 (every SD 1.5 resolution, and half sizes)", "256-1536 (Hires. fix up to 2x of every SD 1.5 resolution)"),
-    "anima": ("512-1536 (every Anima resolution)",),
-    "moss_image": ("512-1536 (every MOSS-Image resolution)",),
+    **_DIT_DEFAULTS,
 }
 
 

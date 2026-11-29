@@ -63,6 +63,8 @@ def _head_bytes(t: torch.Tensor, limit: int) -> torch.Tensor:
 
 
 def _fingerprint_head(t) -> torch.Tensor:
+    if t is None:
+        return torch.zeros(1, dtype=torch.uint8)
     qdata = getattr(t, "_qdata", None)
     if isinstance(qdata, torch.Tensor):
         parts = [_head_bytes(qdata, 16)]
@@ -78,7 +80,8 @@ def _fingerprint_head(t) -> torch.Tensor:
                     if isinstance(val, torch.Tensor):
                         parts.append(_head_bytes(val, 4))
         return torch.cat(parts) if len(parts) > 1 else parts[0]
-    return _head_bytes(t.data, 16)
+    raw = t.data if isinstance(t, torch.nn.Parameter) else t
+    return _head_bytes(raw, 16) if isinstance(raw, torch.Tensor) else torch.zeros(1, dtype=torch.uint8)
 
 
 class EffectiveWeights:
@@ -98,13 +101,14 @@ class EffectiveWeights:
         self.refresh()
         self.base_version = (_Same(self.module), self._fingerprint())
 
-    def refresh(self):  # reForge/Neo replaces the module's parameters when it loads or unloads it
+    def refresh(self, *, keep_act_scales: bool = False):  # reForge/Neo replaces the module's parameters when it loads or unloads it
         self.params = compat.module_params(self.module)
         self.backup = getattr(self.patcher, "backup", {}) or {}
         self.patches = getattr(self.patcher, "patches", {}) or {}
         self.wrappers = getattr(self.patcher, "weight_wrapper_patches", {}) or {}
         self._all_patches_sig = None
-        self._act_scales = {}
+        if not keep_act_scales:
+            self._act_scales = {}
         self._native_act_cache = {}
 
     def _patches_for(self, name: str):
@@ -162,16 +166,24 @@ class EffectiveWeights:
 
     _LORA_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
-    def needs_gpu(self, name: str) -> bool:
+    def _has_module_scale(self, base_name: str) -> bool:
+        if not base_name.endswith(".weight"):
+            return False
+        mod = self.weight_modules.get(base_name)
+        return mod is not None and isinstance(getattr(mod, "scale_weight", None), torch.Tensor)
+
+    def needs_gpu(self, name: str, target_dtype: torch.dtype = None) -> bool:
         if quant.is_act_scale_weight(name):
             return False
         if quant.is_weight_scale_weight(name):
             return True
         base_name = quant.base_weight_name(name)
-        if self._patches_for(base_name) or self.converters.get(base_name) is not None:
+        if self._patches_for(base_name) or self.converters.get(base_name) is not None or self._has_module_scale(base_name):
             return True
         raw = self.base(base_name)
-        return compat.is_quantized_weight(raw) or compat.is_plain_fp8_tensor(raw)
+        if compat.is_quantized_weight(raw) or compat.is_plain_fp8_tensor(raw):
+            return True
+        return target_dtype == torch.float16 and type(raw) is torch.Tensor and raw.dtype == torch.bfloat16
 
     def _native_act_scales(self, kind: str) -> dict:
         if kind not in (quant.FP8, quant.FP4):
@@ -189,22 +201,24 @@ class EffectiveWeights:
                 layer_fmt, raw_v, trt_v = found
                 raw_by_fmt.setdefault(layer_fmt, []).append(raw_v)
                 entries[base_name] = (layer_fmt, raw_v, trt_v)
-        # Reject uncalibrated formats that store 1.0 as a placeholder input_scale on every layer of that format.
-        bad_fmts = {fmt for fmt, vals in raw_by_fmt.items() if vals and all(v == 1.0 for v in vals)}
+        # Reject uncalibrated formats that store 1.0 as a placeholder input_scale on every layer of that format,
+        # and drop individual 1.0 placeholder entries on partially calibrated checkpoints (e.g. .comfy_quant).
+        bad_fmts = {fmt for fmt, vals in raw_by_fmt.items() if vals and all(abs(v - 1.0) <= 1e-6 for v in vals)}
         per_layer = {k: (raw_v, trt_v) for k, (fmt, raw_v, trt_v) in entries.items() if fmt not in bad_fmts}
         scales = {}
         if per_layer:
             # Share max(sibling_scales) across projections guaranteed to consume the same input activation
             # (e.g. self_attn.{q,k,v}, cross_attn.{k,v}, ffn_up/ffn_gate) so hybrid checkpoints keeping one
             # sibling in BF16 inherit calibrated scales and shared QDQ sites never clip any sibling.
-            # If any sibling in a group has a calibrated scale (raw_v != 1.0), drop default 1.0 placeholders in that group.
             groups = {}
             for base_name, pair in per_layer.items():
                 sibs = quant.shared_input_siblings(base_name)
                 groups.setdefault(sibs, []).append(pair)
             for sibs, pairs in groups.items():
-                calibrated = [trt_v for raw_v, trt_v in pairs if raw_v != 1.0]
-                val = max(calibrated) if calibrated else max(trt_v for _, trt_v in pairs)
+                calibrated = [trt_v for raw_v, trt_v in pairs if abs(raw_v - 1.0) > 1e-6]
+                if not calibrated:
+                    continue
+                val = max(calibrated)
                 for sib in sibs:
                     if self.has(sib):
                         scales[sib] = val
@@ -232,7 +246,7 @@ class EffectiveWeights:
     def fast_lora(self, name: str):
         # Standard LoRA (up @ down) can stage alongside base in pinned memory for in-place FP32 addmm_; unusual patches return None.
         base_name = quant.base_weight_name(name)
-        if self.converters.get(base_name) is not None:
+        if self.converters.get(base_name) is not None or self._has_module_scale(base_name):
             return None
         patches = self._patches_for(base_name)
         if not patches:
@@ -281,22 +295,31 @@ class EffectiveWeights:
             return out
         return weight if dtype == torch.float32 else weight.to(dtype)
 
-    def apply_on_gpu(self, name: str, gpu_base: torch.Tensor, dtype=torch.float16, gpu_lora: list = None) -> torch.Tensor:
+    def apply_on_gpu(self, name: str, gpu_base: torch.Tensor, dtype=torch.float16, gpu_lora: list = None, *, device=None) -> torch.Tensor:
         base_name = quant.base_weight_name(name)
         if gpu_lora is not None:
             return self.apply_fast_lora(gpu_base, gpu_lora, dtype)
         items = self.fast_lora(base_name)
         if items is not None:
-            dev = gpu_base.device
+            dev = gpu_base.device if device is None else device
             return self.apply_fast_lora(gpu_base, [(u.to(dev), d.to(dev), s) for u, d, s in items], dtype)
         conv = self.converters.get(base_name)
+        mod = self.weight_modules.get(base_name)
         patches = self._patches_for(base_name)
-        if conv is None and not patches and type(gpu_base) is torch.Tensor:
+        if conv is None and not self._has_module_scale(base_name) and not patches and type(gpu_base) is torch.Tensor:
             # Direct cast avoids an FP32 intermediate; copy=True prevents aliasing reusable staging buffers.
             return gpu_base.to(dtype, copy=True, memory_format=torch.contiguous_format)
-        weight = compat.dequantize_weight(gpu_base, conv)
+        weight = compat.dequantize_weight(gpu_base, conv, module=mod, device=device)
         if patches:
-            weight = compat.merge_weight(patches, weight, PREFIX + base_name)
+            full = PREFIX + base_name
+            has_mal = any(
+                isinstance(e, (tuple, list)) and len(e) >= 2 and isinstance(e[1], tuple) and len(e[1]) >= 1 and e[1][0] == "model_as_lora"
+                for e in patches
+            )
+            if has_mal:
+                weight = compat.merge_weight(patches, weight, full, original_weights={full: [(weight.clone(), None)]})
+            else:
+                weight = compat.merge_weight(patches, weight, full)
         return weight if weight.dtype == dtype else weight.to(dtype)
 
     def quantize_on_gpu(
@@ -308,6 +331,7 @@ class EffectiveWeights:
         gpu_lora: list = None,
         *,
         gscale_dtype: torch.dtype = None,
+        device=None,
     ) -> tuple:
         base_name = quant.base_weight_name(name)
         if gpu_lora is None and not self._patches_for(base_name) and not quant.is_transposed_weight(name):
@@ -317,7 +341,7 @@ class EffectiveWeights:
             if native is not None:
                 self.passthrough_count += 1
                 return native
-        w_fp32 = self.apply_on_gpu(name, gpu_base, torch.float32, gpu_lora=gpu_lora)
+        w_fp32 = self.apply_on_gpu(name, gpu_base, torch.float32, gpu_lora=gpu_lora, device=device)
         can_inplace = w_fp32 is not gpu_base and (
             type(gpu_base) is not torch.Tensor or w_fp32.untyped_storage().data_ptr() != gpu_base.untyped_storage().data_ptr()
         )
@@ -330,8 +354,9 @@ class EffectiveWeights:
             t = self.act_scale(name, dtype)
             return t if device is None else t.to(device)
         base = self.base(name)
-        if not self.needs_gpu(name):
+        if not self.needs_gpu(name, dtype):
             return base if device is None else base.to(device)
         # Two steps: one .to(device, float32) would convert on the CPU first.
-        weight = self.apply_on_gpu(name, base.to(common.device()), dtype)
+        dev = common.device()
+        weight = self.apply_on_gpu(name, compat.move_weight(base, dev), dtype, device=dev)
         return weight if device is None else weight.to(device)

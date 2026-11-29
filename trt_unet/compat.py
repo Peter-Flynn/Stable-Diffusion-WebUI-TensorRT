@@ -102,12 +102,19 @@ def unet_class():
     )
 
 
+def dit_class(kind: str):
+    from . import dit_specs
+
+    spec = dit_specs.spec_for(kind)
+    return _import_attr(spec.cls_path, default=None) if spec is not None else None
+
+
 def anima_class():
-    return _import_attr(("backend.nn.anima", "Anima"), default=None)
+    return dit_class("anima")
 
 
 def moss_class():
-    return _import_attr(("backend.nn.moss_image", "MOSSImage"), default=None)
+    return dit_class("moss_image")
 
 
 def _build_meta(cls, cfg: dict, device, dtype):
@@ -131,14 +138,26 @@ def fresh_unet(config: dict, device, dtype=torch.float16):
         return _build_meta(IntegratedUNet2DConditionModel, config, device, dtype)
 
 
+_FRESH_DIT_SKIP = frozenset({"image_model", "allow_fp16", "nunchaku"})
+
+
 def fresh_dit(kind: str, config: dict, device, dtype=torch.bfloat16):
-    cfg = {k: v for k, v in config.items() if k != "image_model"}
-    cls = {"anima": anima_class, "moss_image": moss_class}.get(kind)
-    if cls is None:
-        raise ValueError(f"Unsupported DiT kind {kind!r}")
-    model_cls = cls()
+    import inspect
+
+    model_cls = dit_class(kind)
     if model_cls is None:
+        from . import dit_specs
+
+        if dit_specs.spec_for(kind) is None:
+            raise ValueError(f"Unsupported DiT kind {kind!r}")
         raise RuntimeError(f"Could not import Forge Neo's {kind} model class")
+    cfg = {k: v for k, v in config.items() if k not in _FRESH_DIT_SKIP}
+    try:
+        params = inspect.signature(model_cls.__init__).parameters
+        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            cfg = {k: v for k, v in cfg.items() if k in params}
+    except (TypeError, ValueError):
+        pass
     return _build_meta(model_cls, cfg, device, dtype)
 
 
@@ -164,10 +183,11 @@ def patch_attention(fn):
     except ImportError:
         import backend.attention as attention
         import backend.nn.unet as neo_unet
+        from . import dit_specs
 
         # Forge Neo modules bind `from backend.attention import attention_function` at import time, so patch each.
         swaps = [(attention, "attention_function", fn), (neo_unet, "attention_function", fn)]
-        for mod_name in ("backend.nn.anima", "backend.nn.moss_image"):
+        for mod_name in dict.fromkeys(s.cls_path[0] for s in dit_specs.all_specs()):
             mod = sys.modules.get(mod_name)
             if mod is None:
                 with contextlib.suppress(ImportError):
@@ -235,7 +255,8 @@ def vae_nonlinearity_module():
 
 
 def vae_attention(fsm, encoding: bool = False):
-    attn = (fsm.encoder if encoding else fsm.decoder).mid.attn_1
+    sub = getattr(fsm, "encoder" if encoding else "decoder", None)
+    attn = getattr(getattr(sub, "mid", None), "attn_1", None)
     fn = getattr(attn, "optimized_attention", None)
     if callable(fn):
         return fn
@@ -265,12 +286,52 @@ def _call_opt(obj, attr: str, x: torch.Tensor) -> torch.Tensor:
     return fn(x) if callable(fn) else x
 
 
+def _is_flux2_fsm(fsm) -> bool:
+    bn = getattr(fsm, "bn", None)
+    return (
+        fsm is not None
+        and type(fsm).__name__ == "AutoencoderKLFlux2"
+        and isinstance(bn, torch.nn.BatchNorm2d)
+        and list(getattr(fsm, "ps", ()) or ()) == [2, 2]
+        and bn.running_mean is not None
+        and bn.running_var is not None
+    )
+
+
 def vae_to_latent(vae, samples: torch.Tensor) -> torch.Tensor:
-    return _call_opt(vae, "_to_vae_latent", samples)
+    z = _call_opt(vae, "_to_vae_latent", samples)
+    fsm = getattr(vae, "first_stage_model", None)
+    if _is_flux2_fsm(fsm) and z.ndim == 4:
+        z = fsm.preprocess_decode(z)
+        mean = fsm.bn.running_mean
+        if z.shape[1] == mean.shape[0] and z.shape[1] % 4 == 0:
+            eps = float(getattr(fsm, "bn_eps", 1e-4))
+            m = mean.to(device=z.device, dtype=z.dtype).view(1, -1, 1, 1)
+            s = torch.sqrt(fsm.bn.running_var.to(device=z.device, dtype=z.dtype).view(1, -1, 1, 1) + eps)
+            z = torch.addcmul(m, z, s)
+            b, c4, h, w = z.shape
+            z = z.reshape(b, c4 // 4, 2, 2, h, w).permute(0, 1, 4, 2, 5, 3).reshape(b, c4 // 4, h * 2, w * 2)
+    return z
 
 
 def vae_from_latent(vae, latents: torch.Tensor) -> torch.Tensor:
-    return _call_opt(vae, "_from_vae_latent", latents)
+    z = _call_opt(vae, "_from_vae_latent", latents)
+    fsm = getattr(vae, "first_stage_model", None)
+    if _is_flux2_fsm(fsm) and z.ndim == 4 and z.shape[2] % 2 == 0 and z.shape[3] % 2 == 0:
+        b, c, h, w = z.shape
+        z = z.reshape(b, c, h // 2, 2, w // 2, 2).permute(0, 1, 3, 5, 2, 4).reshape(b, c * 4, h // 2, w // 2)
+        mean = fsm.bn.running_mean.to(device=z.device, dtype=z.dtype)
+        var = fsm.bn.running_var.to(device=z.device, dtype=z.dtype)
+        z = torch.nn.functional.batch_norm(
+            z,
+            mean,
+            var,
+            training=False,
+            momentum=float(getattr(fsm, "bn_momentum", 0.1)),
+            eps=float(getattr(fsm, "bn_eps", 1e-4)),
+        )
+        z = fsm.postprocess_encode(z)
+    return z
 
 
 def vae_crop_pixels(vae, pixels: torch.Tensor) -> torch.Tensor:
@@ -286,10 +347,12 @@ def pin_shared_memory(mm_mod) -> bool:
     return bool(getattr(mm_mod, "PIN_SHARED_MEMORY", False)) or getattr(mm_mod, "MAX_PINNED_MEMORY", 0) > 0
 
 
-def merge_weight(patches, weight: torch.Tensor, key: str) -> torch.Tensor:
+def merge_weight(patches, weight: torch.Tensor, key: str, original_weights=None) -> torch.Tensor:
     try:
         from ldm_patched.modules.lora import calculate_weight
 
+        if original_weights is not None:
+            return calculate_weight(patches, weight, key, original_weights=original_weights)
         return calculate_weight(patches, weight, key)
     except ImportError:
         from backend.patcher.lora import merge_lora_to_weight
@@ -305,24 +368,133 @@ _lora_control_cls = None
 _lora_control_scan = None
 
 
-def has_scheduled_lora() -> bool:
-    global _lora_control_cls, _lora_control_scan
-    if _lora_control_cls is None:
+def _lora_control_mapping() -> dict:
+    if _lora_control_cls is not None:
+        mapping = getattr(_lora_control_cls, "mapping", None)
+        return mapping if isinstance(mapping, dict) else {}
+    merged = {}
+    try:
+        from modules import script_callbacks
+
+        cbs = (getattr(script_callbacks, "callback_map", None) or {}).get("callbacks_cfg_denoiser") or ()
+        for cb in cbs:
+            owner = getattr(getattr(cb, "callback", None), "__self__", None)
+            if isinstance(owner, type) and owner.__name__ == "LoRAControl":
+                m = getattr(owner, "mapping", None)
+                if isinstance(m, dict) and m:
+                    merged.update(m)
+    except Exception:
+        pass
+    if not merged:
         try:
             from modules import scripts
 
-            data = getattr(scripts, "scripts_data", None)
-            sig = (id(data), len(data)) if data is not None else None
-            if data is not None and sig != _lora_control_scan:
-                for item in data:
-                    cls = getattr(item, "script_class", None)
-                    if cls is not None and cls.__name__ == "LoRAControl" and hasattr(cls, "mapping"):
-                        _lora_control_cls = cls
-                        break
-                _lora_control_scan = sig
+            for item in getattr(scripts, "scripts_data", None) or ():
+                cand = getattr(item, "script_class", None)
+                if cand is not None and cand.__name__ == "LoRAControl":
+                    m = getattr(cand, "mapping", None)
+                    if isinstance(m, dict) and m:
+                        merged.update(m)
         except Exception:
             pass
-    return bool(getattr(_lora_control_cls, "mapping", None)) if _lora_control_cls is not None else False
+    return merged
+
+
+def _eval_lora_schedule(schedule, t: float):
+    if not schedule:
+        return None
+    if schedule[-1][1] <= t:
+        return float(schedule[-1][0])
+    for i in range(len(schedule) - 1):
+        w1, t1 = schedule[i]
+        w2, t2 = schedule[i + 1]
+        if t1 <= t < t2:
+            if t2 == t1:
+                return float(w2)
+            return float(w1 + (w2 - w1) * ((t - t1) / (t2 - t1)))
+    return None
+
+
+def scheduled_lora_matches(patcher=None) -> dict:
+    mapping = _lora_control_mapping()
+    if not mapping:
+        return {}
+    if patcher is None:
+        return dict(mapping)
+    names = {
+        getattr(w, "name", None)
+        for k, v in (getattr(patcher, "weight_wrapper_patches", None) or {}).items()
+        if k.startswith("diffusion_model.") and v
+        for w in v
+        if is_online_lora_patch(w)
+    }
+    return {n: sched for n, sched in mapping.items() if n in names}
+
+
+def scheduled_lora_transitions(patcher, steps: int = None) -> tuple:
+    matches = scheduled_lora_matches(patcher)
+    if not matches:
+        return False, 0
+    names = sorted(matches)
+    if steps is None or steps <= 0:
+        for sched in matches.values():
+            for i in range(len(sched) - 1):
+                w1, t1 = sched[i]
+                w2, t2 = sched[i + 1]
+                if abs(float(w2) - float(w1)) > 1e-6 and (float(t2) - float(t1)) >= 0.05:
+                    return True, 999
+        eval_steps = 20
+    else:
+        eval_steps = int(steps)
+    prev = None
+    transitions = 0
+    for s in range(eval_steps):
+        t = s / float(eval_steps)
+        cur = tuple(_eval_lora_schedule(matches[n], t) for n in names)
+        if prev is not None and any(a is not None and b is not None and abs(a - b) > 1e-6 for a, b in zip(prev, cur)):
+            transitions += 1
+        prev = tuple(c if c is not None else (p if prev is not None else None) for c, p in zip(cur, prev or (None,) * len(cur)))
+    return True, transitions
+
+
+def scheduled_lora_handles(patcher) -> list:
+    matches = scheduled_lora_matches(patcher)
+    if not matches:
+        return []
+    handles, seen = [], set()
+    for k, ws in (getattr(patcher, "weight_wrapper_patches", None) or {}).items():
+        if not k.startswith("diffusion_model.") or not ws:
+            continue
+        for w in ws:
+            if is_online_lora_patch(w) and getattr(w, "name", None) in matches and w.patch:
+                entry = w.patch[0]
+                if isinstance(entry, (list, tuple)) and len(entry) >= 1 and id(entry) not in seen:
+                    seen.add(id(entry))
+                    handles.append(entry)
+    return handles
+
+
+def apply_scheduled_lora_step0(patcher, t: float = 0.0) -> bool:
+    matches = scheduled_lora_matches(patcher)
+    if not matches:
+        return False
+    w0_by_name = {n: _eval_lora_schedule(sched, t) for n, sched in matches.items()}
+    changed = False
+    for k, ws in (getattr(patcher, "weight_wrapper_patches", None) or {}).items():
+        if not k.startswith("diffusion_model.") or not ws:
+            continue
+        for w in ws:
+            name = getattr(w, "name", None)
+            if is_online_lora_patch(w) and name in w0_by_name and w0_by_name[name] is not None and w.patch:
+                entry = w.patch[0]
+                if isinstance(entry, list) and len(entry) >= 1 and entry[0] != w0_by_name[name]:
+                    entry[0] = w0_by_name[name]
+                    changed = True
+    return changed
+
+
+def has_scheduled_lora(patcher=None) -> bool:
+    return bool(scheduled_lora_matches(patcher))
 
 
 _FP8_E4M3 = getattr(torch, "float8_e4m3fn", None)
@@ -335,16 +507,56 @@ def is_plain_fp8_tensor(t) -> bool:
     return bool(_PLAIN_FP8_DTYPES) and type(t) is torch.Tensor and t.dtype in _PLAIN_FP8_DTYPES
 
 
+def _is_bnb_4bit(t) -> bool:
+    return type(t).__name__ == "Params4bit" and getattr(t, "quant_state", None) is not None
+
+
+def _is_bnb_int8(t) -> bool:
+    return type(t).__name__ == "Int8Params" and getattr(t, "dtype", None) == torch.int8
+
+
+def _is_ggml_tensor(t) -> bool:
+    return type(t).__name__ == "GGMLTensor" and hasattr(t, "tensor_type") and hasattr(t, "tensor_shape")
+
+
+def _is_unknown_gguf(t) -> bool:
+    if not hasattr(t, "gguf_cls") or t.gguf_cls is not None:
+        return False
+    qname = getattr(getattr(t, "tensor_type", None), "name", None)
+    return qname is not None and qname not in ("F32", "F16", "BF16")
+
+
 def is_quantized_weight(t) -> bool:
     if type(t) in (torch.Tensor, torch.nn.Parameter):
         return False
     if hasattr(t, "gguf_cls"):
-        return t.gguf_cls is not None
+        return t.gguf_cls is not None or _is_unknown_gguf(t)
+    if _is_bnb_4bit(t) or _is_bnb_int8(t) or _is_ggml_tensor(t):
+        return True
     if hasattr(t, "_qdata") and callable(getattr(t, "dequantize", None)):
         return True
     return bool(getattr(t, "is_quantized", False)) or (
         type(t).__name__ == "QuantizedTensor" and callable(getattr(t, "dequantize", None))
     )
+
+
+def logical_shape(t) -> tuple:
+    if _is_bnb_4bit(t):
+        qs_shape = getattr(t.quant_state, "shape", None)
+        if qs_shape is not None:
+            return tuple(int(d) for d in qs_shape)
+    if _is_ggml_tensor(t):
+        ts = getattr(t, "tensor_shape", None)
+        if ts is not None:
+            return tuple(int(d) for d in ts)
+    return tuple(getattr(t, "shape", ()))
+
+
+def move_weight(t, dev):
+    # Preserve Parameter subclasses (Params4bit / Int8Params) whose .to() can drop quant metadata; dequantize_weight moves them.
+    if _is_bnb_4bit(t) or _is_bnb_int8(t):
+        return t
+    return t.to(dev)
 
 
 def param_tensor_attrs(params, *, plain_only: bool = False):
@@ -504,7 +716,7 @@ class WeightStager:
         """Returns `(slot, gpu_base, gpu_lora)` when `dual_gpu=True`, or `gpu_base` when `dual_gpu=False`."""
         plan = staging_plan(base)
         if plan is None:
-            return (None, None, None) if self.dual else base.to(self.dev)
+            return (None, None, None) if self.dual else move_weight(base, self.dev)
         base_parts, rebuild_base = plan
         n_base = len(base_parts)
         tensors = list(base_parts)
@@ -589,7 +801,49 @@ class WeightStager:
         self.buf_nb = self.pin_nb = 0
 
 
-def dequantize_weight(t, converter=None) -> torch.Tensor:
+def _fp8_scale_compatible(scale, shape) -> bool:
+    if scale is None:
+        return True
+    if not isinstance(scale, torch.Tensor):
+        return False
+    if scale.numel() == 1:
+        return True
+    return len(shape) == 2 and tuple(scale.shape) in ((int(shape[0]),), (int(shape[0]), 1))
+
+
+def _fp8_incompat_format(scale) -> tuple:
+    if isinstance(scale, torch.Tensor) and scale.ndim == 2 and scale.shape[1] > 1:
+        return "fp8_blockwise", "FP8 (blockwise)"
+    return "other:fp8_scale", "FP8"
+
+
+def _dequant_fp8_tensor(qdata: torch.Tensor, scale) -> torch.Tensor:
+    out = qdata.to(torch.float32, copy=True)
+    if scale is None:
+        return out
+    if not isinstance(scale, torch.Tensor):
+        raise ValueError(f"Unsupported FP8 scale type {type(scale).__name__}")
+    s = scale.to(device=qdata.device, dtype=torch.float32)
+    if s.ndim == 0 or s.numel() == 1:
+        return out.mul_(s.reshape(()))
+    if s.ndim == 1 and qdata.ndim >= 2 and s.shape[0] == qdata.shape[0]:
+        return out.mul_(s.reshape((-1,) + (1,) * (qdata.ndim - 1)))
+    if s.ndim == qdata.ndim and all(a == b or b == 1 for a, b in zip(qdata.shape, s.shape)):
+        return out.mul_(s)
+    if (
+        s.ndim == 2
+        and qdata.ndim == 2
+        and s.shape[0] > 0
+        and s.shape[1] > 0
+        and qdata.shape[0] % s.shape[0] == 0
+        and qdata.shape[1] % s.shape[1] == 0
+    ):
+        bh, bw = qdata.shape[0] // s.shape[0], qdata.shape[1] // s.shape[1]
+        return (out.reshape(s.shape[0], bh, s.shape[1], bw) * s[:, None, :, None]).reshape(qdata.shape).contiguous()
+    raise ValueError(f"Unsupported FP8 scale shape {tuple(s.shape)} for weight {tuple(qdata.shape)}")
+
+
+def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tensor:
     gguf_cls = getattr(t, "gguf_cls", None)
     if gguf_cls is not None:
         from backend.operations_gguf import dequantize_tensor
@@ -599,10 +853,79 @@ def dequantize_weight(t, converter=None) -> torch.Tensor:
                 t = t.copy_with_data(t.data.clone())
             gguf_cls.bake(t)
         return dequantize_tensor(t).to(torch.float32, copy=True)
+    if _is_unknown_gguf(t):
+        qname = getattr(getattr(t, "tensor_type", None), "name", "unknown")
+        raise RuntimeError(f"Unsupported GGUF quantization format {qname}")
+    if _is_ggml_tensor(t):
+        qname = getattr(getattr(t, "tensor_type", None), "name", "GGML")
+        raise RuntimeError(f"Unsupported external GGMLTensor format {qname}")
+    if _is_bnb_4bit(t):
+        try:
+            import bitsandbytes.functional as bnb_f
+        except ImportError as e:
+            raise RuntimeError("bitsandbytes is required to dequantize 4-bit weights") from e
+        dev = torch.device(device) if device is not None else t.data.device
+        raw = t.data if t.data.device == dev else t.data.to(dev)
+        qs = copy.deepcopy(t.quant_state)
+        if callable(getattr(qs, "to", None)):
+            moved = qs.to(dev)
+            if moved is not None:
+                qs = moved
+        else:
+            for attr in ("absmax", "code", "offset"):
+                v = getattr(qs, attr, None)
+                if isinstance(v, torch.Tensor) and v.device != dev:
+                    setattr(qs, attr, v.to(dev))
+            s2 = getattr(qs, "state2", None)
+            if s2 is not None:
+                for attr in ("absmax", "code"):
+                    v = getattr(s2, attr, None)
+                    if isinstance(v, torch.Tensor) and v.device != dev:
+                        setattr(s2, attr, v.to(dev))
+        return bnb_f.dequantize_4bit(raw, qs).to(torch.float32, copy=True)
+    if _is_bnb_int8(t):
+        scb = getattr(t, "SCB", None)
+        if not isinstance(scb, torch.Tensor) and module is not None:
+            scb = getattr(getattr(module, "state", None), "SCB", None)
+        if not isinstance(scb, torch.Tensor):
+            raise RuntimeError("bitsandbytes Int8Params is missing SCB scale tensor")
+        dev = torch.device(device) if device is not None else t.data.device
+        raw = t.data if t.data.device == dev else t.data.to(dev)
+        s = scb.to(device=dev, dtype=torch.float32)
+        if s.ndim == 1 and raw.ndim >= 2 and s.shape[0] == raw.shape[0]:
+            s = s.reshape((-1,) + (1,) * (raw.ndim - 1))
+        return (raw.to(torch.float32) * (s / 127.0)).contiguous()
     if is_quantized_weight(t):
-        # Ensure all extra layout parameter tensors live on the same device as _qdata before dequantizing.
         qdata = getattr(t, "_qdata", None)
+        layout = getattr(t, "_layout_cls", None)
         params = getattr(t, "_params", None)
+        if isinstance(qdata, torch.Tensor) and layout is not None and params is not None:
+            layout_s = _layout_name(layout)
+            if layout_s in ("TensorCoreFP8E4M3Layout", "TensorCoreFP8Layout", "TensorCoreFP8E5M2Layout") and not getattr(params, "transposed", False):
+                dev = torch.device(device) if device is not None else qdata.device
+                q = qdata if qdata.device == dev else qdata.to(dev)
+                orig = tuple(getattr(params, "orig_shape", ()) or ())
+                scale = getattr(params, "scale", None)
+                if len(orig) == q.ndim and all(0 < o <= s for o, s in zip(orig, q.shape)) and tuple(q.shape) != orig:
+                    slices = tuple(slice(0, int(o)) for o in orig)
+                    scale_matches_orig = (
+                        scale is None
+                        or not isinstance(scale, torch.Tensor)
+                        or scale.numel() == 1
+                        or (scale.ndim == 1 and scale.shape[0] == orig[0])
+                        or (scale.ndim == len(orig) and all(a == b or b == 1 for a, b in zip(orig, scale.shape)))
+                    )
+                    if scale_matches_orig:
+                        try:
+                            return _dequant_fp8_tensor(q[slices], scale)
+                        except ValueError:
+                            return _dequant_fp8_tensor(q, scale)[slices].contiguous()
+                    try:
+                        return _dequant_fp8_tensor(q, scale)[slices].contiguous()
+                    except ValueError:
+                        return _dequant_fp8_tensor(q[slices], scale)
+                return _dequant_fp8_tensor(q, scale)
+        # Ensure all extra layout parameter tensors live on the same device as _qdata before dequantizing.
         if isinstance(qdata, torch.Tensor) and params is not None:
             qdev = qdata.device
             p_tensors = param_tensor_attrs(params)
@@ -615,6 +938,12 @@ def dequantize_weight(t, converter=None) -> torch.Tensor:
         out = converter(t, inplace=True) if converter is not None else t.dequantize()
         return out.to(torch.float32, copy=True)
     raw = t.data if isinstance(t, torch.nn.Parameter) else t
+    if device is not None and isinstance(raw, torch.Tensor) and raw.device != torch.device(device):
+        raw = raw.to(device)
+    if is_plain_fp8_tensor(raw) and module is not None:
+        sw = getattr(module, "scale_weight", None)
+        if isinstance(sw, torch.Tensor):
+            return _dequant_fp8_tensor(raw, sw)
     weight = raw.to(torch.float32, copy=True)
     return converter(weight, inplace=True) if converter is not None else weight
 
@@ -629,7 +958,12 @@ def _gguf_name(t, gguf_cls, default: str = "") -> str:
 
 
 def _is_custom_fp8(module) -> bool:
-    return module is not None and callable(getattr(module, "convert_weight", None)) and not hasattr(module, "scale_weight")
+    return (
+        module is not None
+        and callable(getattr(module, "convert_weight", None))
+        and not hasattr(module, "scale_weight")
+        and not hasattr(module, "quant_format")
+    )
 
 
 def min_scale_for(dtype: torch.dtype) -> float:
@@ -662,9 +996,24 @@ def layer_quant_format(weight, module=None) -> tuple:
         if qname == "NVFP4":
             return "fp4", "GGUF NVFP4"
         return (None, None) if qname == "BF16" else (f"gguf:{qname}", f"GGUF {qname}")
+    if _is_unknown_gguf(weight):
+        qname = getattr(getattr(weight, "tensor_type", None), "name", "GGUF")
+        return f"gguf:{qname}", f"GGUF {qname}"
+    if _is_ggml_tensor(weight):
+        qname = getattr(getattr(weight, "tensor_type", None), "name", None)
+        return (f"gguf:{qname}", f"GGUF {qname}") if qname else ("gguf:GGML", "GGUF")
+    if _is_bnb_4bit(weight):
+        return "bnb_nf4", "bitsandbytes 4-bit"
+    if _is_bnb_int8(weight):
+        return "bnb_int8", "bitsandbytes INT8"
     qdata, layout = getattr(weight, "_qdata", None), getattr(weight, "_layout_cls", None)
     if isinstance(qdata, torch.Tensor) and layout is not None:
         layout_s = _layout_name(layout)
+        if layout_s in ("TensorCoreFP8E4M3Layout", "TensorCoreFP8Layout"):
+            params = getattr(weight, "_params", None)
+            scale = getattr(params, "scale", None)
+            shape = tuple(getattr(params, "orig_shape", ()) or qdata.shape)
+            return ("fp8", "FP8") if _fp8_scale_compatible(scale, shape) else _fp8_incompat_format(scale)
         if layout_s in _LAYOUT_FORMATS:
             return _LAYOUT_FORMATS[layout_s]
         if layout_s == "TensorWiseINT8Layout":
@@ -676,7 +1025,10 @@ def layer_quant_format(weight, module=None) -> tuple:
     raw = weight.data if isinstance(weight, torch.nn.Parameter) else weight
     if isinstance(raw, torch.Tensor):
         if _FP8_E4M3 is not None and raw.dtype == _FP8_E4M3:
-            return ("other:fp8_custom", "FP8") if _is_custom_fp8(module) else ("fp8", "FP8")
+            if _is_custom_fp8(module):
+                return "other:fp8_custom", "FP8"
+            sw = getattr(module, "scale_weight", None) if module is not None else None
+            return ("fp8", "FP8") if _fp8_scale_compatible(sw, raw.shape) else _fp8_incompat_format(sw)
         if _FP8_E5M2 is not None and raw.dtype == _FP8_E5M2:
             return "fp8_e5m2", "FP8 E5M2"
     return None, None

@@ -234,6 +234,15 @@ class DiTSchedule:
         self._step_skip.clear()
         self._disable_cfg(no_skip=True)
 
+    def reset_weights(self):
+        self.branches.clear()
+        self._cfg.release()
+        self._step_skip.clear()
+        self._tag_counts.clear()
+        self._moved.clear()
+        self._readback.clear()
+        self._prev_u = self._step_u = None
+
     def _group_key(self, bkey: tuple) -> tuple:
         return (bkey[3], bkey[5]) if self._asymmetric_cfg else _skey_of(bkey)
 
@@ -502,8 +511,8 @@ class DiTSchedule:
         self._step_u = u_now
         spatial = tuple(x.shape[1:])
         tags = list(cond_or_uncond) if cond_or_uncond else [0]
-        if not tags or b % len(tags) != 0:
-            tags = [0]
+        if cond_or_uncond and (not tags or b % len(tags) != 0):
+            return {"mode": "full", "groups": [], "u": u_now, "skey": None}
         n_groups = len(tags)
         chunk = b // n_groups
 

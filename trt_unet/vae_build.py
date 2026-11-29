@@ -8,12 +8,12 @@ import time
 
 import torch
 
-from . import common, compat, store, strips
+from . import common, compat, store, strips, wan_vae
 from .common import logger
 from .vae import (
     ENCODE_POST, ENCODE_PRE, ENCODE_STRIP, ENCODER, EXPONENT, POST, PRE, RETRY_SHARES, Record, config, digest, dtype_name,
     encoder_config, excess, folder, is_decoder_weight, is_encoder_weight, loaded_vae, parts_missing, path_prefix,
-    records_matching, remove_record, scaled, shapes_for, unsupported, vram_budget, wanted, weight_bytes, why_smaller,
+    records_matching, remove_record, scaled, shapes_for, unsupported, vram_budget, wan_has_strips, wanted, weight_bytes, why_smaller,
 )
 
 
@@ -90,24 +90,31 @@ _LARGER = {0: "batch", 2: "image_height", 3: "image_width"}
 def export_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn: bool = False, scale_exponent: int = 0, encoding: bool = False) -> dict:
     from . import export
 
+    is_wan = wan_vae.is_wan_vae(vae)
     if encoding:
-        cfg = encoder_config(vae)
+        cfg = encoder_config(vae, ignore_circular=True)
+        pre_cls, post_cls = (wan_vae.Wan2DEncodePre, wan_vae.Wan2DEncodePost) if is_wan else (_EncodePre, _EncodePost)
         halves = {
-            ENCODE_PRE: (_EncodePre, ["image"], ["x", "q", "k", "v"], {"image": _LARGER, **{n: _AXES for n in ("x", "q", "k", "v")}}),
-            ENCODE_POST: (_EncodePost, ["x", "attention"], ["moments"], {n: _AXES for n in ("x", "attention", "moments")}),
+            ENCODE_PRE: (pre_cls, ["image"], ["x", "q", "k", "v"], {"image": _LARGER, **{n: _AXES for n in ("x", "q", "k", "v")}}),
+            ENCODE_POST: (post_cls, ["x", "attention"], ["moments"], {n: _AXES for n in ("x", "attention", "moments")}),
         }
         first = torch.randn(1, cfg["in_channels"], 128, 128, dtype=dtype, device=device)
         pred = is_encoder_weight
     else:
-        cfg = config(vae)
+        cfg = config(vae, ignore_circular=True)
+        pre_cls, post_cls = (wan_vae.Wan2DPre, wan_vae.Wan2DPost) if is_wan else (_Pre, _Post)
         halves = {
-            PRE: (_Pre, ["latent"], ["x", "q", "k", "v"], {n: _AXES for n in ("latent", "x", "q", "k", "v")}),
-            POST: (_Post, ["x", "attention"], ["image"], {"x": _AXES, "attention": _AXES, "image": _LARGER}),
+            PRE: (pre_cls, ["latent"], ["x", "q", "k", "v"], {n: _AXES for n in ("latent", "x", "q", "k", "v")}),
+            POST: (post_cls, ["x", "attention"], ["image"], {"x": _AXES, "attention": _AXES, "image": _LARGER}),
         }
         first = torch.randn(1, cfg["latent_channels"], 32, 32, dtype=dtype, device=device)
         pred = is_decoder_weight
-    module = compat.fresh_vae(cfg, device, dtype, encoding=encoding)
-    loaded = {k: list(v.shape) for k, v in vae.first_stage_model.state_dict(keep_vars=True).items() if pred(k)}
+    if is_wan:
+        module = wan_vae.fresh_module(cfg, device, dtype, encoding=encoding, scale_exponent=scale_exponent)
+        loaded = wan_vae.canonical_shapes(vae.first_stage_model, encoding=encoding)
+    else:
+        module = compat.fresh_vae(cfg, device, dtype, encoding=encoding)
+        loaded = {k: list(v.shape) for k, v in vae.first_stage_model.state_dict(keep_vars=True).items() if pred(k)}
     export._randomize(module, device)
     (one, two), parts = list(halves), {part: spec[0](module) for part, spec in halves.items()}
     x = parts[one](first)[0]
@@ -116,7 +123,7 @@ def export_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn: bool =
     result = {}
     orig_gn, orig_silu = torch.nn.functional.group_norm, torch.nn.functional.silu
     ldm_m = orig_nl = None
-    if scale_exponent > 0:
+    if not is_wan and scale_exponent > 0:
         scale = 2.0 ** -scale_exponent
         scale2 = scale * scale
         torch.nn.functional.group_norm = lambda inp, ng, w=None, b=None, eps=1e-5: export._fp32_group_norm(inp, ng, w, b, eps * scale2)
@@ -125,7 +132,7 @@ def export_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn: bool =
         if _ldm_m is not None:
             ldm_m, orig_nl = _ldm_m, _ldm_m.nonlinearity
             _ldm_m.nonlinearity = lambda inp: orig_silu(inp, inplace=False) * scale
-    elif fp32_gn:
+    elif not is_wan and fp32_gn:
         torch.nn.functional.group_norm = export._fp32_group_norm
     try:
         with export.fast_weightless_export(), export.quiet_warnings(seen):
@@ -148,7 +155,7 @@ def export_encoder_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn
 def export_strips(vae, work: str, dtype, device, names, encoding: bool = False, seen: set = None) -> dict:
     from . import export
 
-    cfg = encoder_config(vae) if encoding else config(vae)
+    cfg = encoder_config(vae, ignore_circular=True) if encoding else config(vae, ignore_circular=True)
     module = compat.fresh_vae(cfg, device, dtype, encoding=encoding)
     prefix, key = (ENCODE_STRIP, ENCODE_STRIP) if encoding else ("strip-", "")
     export._randomize(module, device)
@@ -189,8 +196,9 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
         device = common.device()
         enc_kinds = [ENCODE_STRIP + k for k in enc_wanted["strips"]] if enc_wanted else []
         everything = [PRE, POST] + (list(ENCODER) if enc_wanted else []) + enc_kinds + list(strip_wanted)
-        old = next(iter(records_matching(arch.id, vae, dtype)), None)
-        shapes, post_asked = {PRE: asked[PRE], POST: asked[POST]}, asked[POST]
+        old = next(iter(records_matching(arch.id, vae, dtype, ignore_circular=True)), None)
+        is_wan = wan_vae.is_wan_vae(vae)
+        shapes, pre_asked, post_asked = {PRE: asked[PRE], POST: asked[POST]}, asked[PRE], asked[POST]
         if old is not None:
             todo = parts_missing(old, asked, strip_wanted, enc_wanted)
             if old.meta.get("strips_error"):
@@ -200,7 +208,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
             if enc_wanted and (old.encoder or {}).get("strips_error"):
                 todo += [k for k in enc_kinds if k[len(ENCODE_STRIP):] not in old.encoder_strips and k not in todo]
             if PRE not in todo:
-                shapes[PRE] = old.meta["shapes"][PRE]
+                shapes[PRE], pre_asked = old.meta["shapes"][PRE], old.meta["asked"][PRE]
             if POST not in todo:
                 shapes[POST], post_asked = old.meta["shapes"][POST], old.meta["asked"][POST]
         else:
@@ -222,9 +230,11 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                 )
 
         if POST in todo:
-            log_capped(False, cfg, asked[POST]["x"][2], bool(strip_wanted))
+            wan_dec_strips = is_wan and wan_has_strips(cfg, asked[POST]["x"], asked[PRE]["latent"], encoding=False) and asked[POST]["x"][2][3] >= asked[PRE]["latent"][2][3]
+            log_capped(False, cfg, asked[POST]["x"][2], bool(strip_wanted) or wan_dec_strips)
         if ENCODE_PRE in todo:
-            log_capped(True, enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"][2], bool(enc_wanted["strips"]))
+            wan_enc_strips = is_wan and wan_has_strips(enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"], enc_wanted["shapes"][ENCODE_POST]["x"], encoding=True) and enc_wanted["shapes"][ENCODE_PRE]["image"][2][3] >= enc_wanted["shapes"][ENCODE_POST]["x"][2][3] * 8
+            log_capped(True, enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"][2], bool(enc_wanted["strips"]) or wan_enc_strips)
         if old is not None and sorted(todo) != sorted(everything):
             logger.info(f"{len(everything) - len(todo)} of the {len(everything)} VAE engines already cover these sizes; building the rest.")
         check_cancel()
@@ -349,9 +359,22 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
             [p for p in (POST, PRE) if p in todo],  # post first: it may need a retry at a smaller size
             shapes,
             POST,
-            lambda share: {**shapes, POST: shapes_for(profiles, cfg, dtype, vram, share)[POST]},
+            lambda share: shapes_for(profiles, cfg, dtype, vram, share) if PRE in todo else {**shapes, POST: shapes_for(profiles, cfg, dtype, vram, share)[POST]},
             "decoder",
         )
+        if not dec_error and POST in todo and PRE not in todo:
+            pre_s, post_s = shapes[PRE]["latent"], shapes[POST]["x"]
+            if max(pre_s[0][3], post_s[0][3]) > min(pre_s[2][3], post_s[2][3]) or max(pre_s[0][2], post_s[0][2]) > min(pre_s[2][2], post_s[2][2]):
+                # Incremental POST retry shrank below kept PRE's lower bound: rebuild PRE with clamped min/opt so they overlap.
+                lo_h, lo_w = min(pre_s[0][2], post_s[2][2]), min(pre_s[0][3], post_s[2][3])
+                hi_h, hi_w = max(pre_s[2][2], post_s[0][2]), max(pre_s[2][3], post_s[0][3])
+                opt_h, opt_w = min(max(pre_s[1][2], lo_h), min(post_s[2][2], hi_h)), min(max(pre_s[1][3], lo_w), min(post_s[2][3], hi_w))
+                shapes = {
+                    **shapes,
+                    PRE: {"latent": [[pre_s[0][0], pre_s[0][1], lo_h, lo_w], [pre_s[1][0], pre_s[1][1], opt_h, opt_w], [pre_s[2][0], pre_s[2][1], hi_h, hi_w]]},
+                }
+                total += 1
+                shapes, dec_error = build_parts([PRE], shapes, "", lambda _: shapes, "decoder")
         if dec_error:
             logger.warning(f"Couldn't build the VAE engines, so the VAE runs on PyTorch: {dec_error}")
             return None, dec_error, skipped
@@ -376,7 +399,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                     "shapes": enc_shapes,
                     "asked": enc_wanted["shapes"],
                     "weights": {part: sorted(graphs[part]) for part in ENCODER},
-                    "weight_bytes": weight_bytes(vae, sorted(set(graphs[ENCODE_PRE]) | set(graphs[ENCODE_POST])), dtype),
+                    "weight_bytes": weight_bytes(vae, sorted(set(graphs[ENCODE_PRE]) | set(graphs[ENCODE_POST])), dtype, encoding=True),
                     "stripped": {part: built[part]["stripped"] for part in ENCODER},
                     "strips": dict(old.encoder_strips) if old is not None and (old.encoder or {}).get("digest") == enc_wanted["digest"] else {},
                 }
@@ -397,7 +420,8 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
         if strips_error:
             strip_meta = {}  # decoding in strips needs every kind
         dt_name = dtype_name(dtype)
-        identity = [digest(vae), dt_name, dt_name, whole_exp, shapes, sorted((k, v["shapes"]) for k, v in strip_meta.items())]
+        dec_digest = digest(vae, ignore_circular=True)
+        identity = [dec_digest, dt_name, dt_name, whole_exp, shapes, sorted((k, v["shapes"]) for k, v in strip_meta.items())]
         if enc_meta is not None:
             identity.append([enc_meta["digest"], enc_meta["shapes"], sorted((k, v["shapes"]) for k, v in (enc_meta.get("strips") or {}).items())])
         key = hashlib.sha1(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:10]
@@ -405,14 +429,14 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
         meta = {
             "key": key,
             "arch_id": arch.id,
-            "digest": digest(vae),
+            "digest": dec_digest,
             "dtype": dt_name,
             "strips_dtype": dt_name,
             "config": cfg,
             "shapes": shapes,
-            "asked": {PRE: shapes[PRE], POST: post_asked},
+            "asked": {PRE: pre_asked, POST: post_asked},
             "weights": weights,
-            "weight_bytes": weight_bytes(vae, weights[PRE] + weights[POST], dtype),
+            "weight_bytes": weight_bytes(vae, weights[PRE] + weights[POST], dtype, encoding=False),
             "stripped": {part: built[part]["stripped"] if part in built else old.meta["stripped"][part] for part in (PRE, POST)},
             "strips": strip_meta,
             "encoder": enc_meta,

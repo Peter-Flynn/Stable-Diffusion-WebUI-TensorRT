@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import torch
 
-from . import common, compat, store, strips
+from . import common, compat, store, strips, wan_vae
 
 PRE, POST = "pre", "post"
 ENCODE_PRE, ENCODE_POST = "encode-pre", "encode-post"
@@ -20,11 +20,22 @@ ENCODE_STRIP = "encode-strip-"
 MAX_BATCH = 16
 EXPONENT, EXPONENT_STEP, EXPONENT_MAX = 6, 3, 12  # 2^-6 fits up to ~4M in FP16; strips raise by STEP on NaN/Inf
 
+_DECODES = frozenset({
+    "AutoencodingEngine.decode",
+    "AutoencodingEngineLegacy.decode",
+    "IntegratedAutoencoderKL.decode",
+    "AutoencoderKLFlux2.decode",
+})
+
 
 def loaded_vae():
     from . import arch as arch_mod
 
     return getattr(getattr(arch_mod.loaded_model(), "forge_objects", None), "vae", None)
+
+
+def is_flux2_vae(vae) -> bool:
+    return compat._is_flux2_fsm(getattr(vae, "first_stage_model", None))
 
 
 def is_decoder_weight(name: str) -> bool:
@@ -35,38 +46,72 @@ def is_encoder_weight(name: str) -> bool:
     return name.startswith(("encoder.", "quant_conv."))
 
 
+def _has_conv_shortcut(blocks) -> bool:
+    return any(
+        getattr(blk, "use_conv_shortcut", False) and getattr(blk, "in_channels", 0) != getattr(blk, "out_channels", 0)
+        for blk in blocks
+    )
+
+
 def unsupported(vae) -> str:
+    if wan_vae.is_wan_vae(vae):
+        return wan_vae.unsupported(vae)
     fsm = getattr(vae, "first_stage_model", None)
     decoder = getattr(fsm, "decoder", None)
     if decoder is None or type(decoder).__name__ != "Decoder":
-        return "not an SD or SDXL VAE"
-    if type(fsm).__name__ == "AutoencoderKLFlux2" or hasattr(fsm, "bn"):
+        return "not a supported image VAE"
+    how = getattr(getattr(type(fsm), "decode", None), "__qualname__", "")
+    if how not in _DECODES:
+        return "a first stage model that decodes its own way"
+    flux2 = is_flux2_vae(vae)
+    if hasattr(fsm, "bn") and not flux2:
         return "packed latents"
-    if (
-        getattr(vae, "latent_dim", 2) != 2
-        or getattr(vae, "upscale_ratio", 8) != 8
-        or getattr(vae, "downscale_ratio", 8) != 8
-        or getattr(vae, "extra_1d_channel", None) is not None
-    ):
+    if getattr(vae, "is_wan", False) or getattr(vae, "latent_dim", 2) != 2 or getattr(vae, "extra_1d_channel", None) is not None:
         return "not an image VAE with 8x upscaling"
-    if getattr(vae, "packed_latent_channels", None) is not None or getattr(vae, "latent_bn_running_mean", None) is not None:
+    up_r, dn_r = getattr(vae, "upscale_ratio", None), getattr(vae, "downscale_ratio", None)
+    if flux2:
+        if (up_r is not None and up_r not in (8, 16)) or (dn_r is not None and dn_r not in (8, 16)):
+            return "not an image VAE with 8x/16x upscaling"
+        if getattr(fsm, "mugen", False) and int(fsm.bn.running_mean.shape[0]) != 128:
+            return "packed latents"
+    elif (up_r is not None and up_r != 8) or (dn_r is not None and dn_r != 8):
+        return "not an image VAE with 8x upscaling"
+    if getattr(vae, "packed_latent_channels", None) is not None and not callable(getattr(vae, "_to_vae_latent", None)):
         return "packed latents"
-    if getattr(vae, "latent_scale_factor", 1.0) != 1.0 or getattr(vae, "latent_shift_factor", 0.0) != 0.0:
-        return "scaled latents"
-    if decoder.give_pre_end or decoder.tanh_out or not isinstance(decoder.conv_in, torch.nn.Conv2d):
+    try:
+        if 2 ** (decoder.num_resolutions - 1) != 8:
+            return "not an image VAE with 8x upscaling"
+        pqc = getattr(fsm, "post_quant_conv", None)
+        if pqc is not None and not isinstance(pqc, torch.nn.Conv2d):
+            return "an unusual decoder"
+        if decoder.give_pre_end or decoder.tanh_out or not isinstance(decoder.conv_in, torch.nn.Conv2d):
+            return "an unusual decoder"
+        if any(len(up.attn) for up in decoder.up):
+            return "attention outside the mid block"
+        for up in list(decoder.up)[1:]:
+            if not getattr(getattr(up, "upsample", None), "with_conv", False) or not isinstance(up.upsample.conv, torch.nn.Conv2d):
+                return "an unusual decoder"
+        dec_blocks = [decoder.mid.block_1, decoder.mid.block_2] + [blk for up in decoder.up for blk in up.block]
+        if _has_conv_shortcut(dec_blocks):
+            return "an unusual decoder"
+    except AttributeError:
         return "an unusual decoder"
-    if any(len(up.attn) for up in decoder.up):
-        return "attention outside the mid block"
     if any(k for k, v in (getattr(getattr(vae, "patcher", None), "patches", None) or {}).items() if v):
         return "patched VAE weights"
     return ""
 
 
-def _padding_map(fsm, pred) -> dict:
-    return {n: m.padding_mode for n, m in fsm.named_modules() if pred(n + ".") and isinstance(m, torch.nn.Conv2d) and m.padding_mode != "zeros"}
+def _padding_map(fsm, pred, *, ignore_circular: bool = False) -> dict:
+    return {
+        n: m.padding_mode
+        for n, m in fsm.named_modules()
+        if pred(n + ".") and isinstance(m, torch.nn.Conv2d) and m.padding_mode != "zeros" and not (ignore_circular and m.padding_mode == "circular")
+    }
 
 
-def config(vae) -> dict:
+def config(vae, *, ignore_circular: bool = False) -> dict:
+    if wan_vae.is_wan_vae(vae):
+        return wan_vae.config(vae)
     fsm = vae.first_stage_model
     d = fsm.decoder
     pqc = getattr(fsm, "post_quant_conv", None)
@@ -79,7 +124,7 @@ def config(vae) -> dict:
         "num_res_blocks": int(d.num_res_blocks),
         "out_ch": int(d.conv_out.out_channels),
         "mid_channels": int(d.mid.attn_1.in_channels),
-        "padding": _padding_map(fsm, is_decoder_weight),
+        "padding": _padding_map(fsm, is_decoder_weight, ignore_circular=ignore_circular),
     }
 
 
@@ -88,38 +133,50 @@ _ENCODES = {
     "AutoencodingEngine.encode": False,
     "AutoencodingEngineLegacy.encode": True,
     "IntegratedAutoencoderKL.encode": None,
+    "AutoencoderKLFlux2.encode": None,
 }
 
 
 def encoder_unsupported(vae) -> str:
+    if wan_vae.is_wan_vae(vae):
+        return wan_vae.encoder_unsupported(vae)
     fsm = getattr(vae, "first_stage_model", None)
     encoder = getattr(fsm, "encoder", None)
     if encoder is None or type(encoder).__name__ != "Encoder":
-        return "not an SD or SDXL VAE's encoder"
+        return "not a supported image VAE's encoder"
     how = getattr(getattr(type(fsm), "encode", None), "__qualname__", "")
     if how not in _ENCODES:
         return "a first stage model that encodes its own way"
     use_quant = _ENCODES[how]
     if use_quant is not None and not callable(getattr(fsm, "regularization", None)):
         return "a first stage model that encodes its own way"
+    if getattr(vae, "packed_latent_channels", None) is not None and not callable(getattr(vae, "_from_vae_latent", None)):
+        return "packed latents"
     qconv = getattr(fsm, "quant_conv", None)
     if (use_quant is True and not isinstance(qconv, torch.nn.Conv2d)) or (use_quant is None and qconv is not None and not isinstance(qconv, torch.nn.Conv2d)):
         return "an unusual encoder"
+    flux2 = is_flux2_vae(vae)
+    dn_r = getattr(vae, "downscale_ratio", None)
     try:
-        if getattr(vae, "downscale_ratio", 8) != 8 or 2 ** (encoder.num_resolutions - 1) != 8:
-            return "not an image VAE with 8x downscaling"
+        if (dn_r is not None and dn_r not in ((8, 16) if flux2 else (8,))) or 2 ** (encoder.num_resolutions - 1) != 8:
+            return "not an image VAE with 8x/16x downscaling" if flux2 else "not an image VAE with 8x downscaling"
         if not isinstance(encoder.conv_in, torch.nn.Conv2d) or any(len(down.attn) for down in encoder.down):
             return "an unusual encoder"
         for down in list(encoder.down)[:-1]:
             conv = down.downsample.conv if down.downsample.with_conv else None
             if conv is None or tuple(conv.stride) != (2, 2) or tuple(conv.kernel_size) != (3, 3) or tuple(conv.padding) != (0, 0):
                 return "an unusual encoder"
+        enc_blocks = [encoder.mid.block_1, encoder.mid.block_2] + [blk for down in encoder.down for blk in down.block]
+        if _has_conv_shortcut(enc_blocks):
+            return "an unusual encoder"
     except AttributeError:
         return "an unusual encoder"
     return ""
 
 
-def encoder_config(vae) -> dict:
+def encoder_config(vae, *, ignore_circular: bool = False) -> dict:
+    if wan_vae.is_wan_vae(vae):
+        return wan_vae.encoder_config(vae)
     fsm = vae.first_stage_model
     e = fsm.encoder
     use_quant = _ENCODES[type(fsm).encode.__qualname__]
@@ -134,13 +191,15 @@ def encoder_config(vae) -> dict:
         "quant_conv": quant is not None,
         "moments": int(quant.out_channels) if quant is not None else out,
         "mid_channels": int(e.mid.attn_1.in_channels),
-        "padding": _padding_map(fsm, is_encoder_weight),
+        "padding": _padding_map(fsm, is_encoder_weight, ignore_circular=ignore_circular),
     }
 
 
-def digest(vae, encoding: bool = False) -> str:
+def digest(vae, encoding: bool = False, *, ignore_circular: bool = False) -> str:
+    if wan_vae.is_wan_vae(vae):
+        return wan_vae.digest(vae, encoding=encoding, ignore_circular=ignore_circular)
     pred = is_encoder_weight if encoding else is_decoder_weight
-    cfg = encoder_config(vae) if encoding else config(vae)
+    cfg = encoder_config(vae, ignore_circular=ignore_circular) if encoding else config(vae, ignore_circular=ignore_circular)
     shapes = sorted((k, list(v.shape)) for k, v in vae.first_stage_model.state_dict(keep_vars=True).items() if pred(k))
     return hashlib.sha256(json.dumps([sorted(cfg.items()), shapes], sort_keys=True).encode()).hexdigest()[:10]
 
@@ -187,7 +246,9 @@ def scaled_bias(name: str) -> bool:
     return name in _SCALED_BIASES or name.endswith(_SCALED_ENDINGS)
 
 
-def weight_bytes(vae, names, dtype) -> int:
+def weight_bytes(vae, names, dtype, encoding: bool = False) -> int:
+    if wan_vae.is_wan_vae(vae):
+        return wan_vae.weight_bytes(vae, names, dtype, encoding=encoding)
     state = vae.first_stage_model.state_dict(keep_vars=True)
     return sum(state[n].numel() for n in names if n in state) * dtype.itemsize
 
@@ -270,6 +331,8 @@ def _shrunk(h: int, w: int, over, step: int = 1) -> tuple:
 
 
 def shapes_for(profiles: list, cfg: dict, dtype=None, vram=None, share: float = 1.0, encoding: bool = False) -> dict:
+    if cfg.get("kind") == "wan2d":
+        return wan_vae.shapes_for(profiles, cfg, dtype, vram, share, encoding=encoding)
     budget = vram_budget(dtype, vram, share)
     step = 8 if encoding else 1
     conv = (lambda v: v // 8 * 8) if encoding else (lambda v: v // 8)
@@ -309,13 +372,31 @@ def _in_range(span, h: int, w: int) -> bool:
     return lo[2] <= h <= hi[2] and lo[3] <= w <= hi[3]
 
 
-def _reach(main_span, scale: int, strip_span, has_strips: bool) -> str:
+def _reach(main_span, scale: int, strip_span, has_strips: bool, strip_cap_w: int = None, batch: int = None) -> str:
     b, _, h, w = main_span[2]
-    text = f"{w * scale}x{h * scale}, {b} at a time"
+    b = b if batch is None else batch
+    _, _, ph, pw = strip_span[2]
+    wh, ww = min(h * scale, ph * 8), min(w * scale, pw * 8)
+    lo_h, lo_w = max(main_span[0][2] * scale, strip_span[0][2] * 8), max(main_span[0][3] * scale, strip_span[0][3] * 8)
+    sw = pw * 8 if strip_cap_w is None else min(pw * 8, strip_cap_w)
+    if lo_h > wh or lo_w > ww:
+        return f"{sw}x{ph * 8} in strips" if has_strips else "no sizes"
+    text = f"{ww}x{wh}, {b} at a time"
     if has_strips:
-        _, _, ph, pw = strip_span[2]
-        text += f", and in strips up to {pw * 8}x{ph * 8}"
+        text += f", and in strips up to {sw}x{ph * 8}"
     return text
+
+
+def wan_has_strips(cfg: dict, main_span, strip_span, *, encoding: bool = False) -> bool:
+    if encoding:
+        top_h, bot_h = wan_vae.encode_halo(cfg["num_res_blocks"], len(cfg["dim_mult"]))
+        min_h = int(main_span[0][2]) // 8
+        max_h = min(int(strip_span[2][2]), int(main_span[2][2]) // 8)
+        return max_h >= max(min_h, top_h + bot_h + 2) and max(int(main_span[0][3]), int(strip_span[0][3]) * 8) <= min(int(strip_span[2][3]) * 8, int(main_span[2][3]))
+    halo = wan_vae.decode_halo(cfg["num_res_blocks"], len(cfg["dim_mult"]))
+    min_h = int(main_span[0][2])
+    max_h = min(int(strip_span[2][2]), int(main_span[2][2]))
+    return max_h >= max(min_h, 2 * halo + 2) and max(int(main_span[0][3]), int(strip_span[0][3])) <= min(int(strip_span[2][3]), int(main_span[2][3]))
 
 
 def folder(arch_id: str) -> str:
@@ -333,6 +414,10 @@ class Record:
 
     def plan(self, part: str) -> str:
         return f"{self.base}.{part}.plan"
+
+    @property
+    def is_wan(self) -> bool:
+        return self.meta.get("config", {}).get("kind") == "wan2d"
 
     @property
     def dtype(self):
@@ -387,19 +472,48 @@ class Record:
             and _kinds_cover(self.encoder_strips, found, w // 8)
         )
 
+    def wan_strips_cover(self, c: int, h: int, w: int, encoding: bool = False) -> bool:
+        if not self.is_wan:
+            return False
+        if encoding:
+            enc = self.encoder
+            if enc is None or h % 8 != 0 or w % 8 != 0:
+                return False
+            cfg = enc["config"]
+            pre = enc["shapes"][ENCODE_PRE]["image"]
+            top_h, bot_h = wan_vae.encode_halo(cfg["num_res_blocks"], len(cfg["dim_mult"]))
+            min_h, max_h = int(pre[0][2]) // 8, min(h // 8, int(pre[2][2]) // 8)
+            return (
+                c == pre[0][1]
+                and _in_range(enc["shapes"][ENCODE_POST]["x"], h // 8, w // 8)
+                and pre[0][3] <= w <= pre[2][3]
+                and max_h >= max(min_h, top_h + bot_h + 2)
+            )
+        cfg = self.meta["config"]
+        post = self.meta["shapes"][POST]["x"]
+        halo = wan_vae.decode_halo(cfg["num_res_blocks"], len(cfg["dim_mult"]))
+        min_h, max_h = int(post[0][2]), min(h, int(post[2][2]))
+        return self._pre_covers(c, h, w) and post[0][3] <= w <= post[2][3] and max_h >= max(min_h, 2 * halo + 2)
+
     def has_encoder(self, enc_digest: str, c: int) -> bool:
         enc = self.encoder
         return enc is not None and enc.get("digest") == enc_digest and c == enc["shapes"][ENCODE_PRE]["image"][0][1]
 
     def encodes(self, h: int, w: int) -> bool:
-        return _in_range(self.encoder["shapes"][ENCODE_PRE]["image"], h, w)
+        shapes = self.encoder["shapes"]
+        return h % 8 == 0 and w % 8 == 0 and _in_range(shapes[ENCODE_PRE]["image"], h, w) and _in_range(shapes[ENCODE_POST]["x"], h // 8, w // 8)
 
     @property
     def encode_batch(self) -> int:
-        return int(self.encoder["shapes"][ENCODE_PRE]["image"][2][0])
+        shapes = self.encoder["shapes"]
+        return min(int(shapes[ENCODE_PRE]["image"][2][0]), int(shapes[ENCODE_POST]["x"][2][0]))
 
     def encode_reach(self) -> str:
-        return _reach(self.encoder["shapes"][ENCODE_PRE]["image"], 1, self.encoder["shapes"][ENCODE_POST]["x"], bool(self.encoder_strips))
+        pre, post = self.encoder["shapes"][ENCODE_PRE]["image"], self.encoder["shapes"][ENCODE_POST]["x"]
+        if self.is_wan:
+            ok = wan_has_strips(self.encoder["config"], pre, post, encoding=True)
+            return _reach(pre, 1, post, ok, strip_cap_w=int(pre[2][3]), batch=self.encode_batch)
+        return _reach(pre, 1, post, bool(self.encoder_strips), batch=self.encode_batch)
 
     @property
     def strips(self) -> dict:
@@ -417,10 +531,15 @@ class Record:
 
     @property
     def max_batch(self) -> int:
-        return int(self.meta["shapes"][POST]["x"][2][0])
+        shapes = self.meta["shapes"]
+        return min(int(shapes[PRE]["latent"][2][0]), int(shapes[POST]["x"][2][0]))
 
     def reach(self) -> str:
-        return _reach(self.meta["shapes"][POST]["x"], 8, self.meta["shapes"][PRE]["latent"], bool(self.strips))
+        post, pre = self.meta["shapes"][POST]["x"], self.meta["shapes"][PRE]["latent"]
+        if self.is_wan:
+            ok = wan_has_strips(self.meta["config"], post, pre, encoding=False)
+            return _reach(post, 8, pre, ok, strip_cap_w=int(post[2][3]) * 8, batch=self.max_batch)
+        return _reach(post, 8, pre, bool(self.strips), batch=self.max_batch)
 
 
 def _kinds_cover(kinds: dict, found: list, w: int) -> bool:
@@ -451,9 +570,9 @@ def records(arch_id: str) -> list:
     return found
 
 
-def record_for(arch_id: str, vae):
+def record_for(arch_id: str, vae, *, ignore_circular: bool = False):
     try:
-        wanted_d = digest(vae)
+        wanted_d = digest(vae, ignore_circular=ignore_circular)
         matching = [r for r in records(arch_id) if r.meta.get("digest") == wanted_d]
     except Exception as e:
         common.notify(f"Couldn't look up the VAE engines: {e}")
@@ -485,7 +604,7 @@ def available() -> bool:
 
 
 def wanted(vae, profiles: list) -> tuple:
-    cfg, dtype, vram = config(vae), engine_dtype(vae), gpu_vram()
+    cfg, dtype, vram = config(vae, ignore_circular=True), engine_dtype(vae), gpu_vram()
     return cfg, dtype, vram, shapes_for(profiles, cfg, dtype, vram), strips_wanted(vae, profiles, cfg, dtype), encoder_wanted(vae, profiles, dtype, vram)
 
 
@@ -495,7 +614,7 @@ def needs_build(arch, profiles: list, vae=None) -> str:
         return ""
     try:
         _, dtype, _, shapes, strip_wanted, enc_wanted = wanted(vae, profiles)
-        lacking = [parts_missing(r, shapes, strip_wanted, enc_wanted) for r in records_matching(arch.id, vae, dtype)]
+        lacking = [parts_missing(r, shapes, strip_wanted, enc_wanted) for r in records_matching(arch.id, vae, dtype, ignore_circular=True)]
         if any(not parts for parts in lacking):
             return ""
     except Exception as e:
@@ -510,21 +629,25 @@ def encoder_wanted(vae, profiles: list, dtype, vram) -> dict:
     try:
         if encoder_unsupported(vae):
             return None
-        cfg = encoder_config(vae)
+        cfg = encoder_config(vae, ignore_circular=True)
         return {
-            "digest": digest(vae, encoding=True), "config": cfg, "shapes": shapes_for(profiles, cfg, dtype, vram, encoding=True),
+            "digest": digest(vae, encoding=True, ignore_circular=True),
+            "config": cfg,
+            "shapes": shapes_for(profiles, cfg, dtype, vram, encoding=True),
             "strips": strips_wanted(vae, profiles, cfg, dtype, encoding=True),
         }
     except (AttributeError, KeyError, IndexError, TypeError):
         return None
 
 
-def records_matching(arch_id: str, vae, dtype) -> list:
-    wanted_d = digest(vae)
+def records_matching(arch_id: str, vae, dtype, *, ignore_circular: bool = False) -> list:
+    wanted_d = digest(vae, ignore_circular=ignore_circular)
     return [r for r in records(arch_id) if r.meta.get("digest") == wanted_d and r.matches_dtype(dtype)]
 
 
 def strips_wanted(vae, profiles: list, cfg: dict, dtype, encoding: bool = False) -> dict:
+    if wan_vae.is_wan_vae(vae) or cfg.get("kind") == "wan2d":
+        return {}
     try:
         lists = strips.every_way(vae.first_stage_model, cfg["padding"], encoding=encoding)
     except (ValueError, KeyError, AttributeError, StopIteration):
@@ -549,10 +672,15 @@ def parts_missing(record: Record, shapes: dict, strip_wanted: dict, enc_wanted: 
     # Compared against "asked" (what was requested), not "shapes" (what TRT fit); failed "*_error"/"*_asked" count as built.
     meta = record.meta
     out = []
-    if not _covers(meta["shapes"], {PRE: shapes[PRE]}):
+    if not _covers(meta["asked"], {PRE: shapes[PRE]}):
         out.append(PRE)
     if not _covers(meta["asked"], {POST: shapes[POST]}):
         out.append(POST)
+    if (PRE in out) != (POST in out):
+        pre_s = shapes[PRE]["latent"] if PRE in out else meta["shapes"][PRE]["latent"]
+        post_s = shapes[POST]["x"] if POST in out else meta["shapes"][POST]["x"]
+        if max(pre_s[0][3], post_s[0][3]) > min(pre_s[2][3], post_s[2][3]) or max(pre_s[0][2], post_s[0][2]) > min(pre_s[2][2], post_s[2][2]):
+            out.append(POST if PRE in out else PRE)
     if enc_wanted is not None:
         have = record.encoder
         same = have is not None and have.get("digest") == enc_wanted["digest"]

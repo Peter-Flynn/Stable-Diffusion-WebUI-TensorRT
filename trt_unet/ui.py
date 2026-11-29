@@ -41,11 +41,11 @@ Swapped-out engines are kept in RAM (with their weights) when there's room to sp
 
 **SD Unet** (in **Settings → Stable Diffusion**) chooses what runs the model: `Automatic` (the default) uses the engines, `Speed Hacks` uses them with Speed Hacks, and `None` returns to PyTorch. It's also an axis of the X/Y/Z plot script.
 
-**The VAE**'s encoder, and decoder get engines too (for SD 1.x / SD 2.x / SDXL), built alongside the UNet's for the sizes its profiles cover. Whole images run in the precision the WebUI uses for the VAE (BF16, or FP32 on GPUs without it). Large decodes (ex. Hires. fix) are split into strips on engines of their own to save VRAM, with identical results – in FP16 on GPUs without BF16, with the VAE scaled down between its normalizations so nothing overflows. Each decode, and encode takes the first of these with room: whole, in strips, then either with the UNet's engine unloaded – otherwise, it runs on PyTorch.
+**The VAE**'s encoder and decoder get engines too (for SD 1.x / SD 2.x / SDXL, 16-ch Flux / Chroma / Lumina2 / Z-Image, Flux.2 / MOSS-Image, and single-frame Wan / Qwen2D VAEs for Anima, Qwen-Image, and Krea 2), built alongside the UNet/DiT's for the sizes its profiles cover. Whole images run in the precision the WebUI uses for the VAE (BF16, or FP16/FP32 on GPUs without it). Large decodes (ex. Hires. fix) are split into exact strips to save VRAM, with identical results – scaled down between normalizations in FP16 so nothing overflows. Each decode and encode takes the first of these with room: whole, in strips, then either with the model engine unloaded – otherwise, it runs on PyTorch.
 
 **Speed Hacks** accelerate denoising steps with adaptive closed-loop error control:
 - On **UNets** (SD 1.x / SD 2.x / SDXL), they implement [DeepCache](https://github.com/horseee/DeepCache) – about half of the steps run on a small engine of the outermost blocks using cached deep features, with fresh noise separated out for ancestral/SDE samplers.
-- On **DiTs** (Anima / MOSS-Image), they combine quality-tiered trajectory forecasting (self-selecting between VDE and FreqCa in clean-image $\\hat{x}_0$-space with Wiener/guidance-aware error checks) and late/mid-pass CFG acceleration, with zero extra engine or VRAM overhead while keeping ancestral/SDE samplers fresh-noise safe.
+- On **DiTs** (Flux.1, Flux.2, Chroma, Lumina2 / Z-Image, Anima, MOSS-Image, Qwen-Image, Krea 2), they combine quality-tiered trajectory forecasting (self-selecting between VDE and FreqCa in clean-image $\\hat{x}_0$-space with Wiener/guidance-aware error checks) and late/mid-pass CFG acceleration, with zero extra engine or VRAM overhead while keeping ancestral/SDE samplers fresh-noise safe.
 
 The first 15%, and last 5% of steps are always computed in full, as they determine composition, and fine detail. In between, **quality** sets how long a full step may wait while the measured error stays within tolerance. All three are adjustable in **Settings → Stable Diffusion → TensorRT**, and in the X/Y/Z plot script.
 """
@@ -318,7 +318,7 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
         if pending is not None else ""
     )
     if arch is None:
-        base = f"`{name}` isn't a model TensorRT engines can run (SD 1.x, SD 2.x, SDXL, Anima, and MOSS-Image architectures are supported)."
+        base = f"`{name}` isn't a model TensorRT engines can run (SD 1.x, SD 2.x, SDXL, Flux.1, Flux.2, Chroma, Lumina2 / Z-Image, Anima, MOSS-Image, Qwen-Image, and Krea 2 architectures are supported)."
         return f"{base}\n\n{pending_note}" if pending_note else base
     ckpt_info = quant.checkpoint_quant_info(patcher, arch=arch) if (arch.is_dit and patcher is not None) else quant.CheckpointQuantInfo()
     native_pt = bool(arch.is_dit and precision and ckpt_info.is_native_passthrough(precision))
@@ -392,15 +392,19 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
     return "\n\n".join(lines)
 
 
+def _reach_phrase(verb: str, reach: str) -> str:
+    return f"{verb} {reach}" if reach == "no sizes" else f"{verb} up to {reach}"
+
+
 def _vae_status(arch) -> str:
     try:
         vae = vae_mod.loaded_vae()
-        record = vae_mod.record_for(arch.id, vae) if vae is not None and not vae_mod.unsupported(vae) else None
+        record = vae_mod.record_for(arch.id, vae, ignore_circular=True) if vae is not None and not vae_mod.unsupported(vae) else None
         if record is None:
             return ""
-        text = f"**VAE engines:** {vae_mod.precisions(record.dtype, record.strips_dtype)}; decodes up to {record.reach()}"
+        text = f"**VAE engines:** {vae_mod.precisions(record.dtype, record.strips_dtype)}; {_reach_phrase('decodes', record.reach())}"
         if record.encoder is not None:
-            text += f"; encodes up to {record.encode_reach()}"
+            text += f"; {_reach_phrase('encodes', record.encode_reach())}"
         return text + "."
     except Exception as e:
         common.notify(f"Couldn't describe the VAE engines: {e}")
@@ -719,15 +723,40 @@ def _outcome(arch, todo: int, deleted: int, result, mode) -> str:
                 )
     if result.get("vae") is not None:
         vae_record = result["vae"]
-        tail = (
-            "decodes run on them whole whenever there can be room, else in strips, with what doesn't fit held in RAM."
-            if vae_record.strips else "decodes run on them whenever there can be room."
+        dec_reach = vae_record.reach()
+        has_strips = (
+            vae_mod.wan_has_strips(
+                vae_record.meta["config"],
+                vae_record.meta["shapes"][vae_mod.POST]["x"],
+                vae_record.meta["shapes"][vae_mod.PRE]["latent"],
+                encoding=False,
+            )
+            if vae_record.is_wan else bool(vae_record.strips)
         )
-        message += f"\n\nBuilt the VAE's engines, in {vae_mod.precisions(vae_record.dtype, vae_record.strips_dtype)}, for decodes up to {vae_record.reach()}: {tail}"
+        if dec_reach == "no sizes":
+            tail = "no sizes fit both decoder engines, so decodes run on PyTorch."
+        elif dec_reach.endswith(" in strips"):
+            tail = (
+                "decodes run on them in overlapping strips."
+                if vae_record.is_wan
+                else "decodes run on them in strips, with what doesn't fit held in RAM."
+            )
+        elif has_strips:
+            tail = (
+                "decodes run on them whole whenever there can be room, else in overlapping strips."
+                if vae_record.is_wan
+                else "decodes run on them whole whenever there can be room, else in strips, with what doesn't fit held in RAM."
+            )
+        else:
+            tail = "decodes run on them whenever there can be room."
+        dec_desc = "covering no sizes" if dec_reach == "no sizes" else f"for decodes up to {dec_reach}"
+        message += f"\n\nBuilt the VAE's engines, in {vae_mod.precisions(vae_record.dtype, vae_record.strips_dtype)}, {dec_desc}: {tail}"
         if vae_record.meta.get("strips_error"):
             message += f" Its engines for decoding in strips couldn't be built (`{vae_record.meta['strips_error']}`), so larger decodes run on PyTorch."
         if vae_record.encoder is not None:
-            message += f" Its encoder's engines encode images whole up to {vae_record.encode_reach()}."
+            enc_reach = vae_record.encode_reach()
+            enc_desc = "cover no sizes" if enc_reach == "no sizes" else f"encode images up to {enc_reach}"
+            message += f" Its encoder's engines {enc_desc}."
             if vae_record.encoder.get("strips_error"):
                 message += f" Its engines for encoding in strips couldn't be built (`{vae_record.encoder['strips_error']}`), so larger encodes run on PyTorch."
         elif vae_record.meta.get("encoder_error"):

@@ -420,11 +420,12 @@ class Engine:
             quant_bases = {quant.weight_name_of_scale(n) for n in self.weight_names if quant.is_weight_scale_weight(n)}
             fast_map, gpu_buf_size, pin_size = {}, 0, 0
             if can_pipe:
+                stage_dt = torch.float16 if any(dt == torch.float16 for _, dt in getattr(self, "_outputs", ())) else None
                 gpu_stage_sizes, pin_stage_sizes = [], []
                 for n in names:
                     if quant.is_any_scale_weight(n):
                         continue
-                    if source.needs_gpu(n) or (has_quant_api and n in quant_bases):
+                    if source.needs_gpu(n, stage_dt) or (has_quant_api and n in quant_bases):
                         items = source.fast_lora(n) if has_fast_lora else None
                         if items is not None:
                             fast_map[n] = items
@@ -553,7 +554,7 @@ class Engine:
                                     raise RuntimeError(f"Quantized weight {w_name} requires EffectiveWeights")
                                 staged_slot = slot if gpu_base is not None else None
                                 if gpu_base is None:
-                                    gpu_base = source.base(w_name).to(dev)
+                                    gpu_base = compat.move_weight(source.base(w_name), dev)
                                 else:
                                     stager.wait_ready(staged_slot)
                                 s_dt = (
@@ -568,6 +569,7 @@ class Engine:
                                     s_dt,
                                     gpu_lora=gpu_lora,
                                     gscale_dtype=gs_info[2] if gs_info is not None else None,
+                                    device=dev,
                                 )
                                 stager.mark_used(staged_slot)
                                 q_w, scale, gscale = res if qkind == quant.FP4 else (*res, None)
@@ -672,7 +674,7 @@ class Engine:
                                     pos += 1
                                     continue
                                 dt = torch_dtype(proto.dtype)
-                                if can_pipe and source.needs_gpu(name):
+                                if can_pipe and source.needs_gpu(name, dt):
                                     if not _take_device(proto.size * dt.itemsize):
                                         break
                                     gpu_items.append((name, proto, dt, None, None))

@@ -295,7 +295,7 @@ def _weightless_graph(
 
 
 def _loaded_shapes(patcher) -> dict:
-    return {k: list(v.shape) for k, v in compat.module_params(patcher.model.diffusion_model).items()}
+    return {k: list(compat.logical_shape(v)) for k, v in compat.module_params(patcher.model.diffusion_model).items()}
 
 
 def _finish_export(model) -> dict:
@@ -332,41 +332,18 @@ def _dit_trace_device(patcher, requested_device):
 
 
 def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -> dict:
-    from . import arch as arch_mod
+    from . import dit_specs
 
+    spec = dit_specs.spec_for(arch.kind)
+    if spec is None:
+        raise ValueError(f"Unsupported DiT kind {arch.kind!r}")
     act_dtype = quant.compute_dtype(precision)
     fp32_res = quant.uses_fp32_residual(precision)
     trace_dev = _dit_trace_device(patcher, device)
     model = _randomize(compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype), trace_dev)
     onnx_path = os.path.join(folder, "unet.onnx")
-    head_half = arch_mod.dit_head_dim(arch.kind, model) // 2
-    base_axes = {"timesteps": {0: "batch"}, "encoder_hidden_states": {0: "batch", 1: "context"}}
-
-    if arch.kind == "anima":
-        h_p, w_p = 4, 4
-        names = ["sample", "timesteps", "encoder_hidden_states", "rope"]
-        inputs = (
-            torch.randn(2, arch.in_channels, 1, h_p * 2, w_p * 2, dtype=act_dtype, device=trace_dev),
-            torch.rand(2, device=trace_dev, dtype=torch.float32),
-            torch.randn(2, 8, arch.context_dim, dtype=act_dtype, device=trace_dev),
-            torch.randn(1, h_p, w_p, 1, head_half, 2, dtype=torch.float32, device=trace_dev),
-        )
-        axes = {**base_axes, "sample": {0: "batch", 3: "height", 4: "width"}, "rope": {1: "patch_h", 2: "patch_w"}, "latent": {0: "batch", 3: "height", 4: "width"}}
-        full_fn = lambda m, x, t, c, r: dit.anima_traceable_forward(m, x, t, c, r, fp32_residual=fp32_res, attn_fn=_optimized_attention)
-    elif arch.kind == "moss_image":
-        h_lat, w_lat, s_txt = 4, 4, 6
-        names = ["sample", "timesteps", "encoder_hidden_states", "rope_img", "rope_txt"]
-        inputs = (
-            torch.randn(2, arch.in_channels, h_lat, w_lat, dtype=act_dtype, device=trace_dev),
-            torch.rand(2, device=trace_dev, dtype=torch.float32),
-            torch.randn(2, s_txt, arch.context_dim, dtype=act_dtype, device=trace_dev),
-            torch.randn(1, h_lat, w_lat, 1, head_half, 2, dtype=torch.float32, device=trace_dev),
-            torch.randn(1, s_txt, 1, head_half, 2, dtype=torch.float32, device=trace_dev),
-        )
-        axes = {**base_axes, "sample": DYNAMIC_AXES["sample"], "rope_img": {1: "height", 2: "width"}, "rope_txt": {1: "context"}, "latent": DYNAMIC_AXES["latent"]}
-        full_fn = lambda m, x, t, c, ri, rt: dit.moss_traceable_forward(m, x, t, c, ri, rt, fp32_residual=fp32_res, attn_fn=_optimized_attention)
-    else:
-        raise ValueError(f"Unsupported DiT kind {arch.kind!r}")
+    names, inputs, axes = spec.trace_inputs(arch, model, act_dtype, trace_dev)
+    full_fn = lambda m, *args: spec.trace_forward(m, *args, fp32_residual=fp32_res, attn_fn=_optimized_attention)
 
     logger.info(f"Exporting the {arch.name} DiT to ONNX ({quant.LABELS.get(precision, precision)}).")
     with _traceable_attention(), fast_weightless_export(), quiet_warnings():

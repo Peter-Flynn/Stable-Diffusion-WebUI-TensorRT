@@ -3,7 +3,9 @@ import json
 import weakref
 from dataclasses import asdict, dataclass
 
-from . import common, compat
+import torch
+
+from . import common, compat, dit_specs
 
 _IGNORED_CONFIG = {"dtype", "device", "operations", "disable_unet_model_creation"}
 # Left out of the architecture hash: quantized checkpoints share engines with FP16/BF16.
@@ -11,6 +13,10 @@ _IGNORED_WEIGHTS = (
     ".scale_weight", ".scale_input", ".weight_scale", ".weight_scale_2",
     ".comfy_quant", ".input_scale", ".pre_quant_scale", ".weight_s_rel", ".weight_s_channel", ".weight_codebook",
     ".weight_correction",
+    ".weight_scale_inv", ".scale_weight_inv", ".weight_zero_point", ".zero_point", ".input_zero_point",
+    ".weight_amax", ".input_amax",
+    ".absmax", ".quant_map", ".nested_absmax", ".nested_quant_map", ".SCB", ".CB", ".weight_format",
+    ".quant_state.bitsandbytes__nf4", ".quant_state.bitsandbytes__fp4",
 )
 NAMES = {
     "SD15": "SD 1.5",
@@ -18,15 +24,14 @@ NAMES = {
     "SDXL": "SDXL",
     "SDXLRefiner": "SDXL Refiner",
     "SSD1B": "SSD-1B",
-    "Anima": "Anima",
-    "MOSSImage": "MOSS-Image",
+    **{fam: lbl for s in dit_specs.all_specs() for fam, lbl in s.families.items()},
 }
-KINDS = ("unet", "anima", "moss_image")
-_QUANT_PREFIXES = {"anima": ("blocks.",), "moss_image": ("layers.", "text_embedder.blocks.")}
+KINDS = ("unet",) + tuple(s.kind for s in dit_specs.all_specs())
+_QUANT_PREFIXES = {s.kind: s.quant_prefixes for s in dit_specs.all_specs() if s.quant_prefixes}
 # Uniform INT8 activations clip severely after unbounded / extreme-dynamic-range FFN activations.
-_INT8_SKIP = {"anima": ("mlp.layer2",), "moss_image": ("ffn_down",)}
+_INT8_SKIP = {s.kind: s.int8_skip_substrings for s in dit_specs.all_specs() if s.int8_skip_substrings}
 # Separate V projections stay FP8 inside NVFP4 engines (avoids TensorRT#4879 batched V-GEMM corruption on SM100/120).
-_FP4_FP8_FALLBACK = {"anima": (".v_proj.weight",), "moss_image": (".proj.v.weight",)}
+_FP4_FP8_FALLBACK = {s.kind: s.fp4_fp8_fallback_suffixes for s in dit_specs.all_specs() if s.fp4_fp8_fallback_suffixes}
 _cache = {}
 
 
@@ -41,10 +46,13 @@ class Arch:
     kind: str = "unet"
     downscale: int = 8
     latent_ndim: int = 4
+    has_guidance: bool = False
+    context_extra: tuple = ()
 
     @property
     def name(self) -> str:
-        return NAMES.get(self.family, self.family)
+        base = NAMES.get(self.family, self.family)
+        return f"{base} Inpaint" if not self.is_dit and self.in_channels > 4 else base
 
     @property
     def label(self) -> str:
@@ -56,20 +64,23 @@ class Arch:
 
     @property
     def allow_context_repeat(self) -> bool:
-        # MOSS-Image applies RoPE directly to text tokens, so tiling context changes positional attention.
-        return self.kind != "moss_image"
+        spec = dit_specs.spec_for(self.kind)
+        return True if spec is None else spec.allow_context_repeat
 
     @property
     def quant_prefixes(self) -> tuple:
-        return _QUANT_PREFIXES.get(self.kind, ())
+        spec = dit_specs.spec_for(self.kind)
+        return spec.quant_prefixes if spec is not None else ()
 
     @property
     def int8_skip_substrings(self) -> tuple:
-        return _INT8_SKIP.get(self.kind, ())
+        spec = dit_specs.spec_for(self.kind)
+        return spec.int8_skip_substrings if spec is not None else ()
 
     @property
     def fp4_fp8_fallback_suffixes(self) -> tuple:
-        return _FP4_FP8_FALLBACK.get(self.kind, ())
+        spec = dit_specs.spec_for(self.kind)
+        return spec.fp4_fp8_fallback_suffixes if spec is not None else ()
 
     def spatial(self, shape) -> tuple:
         if len(shape) == 5:
@@ -84,6 +95,12 @@ class Arch:
 
     def to_dict(self) -> dict:
         d = asdict(self)
+        if not self.has_guidance:
+            del d["has_guidance"]
+        if not self.context_extra:
+            del d["context_extra"]
+        else:
+            d["context_extra"] = list(self.context_extra)
         # Keep legacy UNet metadata byte-identical to existing on-disk JSON files.
         if self.kind == "unet" and self.downscale == 8 and self.latent_ndim == 4:
             for k in ("kind", "downscale", "latent_ndim"):
@@ -112,18 +129,27 @@ class Arch:
         latent_ndim = d.get("latent_ndim", 4)
         if isinstance(latent_ndim, bool) or latent_ndim not in (4, 5):
             raise ValueError(f"invalid arch latent_ndim: {latent_ndim!r}")
-        return cls(id=id_, family=family, kind=kind, downscale=downscale, latent_ndim=latent_ndim, **ints)
+        has_guidance = d.get("has_guidance", False)
+        if not isinstance(has_guidance, bool):
+            raise ValueError(f"invalid arch has_guidance: {has_guidance!r}")
+        raw_ce = d.get("context_extra", ())
+        if not isinstance(raw_ce, (list, tuple)) or any(not common.is_int(v, 1) for v in raw_ce):
+            raise ValueError(f"invalid arch context_extra: {raw_ce!r}")
+        return cls(
+            id=id_,
+            family=family,
+            kind=kind,
+            downscale=downscale,
+            latent_ndim=latent_ndim,
+            has_guidance=has_guidance,
+            context_extra=tuple(int(v) for v in raw_ce),
+            **ints,
+        )
 
 
 def dit_head_dim(kind: str, module) -> int:
-    if module is not None:
-        if kind == "anima" and getattr(module, "blocks", None):
-            return int(getattr(getattr(module.blocks[0], "self_attn", None), "head_dim", 128))
-        if kind == "moss_image" and getattr(module, "layers", None):
-            w = getattr(getattr(module.layers[0], "q_norm", None), "weight", None)
-            if w is not None:
-                return int(w.shape[0])
-    return 128
+    spec = dit_specs.spec_for(kind)
+    return spec.head_dim(module) if spec is not None and spec.head_dim is not None else 128
 
 
 def loaded_model():
@@ -143,23 +169,17 @@ def unet_config(patcher) -> dict:
     return {k: v for k, v in mc.unet_config.items() if k not in _IGNORED_CONFIG}
 
 
-def _moss_context_dim(module, config: dict):
-    text_proj = getattr(getattr(module, "text_embedder", None), "proj", None)
-    if text_proj is not None:
-        in_f = getattr(text_proj, "in_features", None)
-        if common.is_int(in_f, 1):
-            return in_f
-        w = getattr(text_proj, "weight", None)
-        if w is not None and len(w.shape) >= 2:
-            return int(w.shape[1])
-    return config.get("text_dim", 4096)
-
-
 def _supported(module, patcher):
     mc = compat.model_config(patcher)
     if mc is None or not hasattr(mc, "unet_config"):
         return None
     mod_type = type(module)
+    if getattr(mc, "nunchaku", False) or any(c.__name__ == "NunchakuModelMixin" for c in mod_type.__mro__):
+        return None
+    if callable(getattr(module, "modules", None)) and any(
+        hasattr(m, "qweight") and not isinstance(getattr(m, "weight", None), torch.Tensor) for m in module.modules()
+    ):
+        return None
     ratio = getattr(getattr(mc, "latent_format", None), "spacial_downscale_ratio", None)
     if mod_type is compat.unet_class() and not getattr(module, "predict_codebook_ids", False):
         if ratio not in (None, 8):  # reject 16x UNets like Mugen
@@ -179,30 +199,15 @@ def _supported(module, patcher):
         mult = 8 * 2 ** (len(config.get("channel_mult", (1, 2, 4, 4))) - 1)  # VAE 8x, then 2x per UNet downsampling
         return config, dict(in_channels=int(in_ch), context_dim=int(ctx), adm_channels=int(adm), multiple=mult)
 
-    anima_cls = compat.anima_class()
-    if anima_cls is not None and mod_type is anima_cls:
-        if ratio not in (None, 8):
-            return None
-        config = unet_config(patcher)
-        in_ch = getattr(module, "in_channels", config.get("in_channels"))
-        out_ch = getattr(module, "out_channels", config.get("out_channels"))
-        ctx = config.get("crossattn_emb_channels", 1024)
-        patch_s = getattr(module, "patch_spatial", config.get("patch_spatial", 2))
-        patch_t = getattr(module, "patch_temporal", config.get("patch_temporal", 1))
-        if not (common.is_int(in_ch, 1) and common.is_int(out_ch, 1) and common.is_int(ctx, 1) and patch_s == 2 and patch_t == 1 and getattr(module, "blocks", None)):
-            return None
-        return config, dict(in_channels=int(in_ch), context_dim=int(ctx), adm_channels=0, multiple=8 * int(patch_s), kind="anima", downscale=8, latent_ndim=5)
-
-    moss_cls = compat.moss_class()
-    if moss_cls is not None and mod_type is moss_cls:
-        if ratio not in (None, 16):
-            return None
-        config = unet_config(patcher)
-        in_ch = getattr(module, "latent_channels", config.get("latent_channels", 128))
-        ctx = _moss_context_dim(module, config)
-        if not (common.is_int(in_ch, 1) and common.is_int(ctx, 1) and getattr(module, "layers", None)):
-            return None
-        return config, dict(in_channels=int(in_ch), context_dim=int(ctx), adm_channels=0, multiple=16, kind="moss_image", downscale=16, latent_ndim=4)
+    config = None
+    for spec in dit_specs.all_specs():
+        cls = compat.dit_class(spec.kind)
+        if cls is not None and mod_type is cls:
+            if config is None:
+                config = unet_config(patcher)
+            found = spec.detect(module, config, ratio)
+            if found is not None:
+                return config, found
 
     return None
 
@@ -219,7 +224,15 @@ def detect(patcher=None):
     found = _supported(module, patcher)
     if found is not None:
         config, spec = found
-        shapes = sorted((k, list(v.shape)) for k, v in compat.module_params(module).items() if not k.endswith(_IGNORED_WEIGHTS))
+        backup = getattr(patcher, "backup", None) or {}
+        shapes = []
+        for k, v in compat.module_params(module).items():
+            if k.endswith(_IGNORED_WEIGHTS):
+                continue
+            orig = backup.get("diffusion_model." + k)
+            orig_w = getattr(orig, "weight", orig) if orig is not None else None
+            shapes.append((k, list(compat.logical_shape(orig_w if orig_w is not None else v))))
+        shapes.sort()
         family = type(compat.model_config(patcher)).__name__
         digest = hashlib.sha256(json.dumps([sorted((k, repr(v)) for k, v in config.items()), shapes]).encode()).hexdigest()
         arch = Arch(id=f"{family.lower()}-{digest[:10]}", family=family, **spec)

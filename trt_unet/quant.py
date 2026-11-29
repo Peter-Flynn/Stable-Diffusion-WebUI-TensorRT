@@ -186,7 +186,7 @@ def param_count(module) -> int:
     for p in module.parameters():
         if id(p) not in seen:
             seen.add(id(p))
-            total += int(math.prod(p.shape))
+            total += int(math.prod(compat.logical_shape(p)))
     return total
 
 
@@ -265,6 +265,12 @@ _SIBLING_ATTN = (
 _SIBLING_PAIRS = (("ffn_up", "ffn_gate"), ("gate_proj", "up_proj"), ("w1", "w3"))
 
 
+def _spec_sibling_groups() -> tuple:
+    from . import dit_specs
+
+    return tuple(dict.fromkeys(g for s in dit_specs.all_specs() for g in s.sibling_groups))
+
+
 def shared_input_siblings(weight_name: str) -> tuple:
     """Returns checkpoint weight names guaranteed to share the exact same input activation tensor as `weight_name`."""
     base = base_weight_name(weight_name)
@@ -277,12 +283,13 @@ def shared_input_siblings(weight_name: str) -> tuple:
     parent_leaf = parent.rsplit(".", 1)[-1]
     for q, k, v in _SIBLING_ATTN:
         if leaf in (q, k, v):
-            if parent_leaf in ("self_attn", "attn1"):
+            if parent_leaf in ("self_attn", "attn1", "attn"):
                 return tuple(f"{parent}.{s}.weight" for s in (q, k, v))
-            # cross_attn.q_proj takes image tokens while k/v take text context, so never group Q with K/V.
+            # cross_attn.q_proj / attn2.to_q take image tokens while k/v take text context, so never group Q with K/V.
             return (f"{parent}.{k}.weight", f"{parent}.{v}.weight") if leaf in (k, v) else (base,)
-    if leaf in ("q", "k", "v") and parent_leaf == "proj":
-        return tuple(f"{parent}.{s}.weight" for s in ("q", "k", "v"))
+    for p_match, leaves in _spec_sibling_groups():
+        if leaf in leaves and (p_match == "*" or parent_leaf == p_match):
+            return tuple(f"{parent}.{s}.weight" for s in leaves)
     for pair in _SIBLING_PAIRS:
         if leaf in pair:
             return tuple(f"{parent}.{s}.weight" for s in pair)
@@ -304,7 +311,7 @@ def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
         w_name = f"{mod_name}.weight" if mod_name else "weight"
         b_entry = backup.get("diffusion_model." + w_name)
         w = getattr(b_entry, "weight", b_entry) if b_entry is not None else w_param
-        shape = tuple(getattr(w, "shape", ()))
+        shape = compat.logical_shape(w)
         if len(shape) != 2 or shape[0] < MIN_QUANT_DIM or shape[1] < MIN_QUANT_DIM:
             continue
         entry = (w_name, w, mod, shape)
@@ -322,15 +329,16 @@ def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
         counts[fmt] = counts.get(fmt, 0) + 1
         if fmt is not None and lbl and fmt not in labels:
             labels[fmt] = lbl
+        is_gguf = getattr(w, "gguf_cls", None) is not None
         elig = (
-            (FP4, not _fp4_uses_fp8_fallback(w_name, arch=arch) and shape[1] % FP4_BLOCK_SIZE == 0),
-            (MXFP8, shape[1] % MXFP8_BLOCK_SIZE == 0),
-            (INT8, not int8_skips or not any(s in w_name for s in int8_skips)),
+            (FP4, not _fp4_uses_fp8_fallback(w_name, arch=arch) and shape[1] % FP4_BLOCK_SIZE == 0, not is_gguf or shape[1] % 64 == 0),
+            (MXFP8, shape[1] % MXFP8_BLOCK_SIZE == 0, True),
+            (INT8, not int8_skips or not any(s in w_name for s in int8_skips), True),
         )
-        for p, ok in elig:
+        for p, ok, can_pass in elig:
             if ok:
                 native_counts[p][1] += 1
-                if fmt == p:
+                if fmt == p and can_pass:
                     native_counts[p][0] += 1
     return CheckpointQuantInfo(
         total=len(entries),
@@ -400,7 +408,8 @@ def _eligible_weight(name: str, dims: list, precision: str, arch=None) -> bool:
     if len(dims) != 2 or not name.endswith(".weight") or dims[0] < MIN_QUANT_DIM or dims[1] < MIN_QUANT_DIM:
         return False
     prefixes = _arch_opt(arch, "quant_prefixes")
-    if not prefixes or not name.startswith(prefixes) or "adaln" in name or "norm" in name:
+    low = name.lower()
+    if not prefixes or not name.startswith(prefixes) or "adaln" in low or "norm" in low:
         return False
     int8_skips = _arch_opt(arch, "int8_skip_substrings")
     if precision == INT8 and int8_skips and any(s in name for s in int8_skips):
@@ -895,9 +904,9 @@ class _CalibProxy:
         if use_staging and staging is not None:
             t_dev = staging.stage(base_t)
         else:
-            t_dev = base_t if (isinstance(base_t, torch.Tensor) and base_t.device == dev) else base_t.to(dev)
-        if source.needs_gpu(p_name):
-            return source.apply_on_gpu(p_name, t_dev, dtype)
+            t_dev = base_t if (isinstance(base_t, torch.Tensor) and base_t.device == dev) else compat.move_weight(base_t, dev)
+        if source.needs_gpu(p_name, dtype):
+            return source.apply_on_gpu(p_name, t_dev, dtype, device=dev)
         return t_dev.to(dtype) if cast_plain else t_dev
 
     def __getattr__(self, attr: str):
@@ -906,7 +915,7 @@ class _CalibProxy:
             return self._wrap(val, attr)
         if isinstance(val, torch.Tensor):
             source, dev, _, _, _ = self._ctx
-            if attr in ("weight", "bias"):
+            if isinstance(val, torch.nn.Parameter):
                 p_name = self._child_prefix(attr)
                 if source.has(p_name):
                     return self._load(p_name, torch.float32, cast_plain=False)
@@ -949,9 +958,12 @@ class _CalibProxy:
 
 def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
     """Measures per-Linear activation max(|x|) via one batched B=3 128x128 streaming pass (<150 MB VRAM)."""
-    from . import dit
+    from . import dit_specs
 
     if arch is None or not getattr(arch, "is_dit", False) or source is None:
+        return {}
+    spec = dit_specs.spec_for(arch.kind)
+    if spec is None:
         return {}
     dtype, fp32_res = compute_dtype(kind), uses_fp32_residual(kind)
     patch_sig = source.all_patches_signature() if callable(getattr(source, "all_patches_signature", None)) else ()
@@ -971,17 +983,18 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
         try:
             with torch.inference_mode():
                 t = torch.tensor(sigmas, device=dev, dtype=torch.float32)
-                if arch.kind in ("anima", "moss_image"):
-                    is_anima = arch.kind == "anima"
-                    h, w, seq, ctx_scale = (16, 16, 16, 0.25) if is_anima else (8, 8, 32, 2.0)
-                    shape = arch.latent_shape(1, h, w, arch.in_channels)
-                    x = torch.cat([torch.randn(shape, generator=gen, device=dev, dtype=dtype) * s for s in x_stds], dim=0)
-                    ctx = torch.randn((len(sigmas), seq, arch.context_dim), generator=gen, device=dev, dtype=dtype) * ctx_scale
-                    if is_anima:
-                        dit.anima_traceable_forward(proxy, x, t, ctx, dit.anima_rope(dm, h, w, dev), fp32_residual=fp32_res)
-                    else:
-                        ri, rt = dit.moss_rope(dm, h, w, seq, dev)
-                        dit.moss_traceable_forward(proxy, x, t, ctx, ri, rt, fp32_residual=fp32_res)
+                h, w, seq, ctx_scale = spec.calib_shape
+                shape = arch.latent_shape(1, h, w, arch.in_channels)
+                x = torch.cat([torch.randn(shape, generator=gen, device=dev, dtype=dtype) * s for s in x_stds], dim=0)
+                ctx = torch.randn((len(sigmas), seq, *arch.context_extra, arch.context_dim), generator=gen, device=dev, dtype=dtype) * ctx_scale
+                feed = {"sample": x, "timesteps": t, "encoder_hidden_states": ctx}
+                if arch.adm_channels:
+                    feed["y"] = torch.randn((len(sigmas), arch.adm_channels), generator=gen, device=dev, dtype=dtype)
+                if arch.has_guidance:
+                    feed["guidance"] = torch.full((len(sigmas),), 3.5, device=dev, dtype=torch.float32)
+                spec.runtime_extra_feed(arch, dm, feed, h, w, None, dev)
+                ordered = [feed[n] for n in spec.input_names(arch)]
+                spec.trace_forward(proxy, *ordered, fp32_residual=fp32_res)
                 keys = list(stats)
                 vals = torch.stack([stats[k] for k in keys]).cpu().tolist() if keys else []
         except Exception as e:
