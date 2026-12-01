@@ -32,7 +32,7 @@ _OFFER_PRIORITY = 2  # VmOfferPriorityLow: Windows discards lower priorities fir
 
 
 def _fill_workers() -> int:
-    return min(4, max(1, (os.cpu_count() or 2) // 2))
+    return min(8, max(1, os.cpu_count() or 2))
 
 
 _WORK_POOL = None

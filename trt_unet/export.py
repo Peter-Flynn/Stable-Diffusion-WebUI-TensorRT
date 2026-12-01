@@ -817,7 +817,98 @@ def _build_plan(job: dict, folder: str, step, strip: bool = True) -> dict:
 
 
 def _build_batch(batch_job: dict, folder: str, step) -> dict:
-    return _run_job(batch_job, os.path.join(folder, "batch.json"), step)
+    items = batch_job.get("jobs") or []
+    use_par = (
+        batch_job.get("parallel")
+        and len(items) >= 4
+        and run_builder is _ORIG_RUN_BUILDER
+        and os.environ.get("TRT_EXTENSION_PARALLEL_STRIPS", "1").lower() not in ("0", "false", "no")
+    )
+    if not use_par:
+        return _run_job(batch_job, os.path.join(folder, "batch.json"), step)
+
+    free_vram = 0
+    with contextlib.suppress(Exception):
+        free_vram = common.free(common.device(), trim=False)
+    vram_workers = max(1, int(free_vram // (2 << 30))) if free_vram > 0 else 1
+    cpu_workers = max(1, (os.cpu_count() or 2) // 2)
+    n_workers = min(4, cpu_workers, vram_workers, len(items) // 2)
+    if n_workers < 2:
+        return _run_job(batch_job, os.path.join(folder, "batch.json"), step)
+
+    import concurrent.futures
+
+    shards = [items[w::n_workers] for w in range(n_workers)]
+    primary = _active_worker
+    owned = []
+    workers = []
+    if primary is not None:
+        workers.append(primary)
+    else:
+        w0 = _BuilderWorker(batch_job.get("timing_cache"))
+        owned.append(w0)
+        workers.append(w0)
+    for _ in range(1, n_workers):
+        extra = _BuilderWorker(None)
+        owned.append(extra)
+        workers.append(extra)
+
+    n_total = len(items)
+    prog_lock = threading.Lock()
+    shard_done = [0.0] * n_workers
+
+    def _run_shard(idx: int) -> dict:
+        shard = shards[idx]
+        sub_base = {k: v for k, v in batch_job.items() if k not in ("jobs", "parallel")}
+        if idx > 0:
+            # Extra workers skip timing-cache I/O so there is zero concurrent file write contention.
+            sub_base["timing_cache"] = None
+            shard = [{**j, "timing_cache": None} for j in shard]
+        sub_job = {**sub_base, "jobs": shard}
+
+        def _shard_step(frac: float, text: str):
+            if step is None:
+                return
+            with prog_lock:
+                shard_done[idx] = max(0.0, min(1.0, frac)) * len(shard)
+                step(sum(shard_done) / n_total, text)
+
+        return workers[idx].run(sub_job, _shard_step if step is not None else None)
+
+    shard_results = []
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="trt-strip-build") as ex:
+            fs = []
+            try:
+                for i in range(n_workers):
+                    fs.append(ex.submit(_run_shard, i))
+                shard_results = [f.result() for f in fs]
+            finally:
+                if fs:
+                    concurrent.futures.wait(fs)
+    finally:
+        for w in owned:
+            with contextlib.suppress(Exception):
+                w.close()
+
+    all_res, mem_warn, first_err, retry_no_strip, failed_key = [], 0, None, False, None
+    for res in shard_results:
+        all_res.extend(res.get("results") or ())
+        mem_warn += res.get("memory_warnings") or 0
+        if not res.get("ok") and first_err is None:
+            first_err = res.get("error") or "strip build failed"
+            retry_no_strip = bool(res.get("retry_without_strip"))
+            failed_key = res.get("failed_key")
+    if first_err is not None:
+        return {
+            "ok": False,
+            "error": first_err,
+            "results": all_res,
+            "memory_warnings": mem_warn,
+            "retry_without_strip": retry_no_strip,
+            "failed_key": failed_key,
+        }
+    return {"ok": True, "error": None, "results": all_res, "memory_warnings": mem_warn}
 
 
 SHALLOW_SHARE = 0.15

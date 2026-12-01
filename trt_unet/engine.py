@@ -252,6 +252,7 @@ class Engine:
         self._is_twin = False
         self._alt = None
         self._last_evicted_key = None
+        self._calls_on_key = 0
         self._graph = self._graph_key = self._graph_arena_version = None
         self._graph_in = self._graph_out = None
         self._graph_warmup_key = None
@@ -393,6 +394,7 @@ class Engine:
         self._drop_alt()
         self._drop_graph()
         self._last_evicted_key = None
+        self._calls_on_key = 0
         if self.context is not None:
             dev = common.device()
             with common.on_device(dev), gpu.owner(self.owner), gpu.synced_free(dev):
@@ -407,6 +409,7 @@ class Engine:
     def unload(self):
         self._drop_graph()
         self._last_evicted_key = None
+        self._calls_on_key = 0
         self._graph_failed.clear()
         if self._alt is not None or self.context is not None or self.engine is not None:
             dev = common.device()
@@ -1086,32 +1089,36 @@ class Engine:
                 shapes[name] = tuple(t.shape)
             skey = (profile, tuple((name, shapes[name]) for name, _ in self._inputs))
 
-            # Lazy twin IExecutionContext for alternating shape pairs (A -> B -> A) such as MOSS unequal-length CFG or
-            # batched B=2 <-> B=1 CFG shortcuts, preventing per-step shape thrashing and CUDA graph invalidation.
-            if not self._is_twin and self.context is not None and self.ran and skey != self._active_key:
-                if self._alt is not None:
-                    if self._alt._active_key == skey:
-                        try:
-                            return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
-                        except torch.cuda.OutOfMemoryError:
-                            self._drop_alt()
-                elif skey == self._last_evicted_key:
-                    has_room = False
-                    with contextlib.suppress(Exception):
-                        has_room = common.free(dev, trim=False) >= (256 << 20)
-                    if has_room:
-                        alt = self.twin()
-                        try:
-                            out = alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
-                            self._alt = alt
-                            return out
-                        except Exception:
-                            alt._drop_context()
-                            alt.engine = None
-                            if alt.extra:
-                                gpu.unloaded(alt.owner, alt.extra)
-                                alt.extra = 0
-                self._last_evicted_key = self._active_key
+            # Lazy twin IExecutionContext for rapid alternating shape pairs (A -> B -> A within a pass) such as MOSS
+            # unequal-length CFG or batched B=2 <-> B=1 CFG shortcuts, without spawning across separate Hires. fix passes.
+            if not self._is_twin and self.context is not None and self.ran:
+                if skey == self._active_key:
+                    self._calls_on_key += 1
+                else:
+                    if self._alt is not None:
+                        if self._alt._active_key == skey:
+                            try:
+                                return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
+                            except torch.cuda.OutOfMemoryError:
+                                self._drop_alt()
+                    elif skey == self._last_evicted_key and self._calls_on_key <= 4:
+                        has_room = False
+                        with contextlib.suppress(Exception):
+                            has_room = common.free(dev, trim=False) >= (256 << 20)
+                        if has_room:
+                            alt = self.twin()
+                            try:
+                                out = alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
+                                self._alt = alt
+                                return out
+                            except Exception:
+                                alt._drop_context()
+                                alt.engine = None
+                                if alt.extra:
+                                    gpu.unloaded(alt.owner, alt.extra)
+                                    alt.extra = 0
+                    self._last_evicted_key = self._active_key
+                    self._calls_on_key = 1
 
             return self._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
 
@@ -1120,6 +1127,8 @@ class Engine:
         if self._alt is not None:
             self._alt._drop_graph()
             self._alt.memory_bound = False
+        self._last_evicted_key = None
+        self._calls_on_key = 0
         self.arena.release()
         self.memory_bound = False
 
