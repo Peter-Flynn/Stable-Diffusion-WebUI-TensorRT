@@ -200,6 +200,7 @@ class DiTSchedule:
         self.index = self.sigmas = self._levels = self._undecided = None
         self.region = self.idle = self.done = False
         self._progress = 0.0
+        self._progress_offset = 0.0
         self._total_steps = 20
         self._cond_scale = 5.0
         self._asymmetric_cfg = self._no_skip = self._step_used_cfg_shortcut = False
@@ -301,6 +302,10 @@ class DiTSchedule:
                 pass
         if steps:
             self._total_steps = int(steps)
+        if self.sigmas is not None and steps and len(self.sigmas) > int(steps) + 1:
+            self._progress_offset = max(0.0, min(0.95, 1.0 - int(steps) / float(len(self.sigmas) - 1)))
+        else:
+            self._progress_offset = 0.0
         prog_step = (step + 1 if index else 0) / max(1, self._total_steps)
         if self._levels is None and total:
             prog_step = max(prog_step, index / max(1, int(total)))
@@ -397,8 +402,11 @@ class DiTSchedule:
                     st.reset()
                     self._cfg.clear_skey(skey)
 
+    def _sched_progress(self) -> float:
+        return self._progress_offset + (1.0 - self._progress_offset) * self._progress
+
     def _effective_tol(self, base_tol: float) -> float:
-        return base_tol if (base_tol <= 0.0 or base_tol == math.inf) else base_tol / propagation_gain(self._progress)
+        return base_tol if (base_tol <= 0.0 or base_tol == math.inf) else base_tol / propagation_gain(self._sched_progress())
 
     def _active_forecaster(self, st: _BranchState, bkey: tuple = None) -> str:
         if self.method != "auto":
@@ -494,7 +502,7 @@ class DiTSchedule:
             or not self.region
             or self.done
             or self.adaptive_cos <= 0.0
-            or self._progress < 0.50
+            or self._sched_progress() < 0.50
             or skey in self._volatile_skeys
         ):
             return False
@@ -514,7 +522,7 @@ class DiTSchedule:
         boosted = skey in self._cfg.boost_skeys
         fc_max = min(4, self.fc_max_consec + 1) if boosted else self.fc_max_consec
         fc_start = min(self.fc_start, max(self.warmup + 0.05, self.fc_start - 0.10)) if boosted else self.fc_start
-        if self._progress < fc_start - 1e-6 or self._cfg.delta_consec.get(skey, 0) >= fc_max:
+        if self._sched_progress() < fc_start - 1e-6 or self._cfg.delta_consec.get(skey, 0) >= fc_max:
             return False
         if self.fc_tol < math.inf:
             kf = self._cfg.delta_kf.get(skey)
@@ -733,7 +741,7 @@ class DiTSchedule:
 
         if tag in (0, 1) and skey not in self._volatile_skeys and not self._asymmetric_cfg:
             if not self._cfg.update_pair(
-                skey, self.index, self._progress, self._cond_scale, self.adaptive_cos, self._readback, self._weighted_rel_err, same_latent=same_latent
+                skey, self.index, self._sched_progress(), self._cond_scale, self.adaptive_cos, self._readback, self._weighted_rel_err, same_latent=same_latent
             ):
                 self._disable_cfg(no_skip=True)
 

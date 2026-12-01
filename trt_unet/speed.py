@@ -13,6 +13,7 @@ WARMUP = 0.15
 TAIL = 0.05
 QUALITY = 0.8
 MIN_STEPS = 12
+PARTIAL_MIN_STEPS = 6
 CHECKS = 4
 FAR = 2
 STALE = 8
@@ -43,8 +44,10 @@ def window_bounds(warmup: float, tail: float, levels, total, steps) -> tuple:
 
 def window_state(warmup: float, tail: float, min_steps: int, sigmas, levels, index: int, total, steps, step, done: bool) -> tuple:
     if levels is None and sigmas is not None and steps and len(sigmas) > steps:
-        levels = [-v for v in sigmas[-(steps + 1):]]  # img2img samples the schedule's last steps
-    idle = not total or not steps or steps < min_steps
+        levels = [-v for v in sigmas[-(steps + 1):]]  # img2img / Hires. fix samples the schedule's last steps
+    full_steps = (len(sigmas) - 1) if (sigmas is not None and steps and len(sigmas) > steps + 1) else steps
+    min_needed = PARTIAL_MIN_STEPS if (full_steps and steps and full_steps > steps and full_steps >= min_steps) else min_steps
+    idle = not total or not steps or steps < min_needed
     if not idle:
         start, end = window_bounds(warmup, tail, levels, total, steps)
         pos = (step + 1 if index else 0) if levels is not None else index

@@ -40,7 +40,7 @@ def _identity(value):
 _BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 
 
-def checksum(t: torch.Tensor) -> int:
+def checksum_tensor(t: torch.Tensor) -> torch.Tensor:
     # The tensor's raw bits summed as int64 words, on its own device: exact for every dtype (FP8, BF16 included),
     # changes with any value, much faster than hashing, and no copy from VRAM to RAM.
     flat = t.detach().reshape(-1)
@@ -52,7 +52,11 @@ def checksum(t: torch.Tensor) -> int:
     total = flat[:whole].view(torch.int64).sum()
     if whole < flat.numel():
         total = total + flat[whole:].view(_BITS[size]).sum(dtype=torch.int64)
-    return int(total)
+    return total
+
+
+def checksum(t: torch.Tensor) -> int:
+    return int(checksum_tensor(t))
 
 
 def _head_bytes(t: torch.Tensor, limit: int, *, to_cpu: bool = True) -> torch.Tensor:

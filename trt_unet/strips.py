@@ -854,8 +854,16 @@ class Decode:
         return res
 
     def _out(self, t):
-        if not t.is_cuda and self.copy_stream is not None:
-            self.copy_stream.synchronize()  # permute() below materializes on CPU before H2D copy
+        if not t.is_cuda:
+            if self.copy_stream is not None:
+                self.copy_stream.synchronize()
+            if self.device.type == "cuda":
+                need = t.numel() * t.element_size() * 2 + (64 << 20)
+                try:
+                    if common._free_now(self.device, trim_cache=False) >= need:
+                        return t.to(self.device, non_blocking=True).permute(1, 0, 2).unsqueeze(0).contiguous()
+                except Exception:
+                    pass
         out = torch.empty((1, t.shape[1], t.shape[0], t.shape[2]), dtype=t.dtype, device=self.device)
         out[0].copy_(t.permute(1, 0, 2))
         return out
