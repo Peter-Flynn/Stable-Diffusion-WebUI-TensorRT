@@ -2,6 +2,7 @@ import atexit
 import contextlib
 import ctypes
 import math
+import mmap
 import os
 import time
 import weakref
@@ -21,6 +22,7 @@ _unsettable = set()
 # encode. Every engine run then waits for the GPU, so everything is slower.
 PROFILE = os.environ.get("TRT_EXTENSION_PROFILE", "").lower() in ("1", "true", "yes")
 CUDA_GRAPH = os.environ.get("TRT_EXTENSION_CUDA_GRAPH", "1").lower() not in ("0", "false", "no")
+ASYNC_REFIT = os.environ.get("TRT_EXTENSION_ASYNC_REFIT", "1").lower() not in ("0", "false", "no")
 _layer_times = {}
 
 _TRT_INT8 = getattr(trt.DataType, "INT8", None)
@@ -300,12 +302,21 @@ class Engine:
     def load(self, serialized=None) -> float:
         start = time.perf_counter()
         LOGGER.clear()
-        plan = serialized
-        if plan is None:
-            with open(self.plan_path, "rb") as f:
-                plan = f.read()
+        with contextlib.ExitStack() as stack:
+            plan = serialized
+            if plan is None:
+                f = stack.enter_context(open(self.plan_path, "rb"))
+                try:
+                    mm = stack.enter_context(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
+                    if hasattr(mm, "madvise") and hasattr(mmap, "MADV_SEQUENTIAL"):
+                        with contextlib.suppress(OSError):
+                            mm.madvise(mmap.MADV_SEQUENTIAL)
+                    plan = mm
+                except (OSError, ValueError):
+                    plan = f.read()
+            with common.on_device():
+                self.engine = _deserialize(plan, self.owner)
         with common.on_device():
-            self.engine = _deserialize(plan, self.owner)
             if self.engine is None:
                 said = LOGGER.errors[-1] if LOGGER.errors else "no reason given"
                 other = "" if LOGGER.out_of_memory else other_tensorrt()
@@ -381,7 +392,8 @@ class Engine:
         self._drop_graph()
         self._last_evicted_key = None
         if self.context is not None:
-            with common.on_device(), gpu.owner(self.owner):
+            dev = common.device()
+            with common.on_device(dev), gpu.owner(self.owner), gpu.synced_free(dev):
                 before = gpu.ledger(self.owner)
                 self.context = None
                 freed = min(self.extra, max(0, before - gpu.ledger(self.owner)))
@@ -396,9 +408,7 @@ class Engine:
         self._graph_failed.clear()
         if self._alt is not None or self.context is not None or self.engine is not None:
             dev = common.device()
-            with common.on_device(dev), gpu.owner(self.owner):
-                with contextlib.suppress(Exception):
-                    torch.cuda.synchronize(dev)
+            with common.on_device(dev), gpu.owner(self.owner), gpu.synced_free(dev):
                 self._drop_alt()
                 self.context = None  # before the engine it belongs to
                 self.engine = None
@@ -530,10 +540,30 @@ class Engine:
 
                             def flush():
                                 nonlocal gpu_bytes
-                                while gpu_batch:
+                                if not gpu_batch:
+                                    return
+                                if len(gpu_batch) == 1:
                                     name, proto, t = gpu_batch.pop(0)
                                     bind(name, proto, t.to("cpu").contiguous(), trt.TensorLocation.HOST)
+                                    gpu_bytes = 0
+                                    return
+                                by_dt = {}
+                                for name, proto, t in gpu_batch:
+                                    t_c = t.contiguous()
+                                    by_dt.setdefault(t_c.dtype, []).append((name, proto, t_c.reshape(-1), t_c.shape))
+                                gpu_batch.clear()
                                 gpu_bytes = 0
+                                for items in by_dt.values():
+                                    if len(items) == 1:
+                                        name, proto, flat, shape = items[0]
+                                        bind(name, proto, flat.to("cpu").reshape(shape), trt.TensorLocation.HOST)
+                                        continue
+                                    joined = torch.cat([flat for _, _, flat, _ in items]).to("cpu")
+                                    off = 0
+                                    for name, proto, flat, shape in items:
+                                        n = flat.numel()
+                                        bind(name, proto, joined[off : off + n].reshape(shape), trt.TensorLocation.HOST)
+                                        off += n
 
                             def bind_tensor(name, proto, t, allow_device: bool = True):
                                 nonlocal gpu_bytes
@@ -782,13 +812,26 @@ class Engine:
                                     seen_in_chunk.add(name)
                                 flush()
                             done.update(seen_in_chunk)
-                            if has_device:
-                                torch.cuda.synchronize(dev)  # TensorRT reads DEVICE weights on its own stream
-                                stager.clear_pinned()
-                            try:
-                                ok = refitter.refit_cuda_engine()
-                            finally:
-                                refitter.release_refit_resources()  # otherwise the refit's scratch VRAM stays allocated for the engine's lifetime
+                            use_async = ASYNC_REFIT and dev.type == "cuda" and callable(getattr(refitter, "refit_cuda_engine_async", None))
+                            if use_async:
+                                try:
+                                    with _non_default_stream(dev, 0) as run_stream:
+                                        try:
+                                            ok = refitter.refit_cuda_engine_async(run_stream)
+                                        finally:
+                                            torch.cuda.current_stream(dev).synchronize()
+                                finally:
+                                    if has_device:
+                                        stager.sync_copy()
+                                    refitter.release_refit_resources()  # otherwise the refit's scratch VRAM stays allocated for the engine's lifetime
+                            else:
+                                if has_device:
+                                    torch.cuda.synchronize(dev)  # TensorRT reads DEVICE weights on its own stream
+                                    stager.clear_pinned()
+                                try:
+                                    ok = refitter.refit_cuda_engine()
+                                finally:
+                                    refitter.release_refit_resources()  # otherwise the refit's scratch VRAM stays allocated for the engine's lifetime
                         finally:
                             refitter = None  # py::keep_alive pins self.engine if left in an exception traceback
                             gpu_batch.clear()

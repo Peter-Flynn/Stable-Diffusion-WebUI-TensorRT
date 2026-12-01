@@ -35,6 +35,21 @@ def _fill_workers() -> int:
     return min(4, max(1, (os.cpu_count() or 2) // 2))
 
 
+_WORK_POOL = None
+_WORK_POOL_LOCK = threading.Lock()
+
+
+def _work_pool():
+    global _WORK_POOL
+    if _WORK_POOL is None:
+        with _WORK_POOL_LOCK:
+            if _WORK_POOL is None:
+                _WORK_POOL = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=_fill_workers(), thread_name_prefix="trt-refit-work"
+                )
+    return _WORK_POOL
+
+
 class _Memory:
     def __init__(self, nbytes: int):
         self.nbytes = nbytes
@@ -43,7 +58,12 @@ class _Memory:
         self._open = self._doomed = self._freed = False
         self._fill_done = threading.Event()
         self._fill_done.set()
+        self._give_done = threading.Event()
+        self._give_done.set()
         self._fill_error = None
+
+    def _can_async_give(self) -> bool:
+        return False
 
     def start_fill(self):
         with self._state:
@@ -69,38 +89,40 @@ class _Memory:
 
     def wait_fill(self):
         self._fill_done.wait()
+        self._give_done.wait()
 
     def _fill_chunks(self, total: int, copy_span, after_chunk=None) -> bool:
         workers = _fill_workers() if total >= (16 << 20) else 1
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
-        try:
-            for start in range(0, total, CHUNK):
-                if self._doomed:
-                    return False
-                end = min(start + CHUNK, total)
-                if pool is None:
-                    copy_span((start, end))
-                else:
-                    list(pool.map(copy_span, ((s, min(s + _FILL_SUB, end)) for s in range(start, end, _FILL_SUB))))
-                if after_chunk is not None:
-                    after_chunk(start, end)
-            return not self._doomed
-        finally:
-            if pool is not None:
-                pool.shutdown(wait=True)
+        pool = _work_pool() if workers > 1 else None
+        for start in range(0, total, CHUNK):
+            if self._doomed:
+                return False
+            end = min(start + CHUNK, total)
+            if pool is None:
+                copy_span((start, end))
+            else:
+                list(pool.map(copy_span, ((s, min(s + _FILL_SUB, end)) for s in range(start, end, _FILL_SUB))))
+            if after_chunk is not None:
+                after_chunk(start, end)
+        return not self._doomed
 
     @contextlib.contextmanager
     def open(self):
-        self._fill_done.wait()
-        with self._state:
-            try:
-                whole = not self._freed and not self._doomed and self._fill_error is None and self._take()
-            except Exception as e:
-                logger.warning(f"Couldn't check a kept engine's memory: {e}")
-                whole = False
-            if not whole:
-                self._release()
-            self._open = whole
+        while True:
+            self._fill_done.wait()
+            self._give_done.wait()
+            with self._state:
+                if not self._fill_done.is_set() or not self._give_done.is_set():
+                    continue
+                try:
+                    whole = not self._freed and not self._doomed and self._fill_error is None and self._take()
+                except Exception as e:
+                    logger.warning(f"Couldn't check a kept engine's memory: {e}")
+                    whole = False
+                if not whole:
+                    self._release()
+                self._open = whole
+                break
         if not whole:
             yield None
             return
@@ -111,15 +133,23 @@ class _Memory:
         finally:
             data.release()
             full.release()
+            run_async = False
             with self._state:
                 self._open = False
-                if self._doomed or not self._give():
+                if self._doomed:
                     self._release()
+                elif self._can_async_give():
+                    self._give_done.clear()
+                    run_async = True
+                elif not self._give():
+                    self._release()
+            if run_async:
+                _schedule_give(self)
 
     def free(self):
-        # Memory that's open or filling is freed when open()/fill exits.
+        # Memory that's open, filling, or giving is freed when that operation exits.
         with self._state:
-            if self._open or not self._fill_done.is_set():
+            if self._open or not self._fill_done.is_set() or not self._give_done.is_set():
                 self._doomed = True
             else:
                 self._release()
@@ -133,6 +163,7 @@ class _Memory:
 
     def intact(self) -> bool:
         self._fill_done.wait()
+        self._give_done.wait()
         return not self.freed and self._fill_error is None and self.resident() == self.size
 
 
@@ -150,6 +181,9 @@ class _LinuxMemory(_Memory):
         self._address = view.ctypes.data
         del view
         self._saved = np.empty((self.size // PAGE, 2), dtype=np.uint64)
+
+    def _can_async_give(self) -> bool:
+        return self.size >= (16 << 20)
 
     def _words(self):
         return np.frombuffer(self._map, dtype=np.uint64).reshape(-1, PAGE // 8)
@@ -187,40 +221,72 @@ class _LinuxMemory(_Memory):
     def _take(self) -> bool:
         words, saved = self._words(), self._saved
         n_pages = self.size // PAGE
-        w = sv = None
+        workers = _fill_workers() if n_pages >= 4096 else 1
         try:
-            for s in range(0, n_pages, _TAKE_STEP):
-                e = min(s + _TAKE_STEP, n_pages)
-                w, sv = words[s:e], saved[s:e]
-                # Check & restore word 0 (takes page back from kernel), then word 1 (catches reclaim between check & write).
-                if not (w[:, 0] == _MARKS[0]).all():
-                    return False
-                w[:, 0] = sv[:, 0]
-                if not (w[:, 1] == _MARKS[1]).all():
-                    return False
-                w[:, 1] = sv[:, 1]
-            return True
+            if workers <= 1:
+                for s in range(0, n_pages, _TAKE_STEP):
+                    e = min(s + _TAKE_STEP, n_pages)
+                    w, sv = words[s:e], saved[s:e]
+                    # Check & restore word 0 (takes page back from kernel), then word 1 (catches reclaim between check & write).
+                    if not (w[:, 0] == _MARKS[0]).all():
+                        return False
+                    w[:, 0] = sv[:, 0]
+                    if not (w[:, 1] == _MARKS[1]).all():
+                        return False
+                    w[:, 1] = sv[:, 1]
+                return True
+            aborted = [False]
+            chunk = (n_pages + workers - 1) // workers
+            spans = [(a, min(a + chunk, n_pages)) for a in range(0, n_pages, chunk)]
+
+            def take_span(span) -> bool:
+                a, b = span
+                for s in range(a, b, _TAKE_STEP):
+                    if aborted[0]:
+                        return False
+                    e = min(s + _TAKE_STEP, b)
+                    w, sv = words[s:e], saved[s:e]
+                    if not (w[:, 0] == _MARKS[0]).all():
+                        aborted[0] = True
+                        return False
+                    w[:, 0] = sv[:, 0]
+                    if not (w[:, 1] == _MARKS[1]).all():
+                        aborted[0] = True
+                        return False
+                    w[:, 1] = sv[:, 1]
+                return True
+
+            return all(_work_pool().map(take_span, spans))
         finally:
-            del w, sv, words, saved
+            del words, saved
 
     def _give(self) -> bool:
         words = self._words()
         n_pages = self.size // PAGE
+        workers = _fill_workers() if n_pages >= 4096 else 1
         try:
-            if n_pages >= 4096 and (os.cpu_count() or 1) >= 2:
-                mid = n_pages // 2
+            if self._doomed:
+                return False
+            if workers > 1:
+                chunk = (n_pages + workers - 1) // workers
+                spans = [(a, min(a + chunk, n_pages)) for a in range(0, n_pages, chunk)]
 
-                def mark(span):
+                def mark(span) -> bool:
                     a, b = span
                     for s in range(a, b, _TAKE_STEP):
+                        if self._doomed:
+                            return False
                         w = words[s : min(s + _TAKE_STEP, b)]
                         w[:, 0] = _MARKS[0]
                         w[:, 1] = _MARKS[1]
+                    return True
 
-                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                    list(pool.map(mark, ((0, mid), (mid, n_pages))))
+                if not all(_work_pool().map(mark, spans)):
+                    return False
             else:
                 words[:, 0], words[:, 1] = _MARKS
+            if self._doomed:
+                return False
             self._map.madvise(_MADV_FREE)
             return True
         except OSError:
@@ -261,7 +327,7 @@ class _LinuxMemory(_Memory):
         return int(np.count_nonzero(np.frombuffer(buf, dtype=np.uint64) >> np.uint64(63))) * PAGE  # bit 63: present
 
     def resident(self) -> int:
-        if self.freed or self._open or not self._fill_done.is_set() or not self.pagemap:
+        if self.freed or self._open or not self._fill_done.is_set() or not self._give_done.is_set() or not self.pagemap:
             return super().resident()
         present = self._pagemap_present()
         if present is None:
@@ -509,9 +575,52 @@ def _wait_pending():
         m.wait_fill()
 
 
+def _get_fill_exec():
+    global _fill_exec
+    if _fill_exec is None:
+        _fill_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="trt-refit-fill")
+    return _fill_exec
+
+
+def _schedule_give(memory: _Memory):
+    with _lock:
+        executor = _get_fill_exec()
+        _pending_fills.add(memory)
+
+    def _run():
+        ok = False
+        try:
+            if not memory._doomed and not memory._freed:
+                ok = memory._give()
+        except Exception:
+            ok = False
+        finally:
+            with _lock:
+                _pending_fills.discard(memory)
+            with memory._state:
+                if memory._doomed or not ok:
+                    memory._release()
+                memory._give_done.set()
+
+    try:
+        executor.submit(_run)
+    except BaseException:
+        with _lock:
+            _pending_fills.discard(memory)
+        ok = False
+        try:
+            if not memory._doomed and not memory._freed:
+                ok = memory._give()
+        except Exception:
+            ok = False
+        with memory._state:
+            if memory._doomed or not ok:
+                memory._release()
+            memory._give_done.set()
+
+
 def store_async(source, on_error=None):
     # Copies serialized buffer on a single-worker background thread so engine.unload() / next load can overlap.
-    global _fill_exec
     try:
         kind, why = _supported()
         if kind is None:
@@ -523,10 +632,8 @@ def store_async(source, on_error=None):
         raise
     memory.start_fill()
     with _lock:
-        if _fill_exec is None:
-            _fill_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="trt-refit-fill")
+        executor = _get_fill_exec()
         _pending_fills.add(memory)
-        executor = _fill_exec
 
     def _run():
         nonlocal source
@@ -643,6 +750,11 @@ def room(nbytes: int, key: str = None) -> bool:
     with _lock:
         if kind is _WindowsMemory:
             supply -= sum(entry.nbytes for entry in _kept.values())  # Windows can count offered memory as available
+        if fits(supply, commit):
+            _last.update(need=need, supply=supply, floor=floor, others=0)
+            if commit is not None:
+                _last["commit"] = commit
+            return True
         others = [k for k in _kept if k != key and _may_go(k, key)]
         gains = {k: (_kept[k].resident() if kind is _LinuxMemory else _kept[k].nbytes, _kept[k].nbytes) for k in others}
         _last.update(need=need, supply=supply, floor=floor, others=sum(ram for ram, _ in gains.values()))

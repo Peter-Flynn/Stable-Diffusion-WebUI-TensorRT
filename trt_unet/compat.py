@@ -761,6 +761,56 @@ def staged_views(tensors, offsets, gbuf) -> list:
     return [t if s is None else gbuf[s[0] : s[0] + s[1]].view(s[2]).view(s[3]) for t, s in zip(tensors, offsets)]
 
 
+_PIN_POOL_LOCK = None
+_PIN_POOL = []
+_PIN_POOL_IDLE = 0
+_PIN_POOL_CAP = 160 << 20
+
+
+def _pin_lock():
+    global _PIN_POOL_LOCK
+    if _PIN_POOL_LOCK is None:
+        import threading
+
+        _PIN_POOL_LOCK = threading.Lock()
+    return _PIN_POOL_LOCK
+
+
+def _acquire_pins(pin_nb: int) -> list:
+    global _PIN_POOL_IDLE
+    with _pin_lock():
+        _PIN_POOL_IDLE = 0
+        if len(_PIN_POOL) == 2 and _PIN_POOL[0].numel() >= pin_nb and _PIN_POOL[1].numel() >= pin_nb:
+            slabs = list(_PIN_POOL)
+            _PIN_POOL.clear()
+            return slabs
+        if _PIN_POOL:
+            _PIN_POOL.clear()
+    return [torch.empty(pin_nb, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+
+
+def _release_pins(slabs):
+    global _PIN_POOL_IDLE
+    if not slabs or len(slabs) != 2 or any(s.numel() > _PIN_POOL_CAP for s in slabs):
+        return
+    with _pin_lock():
+        if not _PIN_POOL or slabs[0].numel() > _PIN_POOL[0].numel():
+            _PIN_POOL[:] = slabs
+            _PIN_POOL_IDLE = 0
+
+
+def trim_pin_pool(force: bool = False):
+    global _PIN_POOL_IDLE
+    with _pin_lock():
+        if not _PIN_POOL:
+            _PIN_POOL_IDLE = 0
+            return
+        _PIN_POOL_IDLE += 1
+        if force or _PIN_POOL_IDLE >= 2:
+            _PIN_POOL.clear()
+            _PIN_POOL_IDLE = 0
+
+
 class WeightStager:
     """Reusable pinned-host + GPU staging buffers (single-stream or async double-buffered DMA)."""
 
@@ -768,18 +818,21 @@ class WeightStager:
         self.dev = torch.device(dev)
         self.dual = bool(dual_gpu)
         self.buf_nb = self.pin_nb = 0
-        self.pins = self.gpu_bufs = self.copy_stream = self.compute_stream = self.ev_copy = self.ev_use = None
+        self.pins = self._pin_backing = self.gpu_bufs = self.copy_stream = self.compute_stream = self.ev_copy = self.ev_use = None
         self.slot_used = [False, False]
         self.slot = 0
         self._keep_pinned = []
         if self.dev.type != "cuda" or gpu_size < (256 << 10):
             return
         pin_nb = min(gpu_size, max(0, pin_size))
+        acquired_pins = None
         try:
             with torch.cuda.device(self.dev):
                 self.gpu_bufs = [torch.empty(gpu_size, dtype=torch.uint8, device=self.dev) for _ in range(2 if self.dual else 1)]
                 if pin_nb > 0:
-                    self.pins = [torch.empty(pin_nb, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+                    acquired_pins = _acquire_pins(pin_nb)
+                    self._pin_backing = acquired_pins
+                    self.pins = [s[:pin_nb] for s in acquired_pins]
                 if self.dual or pin_nb > 0:
                     self.ev_copy = [torch.cuda.Event() for _ in range(2)]
                 if self.dual:
@@ -791,7 +844,9 @@ class WeightStager:
                     self.copy_stream.wait_event(self.ev_use[0])
             self.buf_nb, self.pin_nb = gpu_size, pin_nb
         except RuntimeError:
-            self.pins = self.gpu_bufs = self.copy_stream = self.compute_stream = self.ev_copy = self.ev_use = None
+            if acquired_pins is not None:
+                _release_pins(acquired_pins)
+            self.pins = self._pin_backing = self.gpu_bufs = self.copy_stream = self.compute_stream = self.ev_copy = self.ev_use = None
             self.buf_nb = self.pin_nb = 0
 
     def stage(self, base, lora_items=None):
@@ -870,17 +925,25 @@ class WeightStager:
         self._keep_pinned.clear()
 
     def release(self):
+        synced = True
         if self.dual:
             for s in (self.copy_stream, self.compute_stream):
                 if s is not None:
-                    with contextlib.suppress(Exception):
+                    try:
                         s.synchronize()
+                    except Exception:
+                        synced = False
         elif self.dev.type == "cuda" and (self.gpu_bufs is not None or self.pins is not None):
-            with contextlib.suppress(Exception):
+            try:
                 torch.cuda.current_stream(self.dev).synchronize()
+            except Exception:
+                synced = False
         self._keep_pinned.clear()
-        self.pins = self.gpu_bufs = self.copy_stream = self.compute_stream = self.ev_copy = self.ev_use = None
+        backing = self._pin_backing
+        self.pins = self._pin_backing = self.gpu_bufs = self.copy_stream = self.compute_stream = self.ev_copy = self.ev_use = None
         self.buf_nb = self.pin_nb = 0
+        if synced and backing is not None:
+            _release_pins(backing)
 
 
 def _fp8_scale_compatible(scale, shape) -> bool:

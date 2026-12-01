@@ -236,6 +236,44 @@ def _allocate(size: int, alignment: int) -> int:
     return address
 
 
+_synced_free_depth = {}  # dev_index -> refcount when caller already synchronized dev before bulk TRT teardown
+
+
+def _dev_key(dev) -> int:
+    if isinstance(dev, torch.device) and dev.index is not None:
+        return dev.index
+    try:
+        return torch.cuda.current_device()
+    except Exception:
+        return 0
+
+
+@contextlib.contextmanager
+def synced_free(dev=None):
+    """Synchronizes `dev` once so bulk TRT teardown skips redundant per-block cudaDeviceSynchronize calls."""
+    if dev is None:
+        dev = common.device()
+    if not isinstance(dev, torch.device) or dev.type != "cuda":
+        yield
+        return
+    synced = _sync_device(dev)
+    if not synced:
+        yield
+        return
+    key = _dev_key(dev)
+    with _lock:
+        _synced_free_depth[key] = _synced_free_depth.get(key, 0) + 1
+    try:
+        yield
+    finally:
+        with _lock:
+            left = _synced_free_depth.get(key, 1) - 1
+            if left > 0:
+                _synced_free_depth[key] = left
+            else:
+                _synced_free_depth.pop(key, None)
+
+
 def _free(memory) -> bool:
     global _pool_pending_bytes
     address = _pointer(memory)
@@ -251,14 +289,16 @@ def _free(memory) -> bool:
             over_budget = _pool_ready_bytes + _pool_pending_bytes > _pool_budget
             need_promote = _pool_pending_bytes >= _pool_promote or over_budget
             trim_to = _pool_budget // 2 if over_budget else _pool_budget
+            skip_sync = False
         else:
             need_promote = None
+            skip_sync = _synced_free_depth.get(_dev_key(entry[3]), 0) > 0
     if need_promote is not None:
         if need_promote:
             promote_pool(trim_to)
         return True
     base, size, owner, dev = entry
-    if not _delete_one(base, size, dev):
+    if not _delete_one(base, size, None if skip_sync else dev):
         with _lock:
             _live[address] = entry
         return False

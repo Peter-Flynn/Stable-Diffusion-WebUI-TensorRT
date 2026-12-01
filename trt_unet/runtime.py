@@ -3042,9 +3042,11 @@ def new_generation(p=None):
                 _unload(model, keep=False)
         vae_run.release_all()
         refits.clear()
+        compat.trim_pin_pool(force=True)
     else:
         refits.trim()
         strips.trim_pinned()
+        compat.trim_pin_pool()
     try:
         install_hooks()
     except Exception as e:

@@ -234,7 +234,12 @@ class EffectiveWeights:
         raw = self.base(base_name)
         if compat.is_quantized_weight(raw) or compat.is_plain_fp8_tensor(raw):
             return True
-        return target_dtype == torch.float16 and type(raw) is torch.Tensor and raw.dtype == torch.bfloat16
+        if type(raw) is torch.Tensor and target_dtype is not None and raw.dtype != target_dtype:
+            if target_dtype == torch.float16 and raw.dtype == torch.bfloat16:
+                return True
+            if raw.numel() >= 65536 and target_dtype in (torch.float16, torch.bfloat16) and raw.dtype in (torch.float32, torch.float16, torch.bfloat16):
+                return True
+        return False
 
     def _native_act_scales(self, kind: str) -> dict:
         if kind not in (quant.FP8, quant.FP4):

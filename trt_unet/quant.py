@@ -702,8 +702,9 @@ def pack_fp4(x_fp32: torch.Tensor) -> torch.Tensor:
     if flat.numel() & 1:
         flat = torch.cat([flat, flat.new_zeros(1)])
     sign = (flat < 0).to(torch.uint8) << 3
-    a = flat.abs().clamp(max=6.0)
+    a = flat.abs()
     # Round-to-nearest-even midpoints for {0, 0.5, 1, 1.5, 2, 3, 4, 6}: even ties use '>', odd ties use '>='.
+    # Values >= 6.0 naturally saturate at code 7 (no separate clamp pass needed).
     code = (
         (a > 0.25).to(torch.uint8)
         + (a >= 0.75)
@@ -751,23 +752,27 @@ def sanitize_fp4_block_scales(
     """Ensures strictly positive valid FP8 E4M3FN block scales and global scale asynchronously on GPU."""
     dev = q_trt.device
     sf_u8 = w_sf.to(device=dev).contiguous().view(torch.uint8).reshape(rows, cols // FP4_BLOCK_SIZE)
-    zero_blk = (sf_u8 == 0x00) | (sf_u8 == 0x80) | (sf_u8 == 0x7F) | (sf_u8 == 0xFF)
-    safe_sf_u8 = torch.where(zero_blk, sf_u8.new_full((), 0x01), sf_u8)
-    neg_blk = (safe_sf_u8 & 0x80) != 0
-    safe_sf = (safe_sf_u8 & 0x7F).view(torch.float8_e4m3fn).contiguous()
-
-    q_blk = q_trt.contiguous().reshape(rows, cols // FP4_BLOCK_SIZE, FP4_BLOCK_SIZE // 2)
-    q_blk = torch.where(zero_blk.unsqueeze(-1), q_blk.new_zeros(()), q_blk)
-    q_blk = torch.where(neg_blk.unsqueeze(-1), torch.bitwise_xor(q_blk, 0x88), q_blk)
+    abs_sf = sf_u8 & 0x7F
+    zero_blk = (abs_sf == 0x00) | (abs_sf == 0x7F)
+    safe_sf = torch.where(zero_blk, abs_sf.new_full((), 0x01), abs_sf).view(torch.float8_e4m3fn).contiguous()
+    neg_blk = (sf_u8 & 0x80) != 0
 
     gs_dt = gscale_dtype or torch.bfloat16
     if gscale is None:
         safe_gs = torch.ones((), device=dev, dtype=gs_dt)
+        zero_all, flip_all = zero_blk, neg_blk
     else:
         safe_gs, zero_gs, neg_gs = compat.sanitize_float_scale(gscale.to(device=dev, dtype=torch.float32).reshape(()), gs_dt)
         safe_gs = safe_gs.reshape(())
-        q_blk = torch.where(zero_gs, q_blk.new_zeros(()), q_blk)
-        q_blk = torch.where(neg_gs, torch.bitwise_xor(q_blk, 0x88), q_blk)
+        zero_all = zero_blk | zero_gs
+        flip_all = neg_blk ^ neg_gs
+
+    q_blk = q_trt.contiguous().reshape(rows, cols // FP4_BLOCK_SIZE, FP4_BLOCK_SIZE // 2)
+    q_blk = torch.where(
+        zero_all.unsqueeze(-1),
+        q_blk.new_zeros(()),
+        torch.where(flip_all.unsqueeze(-1), torch.bitwise_xor(q_blk, 0x88), q_blk),
+    )
     return q_blk.reshape(-1).contiguous(), safe_sf, safe_gs
 
 
@@ -854,10 +859,11 @@ def quantize_for_refit(
     if kind == FP4:
         blocks, blk_dim = _blocks(w, FP4_BLOCK_SIZE, transposed, "FP4")
         gs_dt = gscale_dtype or torch.bfloat16
-        w_gs = (_amax(w) / 2688.0).clamp_min(compat.min_scale_for(gs_dt)).to(gs_dt).reshape(())
+        blk_amax = _amax(blocks, blk_dim)
+        w_gs = (blk_amax.amax() / 2688.0).clamp_min(compat.min_scale_for(gs_dt)).to(gs_dt).reshape(())
         gs_f = w_gs.float()
-        w_sf = (_amax(blocks, blk_dim) / (6.0 * gs_f)).clamp(_FP8_MIN_POS, 448.0).to(torch.float8_e4m3fn).contiguous()
-        q_f = div(blocks, (w_sf.float() * gs_f).unsqueeze(blk_dim)).clamp_(-6.0, 6.0)
+        w_sf = (blk_amax / (6.0 * gs_f)).clamp(_FP8_MIN_POS, 448.0).to(torch.float8_e4m3fn).contiguous()
+        q_f = div(blocks, (w_sf.float() * gs_f).unsqueeze(blk_dim))
         return pack_fp4(q_f), w_sf, w_gs
     raise ValueError(f"Unsupported quantization kind {kind!r}")
 
