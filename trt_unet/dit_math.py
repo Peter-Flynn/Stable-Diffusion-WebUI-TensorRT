@@ -14,6 +14,8 @@ KALMAN_R = 0.05
 MAX_CONSECUTIVE_CAP = 6
 
 _RADIAL_CACHE = {}
+_LF_MASK_CACHE = {}
+_PARSEVAL_CACHE = {}
 
 
 def _radial_freq_grid(h: int, w: int, device) -> torch.Tensor:
@@ -30,25 +32,73 @@ def _radial_freq_grid(h: int, w: int, device) -> torch.Tensor:
 
 
 def _lf_mask(h: int, w: int, cutoff: float, device) -> torch.Tensor:
+    key = (h, w, float(cutoff), str(device))
+    mask = _LF_MASK_CACHE.get(key)
+    if mask is None:
+        if len(_LF_MASK_CACHE) >= 32:
+            _LF_MASK_CACHE.clear()
+        r = _radial_freq_grid(h, w, device)
+        lo, hi = cutoff * 0.8, cutoff * 1.2
+        t = ((r - lo) / max(1e-6, hi - lo)).clamp(0.0, 1.0)
+        mask = (0.5 * (1.0 + torch.cos(math.pi * t))).detach()
+        _LF_MASK_CACHE[key] = mask
+    return mask
+
+
+def _parseval_weights(w: int, device) -> torch.Tensor:
+    key = (w, str(device))
+    weights = _PARSEVAL_CACHE.get(key)
+    if weights is None:
+        if len(_PARSEVAL_CACHE) >= 32:
+            _PARSEVAL_CACHE.clear()
+        rw = w // 2 + 1
+        weights = torch.full((rw,), 2.0, device=device, dtype=torch.float32)
+        weights[0] = 1.0
+        if w % 2 == 0 and rw > 1:
+            weights[-1] = 1.0
+        _PARSEVAL_CACHE[key] = weights
+    return weights
+
+
+def _wiener_gain(h: int, w: int, sigma: float, device) -> torch.Tensor:
     r = _radial_freq_grid(h, w, device)
-    lo, hi = cutoff * 0.8, cutoff * 1.2
-    t = ((r - lo) / max(1e-6, hi - lo)).clamp(0.0, 1.0)
-    return 0.5 * (1.0 + torch.cos(math.pi * t))
-
-
-def wiener_filter_latent(x: torch.Tensor, sigma: float) -> torch.Tensor:
-    """SeaCache 2D FFT Wiener filter isolating semantic drift from Gaussian noise."""
-    xf = x.float()
-    h, w = xf.shape[-2], xf.shape[-1]
-    if h < 4 or w < 4:
-        return xf
-    r = _radial_freq_grid(h, w, xf.device)
     sx = 1.0 / (r * r + 0.04)
     s_clamped = max(0.0, min(0.999, float(sigma)))
     a, b = max(1e-3, 1.0 - s_clamped), max(1e-3, s_clamped)
     gain = (a * sx) / (a * a * sx + b * b)
-    gain = gain / gain.mean().clamp_min(1e-6)
-    return torch.fft.irfft2(torch.fft.rfft2(xf) * gain, s=(h, w))
+    return gain / gain.mean().clamp_min(1e-6)
+
+
+def wiener_rfft_latent(x: torch.Tensor, sigma: float) -> tuple:
+    """Returns `(filtered_rfft_or_spatial, w_dim_or_None)` skipping irfft2 via Parseval's theorem."""
+    xf = x.float()
+    h, w = xf.shape[-2], xf.shape[-1]
+    if h < 4 or w < 4:
+        return xf, None
+    return torch.fft.rfft2(xf) * _wiener_gain(h, w, sigma, xf.device), w
+
+
+def wiener_spec_norm(spec: torch.Tensor, w_dim) -> torch.Tensor:
+    if w_dim is None:
+        return spec.norm()
+    pw = _parseval_weights(w_dim, spec.device)
+    return ((spec.real.square() + spec.imag.square()) * pw).sum().sqrt()
+
+
+def wiener_spec_dist(a: torch.Tensor, b: torch.Tensor, w_dim) -> torch.Tensor:
+    if w_dim is None:
+        return torch.dist(a, b)
+    d = a - b
+    pw = _parseval_weights(w_dim, d.device)
+    return ((d.real.square() + d.imag.square()) * pw).sum().sqrt()
+
+
+def wiener_filter_latent(x: torch.Tensor, sigma: float) -> torch.Tensor:
+    """SeaCache 2D FFT Wiener filter isolating semantic drift from Gaussian noise."""
+    spec, w_dim = wiener_rfft_latent(x, sigma)
+    if w_dim is None:
+        return spec
+    return torch.fft.irfft2(spec, s=(x.shape[-2], w_dim))
 
 
 def _broadcast_sigma(sigma, ref: torch.Tensor) -> torch.Tensor:
@@ -138,15 +188,14 @@ def forecast_weights(us: list, target_u: float, *, order: int = 2, hermite_sigma
 
 
 def eval_linear_combination(tensors: list, weights: list) -> torch.Tensor:
-    active = [(t, w) for t, w in zip(tensors, weights) if abs(w) > 1e-12]
+    active = [(t, float(w)) for t, w in zip(tensors, weights) if abs(w) > 1e-12]
     if not active:
         return tensors[-1].float()
-    if len(active) == 1:
-        t, w = active[0]
-        return t.float() if abs(w - 1.0) < 1e-7 else t.float() * w
-    stack = torch.stack([t.float().reshape(-1) for t, _ in active], dim=0)
-    w_t = torch.tensor([w for _, w in active], device=active[0][0].device, dtype=torch.float32)
-    return torch.matmul(w_t, stack).reshape(active[0][0].shape)
+    t0, w0 = active[0]
+    acc = t0.float().mul(w0) if abs(w0 - 1.0) >= 1e-7 else (t0.float().clone() if len(active) > 1 else t0.float())
+    for t, w in active[1:]:
+        acc.add_(t.float(), alpha=w)
+    return acc
 
 
 def freqca_forecast(us: list, ys: list, target_u: float, *, order: int = 2, cutoff: float = FREQCA_CUTOFF) -> torch.Tensor:
@@ -159,7 +208,8 @@ def freqca_forecast(us: list, ys: list, target_u: float, *, order: int = 2, cuto
     if h < 4 or w_dim < 4:
         return y_fc
     m_lf = _lf_mask(h, w_dim, cutoff, y_last.device)
-    return torch.fft.irfft2(m_lf * torch.fft.rfft2(y_last) + (1.0 - m_lf) * torch.fft.rfft2(y_fc), s=(h, w_dim))
+    # By FFT linearity: m*F(y_last) + (1-m)*F(y_fc) == F(y_fc) + m*F(y_last - y_fc) (2 FFTs instead of 3).
+    return y_fc + torch.fft.irfft2(m_lf * torch.fft.rfft2(y_last - y_fc), s=(h, w_dim))
 
 
 def _lerp(a: float, b: float, t: float) -> float:

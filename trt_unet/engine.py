@@ -20,6 +20,7 @@ _unsettable = set()
 # TRT_EXTENSION_PROFILE=1: per-layer GPU times from TensorRT's profiler, logged after each sampling pass, decode and
 # encode. Every engine run then waits for the GPU, so everything is slower.
 PROFILE = os.environ.get("TRT_EXTENSION_PROFILE", "").lower() in ("1", "true", "yes")
+CUDA_GRAPH = os.environ.get("TRT_EXTENSION_CUDA_GRAPH", "1").lower() not in ("0", "false", "no")
 _layer_times = {}
 
 _TRT_INT8 = getattr(trt.DataType, "INT8", None)
@@ -216,6 +217,9 @@ class Arena:
 
     def release(self):
         if self.memory is not None:
+            for e in list(Engine.instances):
+                if e.arena is self:
+                    e._drop_graph()
             self.memory = None
             self.version += 1
 
@@ -234,18 +238,44 @@ def _plan_stat(path: str):
 class Engine:
     instances = weakref.WeakSet()
 
-    def __init__(self, plan_path: str, arena: Arena = None, owner=None):
+    def __init__(self, plan_path: str, arena: Arena = None, owner=None, *, use_cuda_graph: bool = False):
         self.plan_path = plan_path
         self.arena = arena or Arena()
         self.owner = owner
+        self.use_cuda_graph = bool(use_cuda_graph)
         self.engine = self.context = None
         self.extra = 0  # VRAM TensorRT took after load (context creation, first run), added to the owner's gpu._held
         self._inputs = ()
         self._outputs = ()
+        self._is_twin = False
+        self._alt = None
+        self._last_evicted_key = None
+        self._graph = self._graph_key = self._graph_arena_version = None
+        self._graph_in = self._graph_out = None
+        self._graph_warmup_key = None
+        self._graph_failed = set()
+        self._bound_ptrs = {}
+        self._active_key = None
         self._reset_context_state()
         Engine.instances.add(self)
 
+    def _drop_graph(self):
+        self._graph = self._graph_key = self._graph_arena_version = None
+        self._graph_in = self._graph_out = None
+        self._graph_warmup_key = None
+        self._bound_ptrs.clear()
+
+    def _drop_alt(self):
+        alt, self._alt = self._alt, None
+        if alt is not None:
+            alt._drop_context()
+            alt.engine = None
+            if alt.extra:
+                gpu.unloaded(alt.owner, alt.extra)
+                alt.extra = 0
+
     def _reset_context_state(self):
+        self._drop_graph()
         self.profile = None
         self.shapes = {}
         self._out_shapes = {}
@@ -254,9 +284,11 @@ class Engine:
         self.size = None
         self.size_is_most = False  # TensorRT gave no figure for these shapes: `size` is the profile's maximum
         self.ran = False
+        self._active_key = None
 
     def twin(self):  # another execution context on the same engine and weights, so callers alternating shapes don't thrash one
-        other = Engine(self.plan_path, self.arena, self.owner)
+        other = Engine(self.plan_path, self.arena, self.owner, use_cuda_graph=self.use_cuda_graph)
+        other._is_twin = True
         other.engine, other.weight_names = self.engine, self.weight_names
         other._inputs, other._outputs = self._inputs, self._outputs
         return other
@@ -295,7 +327,10 @@ class Engine:
                     self.weight_names = list(trt.Refitter(self.engine, LOGGER).get_all_weights())
                 if version is not None:
                     _weight_names_cache[self.plan_path] = (version, tuple(self.weight_names))
+        self._drop_alt()
         self.context = None  # created on first use, after the weights are refitted in
+        self._last_evicted_key = None
+        self._graph_failed.clear()
         self._reset_context_state()
         return time.perf_counter() - start
 
@@ -342,6 +377,9 @@ class Engine:
     def _drop_context(self):
         # TensorRT 11 keeps stale dynamic-resize state in live IExecutionContexts across refit_cuda_engine(), causing
         # execute_async_v3() to allocate max-profile scratch on every call (+11.9 GiB on SDXL VAE post, +1.1 GiB on UNet).
+        self._drop_alt()
+        self._drop_graph()
+        self._last_evicted_key = None
         if self.context is not None:
             with common.on_device(), gpu.owner(self.owner):
                 before = gpu.ledger(self.owner)
@@ -353,11 +391,15 @@ class Engine:
             self._reset_context_state()
 
     def unload(self):
-        if self.context is not None or self.engine is not None:
+        self._drop_graph()
+        self._last_evicted_key = None
+        self._graph_failed.clear()
+        if self._alt is not None or self.context is not None or self.engine is not None:
             dev = common.device()
             with common.on_device(dev), gpu.owner(self.owner):
                 with contextlib.suppress(Exception):
                     torch.cuda.synchronize(dev)
+                self._drop_alt()
                 self.context = None  # before the engine it belongs to
                 self.engine = None
         self._reset_context_state()
@@ -762,15 +804,19 @@ class Engine:
     def _set_shapes(self, profile: int, shapes: dict, stream: int):
         self._context()
         if profile != self.profile:
+            self._drop_graph()
             self.profile, self.shapes, self._out_shapes, self.memory_bound, self.size = None, {}, {}, False, None
+            self._active_key = None
             if not self.context.set_optimization_profile_async(profile, stream):
                 raise RuntimeError(f"Could not select optimization profile {profile}")
             self.profile = profile
         for name, shape in shapes.items():
             if self.shapes.get(name) != shape:
+                self._drop_graph()
                 self.shapes.pop(name, None)
                 self._out_shapes.clear()
                 self.memory_bound, self.size = False, None
+                self._active_key = None
                 if not self.context.set_input_shape(name, shape):
                     raise RuntimeError(f"Input {name} {shape} is outside profile {profile}")
                 self.shapes[name] = shape
@@ -791,6 +837,166 @@ class Engine:
     def io_bytes(self) -> dict:
         return {name: math.prod(self.context.get_tensor_shape(name)) * dtype.itemsize for name, dtype in (*self._inputs, *self._outputs)}
 
+    def _copy_graph_outputs(self, dev, into):
+        outputs = {}
+        out_shapes = self._out_shapes
+        for name, dtype in self._outputs:
+            shape = out_shapes[name]
+            given = into.get(name) if into is not None else None
+            if given is not None and tuple(given.shape) == shape and given.dtype == dtype and given.device == dev and given.is_contiguous():
+                t = outputs[name] = given
+            else:
+                t = outputs[name] = torch.empty(shape, dtype=dtype, device=dev)
+            t.copy_(self._graph_out[name])
+        return outputs
+
+    def _try_capture_graph(self, feed: dict, shapes: dict, skey, stream: int, into, dev):
+        ctx = self.context
+        out_shapes = self._out_shapes
+        for name, _ in self._outputs:
+            if name not in out_shapes:
+                out_shapes[name] = tuple(ctx.get_tensor_shape(name))
+        io_need = (
+            sum(math.prod(shapes[n]) * dt.itemsize for n, dt in self._inputs)
+            + sum(math.prod(out_shapes[n]) * dt.itemsize for n, dt in self._outputs)
+        )
+        try:
+            if common.free(dev, trim=False) < io_need + (128 << 20):
+                return None
+        except Exception:
+            return None
+        sin = sout = g = None
+        try:
+            sin = {name: torch.empty(shapes[name], dtype=dtype, device=dev) for name, dtype in self._inputs}
+            sout = {name: torch.empty(out_shapes[name], dtype=dtype, device=dev) for name, dtype in self._outputs}
+            for name, _ in self._inputs:
+                sin[name].copy_(feed[name])
+                ptr = sin[name].data_ptr()
+                ctx.set_tensor_address(name, ptr)
+                self._bound_ptrs[name] = ptr
+            for name, _ in self._outputs:
+                ptr = sout[name].data_ptr()
+                ctx.set_tensor_address(name, ptr)
+                self._bound_ptrs[name] = ptr
+            LOGGER.clear()
+            g = torch.cuda.CUDAGraph()
+            with _non_default_stream(dev, stream) as run_stream:
+                if not stream:
+                    cur_s = torch.cuda.current_stream(dev)
+                    for t in sin.values():
+                        t.record_stream(cur_s)
+                    for t in sout.values():
+                        t.record_stream(cur_s)
+                    if self.arena.memory is not None:
+                        self.arena.memory.record_stream(cur_s)
+                capturing = False
+                try:
+                    try:
+                        g.capture_begin(capture_error_mode="thread_local")
+                    except TypeError:
+                        g.capture_begin()
+                    capturing = True
+                    ran = ctx.execute_async_v3(run_stream)
+                finally:
+                    if capturing:
+                        g.capture_end()
+                if not ran:
+                    raise RuntimeError(LOGGER.errors[-1] if LOGGER.errors else "execute_async_v3 returned False during capture")
+                g.replay()
+            self._graph, self._graph_key, self._graph_arena_version = g, skey, self.arena.version
+            self._graph_in, self._graph_out = sin, sout
+            return self._copy_graph_outputs(dev, into)
+        except Exception as e:
+            g = sin = sout = None
+            if len(self._graph_failed) >= 16:
+                self._graph_failed.clear()
+            self._graph_failed.add(skey)
+            self._drop_graph()
+            logger.debug(f"CUDA graph capture skipped for {os.path.basename(self.plan_path)} ({e}); using eager execution.")
+            return None
+
+    def _infer_prepared(self, feed: dict, shapes: dict, skey, profile: int, stream: int, into, dev) -> dict:
+        can_graph = (
+            self.use_cuda_graph
+            and CUDA_GRAPH
+            and not PROFILE
+            and dev.type == "cuda"
+            and skey not in self._graph_failed
+            and (stream == 0 or torch.cuda.current_stream(dev).cuda_stream == stream)
+        )
+        if (
+            can_graph
+            and self._graph is not None
+            and self._graph_key == skey
+            and self._graph_arena_version == self.arena.version
+            and self.arena.memory is not None
+        ):
+            for name, _ in self._inputs:
+                self._graph_in[name].copy_(feed[name])
+            with _non_default_stream(dev, stream):
+                self._graph.replay()
+            return self._copy_graph_outputs(dev, into)
+
+        # Context creation and optimization-profile switches run on the execution stream; arena/output allocations
+        # then run on PyTorch's current stream before the ready event so cudaMallocAsync orders them ahead of side.
+        if self.context is None or profile != self.profile:
+            with _non_default_stream(dev, stream) as run_stream:
+                self._set_shapes(profile, shapes, run_stream)
+        else:
+            self._set_shapes(profile, shapes, stream)
+        if not self.memory_bound or self.bound_version != self.arena.version or self.arena.memory is None:
+            memory = self.arena.get(self.activation_bytes())
+            self.context.set_device_memory(memory.data_ptr(), memory.numel())
+            self.memory_bound, self.bound_version = True, self.arena.version
+        self._active_key = skey
+        if self._graph is not None and (self._graph_key != skey or self._graph_arena_version != self.arena.version):
+            self._drop_graph()
+
+        if can_graph and self.ran and self._graph is None and self._graph_warmup_key == skey:
+            captured = self._try_capture_graph(feed, shapes, skey, stream, into, dev)
+            if captured is not None:
+                return captured
+
+        ctx = self.context
+        bound = self._bound_ptrs
+        for name, _ in self._inputs:
+            ptr = feed[name].data_ptr()
+            if bound.get(name) != ptr:
+                ctx.set_tensor_address(name, ptr)
+                bound[name] = ptr
+        outputs = {}
+        out_shapes = self._out_shapes
+        for name, dtype in self._outputs:
+            shape = out_shapes.get(name)
+            if shape is None:
+                shape = out_shapes[name] = tuple(ctx.get_tensor_shape(name))
+            given = into.get(name) if into is not None else None
+            if given is not None and tuple(given.shape) == shape and given.dtype == dtype and given.device == dev and given.is_contiguous():
+                t = outputs[name] = given
+            else:
+                t = outputs[name] = torch.empty(shape, dtype=dtype, device=dev)
+            ptr = t.data_ptr()
+            if bound.get(name) != ptr:
+                ctx.set_tensor_address(name, ptr)
+                bound[name] = ptr
+        LOGGER.clear()
+        with _non_default_stream(dev, stream) as run_stream, (
+            contextlib.nullcontext() if self.ran else self._taking("as it first ran")
+        ):
+            ran = ctx.execute_async_v3(run_stream)
+        if not ran:
+            raise RuntimeError("TensorRT inference failed" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
+        if not self.ran:
+            self.ran = True
+            gpu.proven()
+        if can_graph:
+            self._graph_warmup_key = skey
+        if PROFILE:
+            torch.cuda.current_stream(dev).synchronize()
+            with contextlib.suppress(Exception):
+                ctx.report_to_profiler()
+        return outputs
+
     def infer(self, feed: dict, profile: int, stream: int, into: dict = None) -> dict:
         dev = common.device()
         with common.on_device(dev):
@@ -803,49 +1009,42 @@ class Engine:
                     if side is not None:
                         t.record_stream(side)
                 shapes[name] = tuple(t.shape)
-            # Context creation and optimization-profile switches run on the execution stream; arena/output allocations
-            # then run on PyTorch's current stream before the ready event so cudaMallocAsync orders them ahead of side.
-            if self.context is None or profile != self.profile:
-                with _non_default_stream(dev, stream) as run_stream:
-                    self._set_shapes(profile, shapes, run_stream)
-            else:
-                self._set_shapes(profile, shapes, stream)
-            if not self.memory_bound or self.bound_version != self.arena.version or self.arena.memory is None:
-                memory = self.arena.get(self.activation_bytes())
-                self.context.set_device_memory(memory.data_ptr(), memory.numel())
-                self.memory_bound, self.bound_version = True, self.arena.version
-            ctx = self.context
-            for name, _ in self._inputs:
-                ctx.set_tensor_address(name, feed[name].data_ptr())
-            outputs = {}
-            out_shapes = self._out_shapes
-            for name, dtype in self._outputs:
-                shape = out_shapes.get(name)
-                if shape is None:
-                    shape = out_shapes[name] = tuple(ctx.get_tensor_shape(name))
-                given = into.get(name) if into is not None else None
-                if given is not None and tuple(given.shape) == shape and given.dtype == dtype and given.device == dev and given.is_contiguous():
-                    t = outputs[name] = given
-                else:
-                    t = outputs[name] = torch.empty(shape, dtype=dtype, device=dev)
-                ctx.set_tensor_address(name, t.data_ptr())
-            LOGGER.clear()
-            with _non_default_stream(dev, stream) as run_stream, (
-                contextlib.nullcontext() if self.ran else self._taking("as it first ran")
-            ):
-                ran = ctx.execute_async_v3(run_stream)
-            if not ran:
-                raise RuntimeError("TensorRT inference failed" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
-            if not self.ran:
-                self.ran = True
-                gpu.proven()
-            if PROFILE:
-                torch.cuda.current_stream(dev).synchronize()
-                with contextlib.suppress(Exception):
-                    ctx.report_to_profiler()
-            return outputs
+            skey = (profile, tuple((name, shapes[name]) for name, _ in self._inputs))
+
+            # Lazy twin IExecutionContext for alternating shape pairs (A -> B -> A) such as MOSS unequal-length CFG or
+            # batched B=2 <-> B=1 CFG shortcuts, preventing per-step shape thrashing and CUDA graph invalidation.
+            if not self._is_twin and self.context is not None and self.ran and skey != self._active_key:
+                if self._alt is not None:
+                    if self._alt._active_key == skey:
+                        try:
+                            return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
+                        except torch.cuda.OutOfMemoryError:
+                            self._drop_alt()
+                elif skey == self._last_evicted_key:
+                    has_room = False
+                    with contextlib.suppress(Exception):
+                        has_room = common.free(dev, trim=False) >= (256 << 20)
+                    if has_room:
+                        alt = self.twin()
+                        try:
+                            out = alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
+                            self._alt = alt
+                            return out
+                        except Exception:
+                            alt._drop_context()
+                            alt.engine = None
+                            if alt.extra:
+                                gpu.unloaded(alt.owner, alt.extra)
+                                alt.extra = 0
+                self._last_evicted_key = self._active_key
+
+            return self._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
 
     def release_activations(self):
+        self._drop_graph()
+        if self._alt is not None:
+            self._alt._drop_graph()
+            self._alt.memory_bound = False
         self.arena.release()
         self.memory_bound = False
 

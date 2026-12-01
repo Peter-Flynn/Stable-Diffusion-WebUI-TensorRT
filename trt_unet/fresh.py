@@ -36,9 +36,39 @@ def _f32(t: torch.Tensor) -> torch.Tensor:
     return t.to(torch.float32, memory_format=torch.contiguous_format, copy=True)
 
 
+_TABLES_CACHE = {}
+
+
+def _sampling_cache_key(model_sampling, device):
+    try:
+        lo, hi = float(model_sampling.sigma_min), float(model_sampling.sigma_max)
+        sig = getattr(model_sampling, "sigmas", None)
+        sig_key = None
+        if isinstance(sig, torch.Tensor) and sig.numel() > 0:
+            flat = sig.detach().reshape(-1)
+            sig_key = (flat.numel(), float(flat[0]), float(flat[flat.numel() // 2]), float(flat[-1]))
+        return (
+            type(model_sampling),
+            lo,
+            hi,
+            getattr(model_sampling, "shift", None),
+            getattr(model_sampling, "multiplier", None),
+            getattr(model_sampling, "sigma_data", None),
+            sig_key,
+            str(torch.device(device)),
+        )
+    except Exception:
+        return None
+
+
 def tables(model_sampling, device) -> torch.Tensor:
     # (8, GRID): rows 0-5 at evenly spaced log(sigma): log(sigma), timestep, c_in, denoised a/b, and noise_scaling alpha;
     # rows 6-7 at evenly spaced log(sigma/alpha) over alpha >= LATENT: log(sigma/alpha) and sigma.
+    key = _sampling_cache_key(model_sampling, device)
+    if key is not None:
+        hit = _TABLES_CACHE.get(key)
+        if hit is not None:
+            return hit
     lo, hi = float(model_sampling.sigma_min), float(model_sampling.sigma_max)
     grid = torch.linspace(math.log(lo / 2), math.log(hi * 2), GRID, dtype=torch.float64)
     sigma = grid.exp().float().to(device)
@@ -58,7 +88,12 @@ def tables(model_sampling, device) -> torch.Tensor:
         raise RuntimeError(f"{type(model_sampling).__name__}'s noise to latent ratio doesn't rise with sigma")
     inverse = torch.linspace(float(ratio[0]), float(ratio[-1]), GRID, dtype=torch.float64)
     at = torch.from_numpy(numpy.interp(inverse.numpy(), ratio.numpy(), grid[valid].exp().numpy()))
-    return torch.stack([grid, *columns, inverse, at]).float().to(device)
+    res = torch.stack([grid, *columns, inverse, at]).float().to(device)
+    if key is not None:
+        if len(_TABLES_CACHE) >= 8:
+            _TABLES_CACHE.pop(next(iter(_TABLES_CACHE)))
+        _TABLES_CACHE[key] = res
+    return res
 
 
 def _lookup(grid, rows, value):

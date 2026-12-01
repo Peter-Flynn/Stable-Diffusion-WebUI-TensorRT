@@ -55,33 +55,38 @@ def checksum(t: torch.Tensor) -> int:
     return int(total)
 
 
-def _head_bytes(t: torch.Tensor, limit: int) -> torch.Tensor:
+def _head_bytes(t: torch.Tensor, limit: int, *, to_cpu: bool = True) -> torch.Tensor:
     raw = t.detach()
     if raw.element_size() == 1:
         raw = raw.view(torch.uint8)
-    return raw.reshape(-1)[:limit].contiguous().view(torch.uint8).cpu()
+    out = raw.reshape(-1)[:limit].contiguous().view(torch.uint8)
+    return out.cpu() if to_cpu else out
 
 
-def _fingerprint_head(t) -> torch.Tensor:
+def _fingerprint_head(t, *, to_cpu: bool = True) -> torch.Tensor:
     if t is None:
         return torch.zeros(1, dtype=torch.uint8)
     qdata = getattr(t, "_qdata", None)
     if isinstance(qdata, torch.Tensor):
-        parts = [_head_bytes(qdata, 16)]
+        parts = [_head_bytes(qdata, 16, to_cpu=to_cpu)]
         params = getattr(t, "_params", None)
         if params is not None:
             p_tensors = compat.param_tensor_attrs(params)
             if p_tensors is not None:
                 for _, val in p_tensors:
-                    parts.append(_head_bytes(val, 4))
+                    parts.append(_head_bytes(val, 4, to_cpu=to_cpu))
             else:
                 for attr in ("scale", "block_scale", "s_channel", "codebook", "correction"):
                     val = getattr(params, attr, None)
                     if isinstance(val, torch.Tensor):
-                        parts.append(_head_bytes(val, 4))
-        return torch.cat(parts) if len(parts) > 1 else parts[0]
+                        parts.append(_head_bytes(val, 4, to_cpu=to_cpu))
+        if len(parts) == 1:
+            return parts[0]
+        if not to_cpu and len({p.device for p in parts}) > 1:
+            parts = [p.cpu() for p in parts]
+        return torch.cat(parts)
     raw = t.data if isinstance(t, torch.nn.Parameter) else t
-    return _head_bytes(raw, 16) if isinstance(raw, torch.Tensor) else torch.zeros(1, dtype=torch.uint8)
+    return _head_bytes(raw, 16, to_cpu=to_cpu) if isinstance(raw, torch.Tensor) else torch.zeros(1, dtype=torch.uint8)
 
 
 class EffectiveWeights:
@@ -100,6 +105,8 @@ class EffectiveWeights:
         self.passthrough_count = 0
         self.refresh()
         self.base_version = (_Same(self.module), self._fingerprint())
+        self._base_sig = (self.base_version, None)
+        self._base_act_sig = (self.base_version, "act_scale", ())
 
     def refresh(self, *, keep_act_scales: bool = False):  # reForge/Neo replaces the module's parameters when it loads or unloads it
         self.params = compat.module_params(self.module)
@@ -107,6 +114,7 @@ class EffectiveWeights:
         self.patches = getattr(self.patcher, "patches", {}) or {}
         self.wrappers = getattr(self.patcher, "weight_wrapper_patches", {}) or {}
         self._all_patches_sig = None
+        self._sig_cache = {}
         if not keep_act_scales:
             self._act_scales = {}
         self._native_act_cache = {}
@@ -124,14 +132,27 @@ class EffectiveWeights:
         return (list(baked) if baked else []) + online
 
     def all_patches_signature(self):
-        if self._all_patches_sig is None:
-            items = []
-            for base_name in sorted(self.params):
-                patches = self._patches_for(base_name)
-                if patches:
-                    items.append((base_name, _identity(patches)))
-            self._all_patches_sig = tuple(items)
-        return self._all_patches_sig
+        if not self.patches and not self.wrappers:
+            return ()
+        if not self.wrappers and self._all_patches_sig is not None:
+            return self._all_patches_sig
+        candidates = set()
+        plen = len(PREFIX)
+        for src in (self.patches, self.wrappers):
+            for k in src:
+                if k.startswith(PREFIX):
+                    bn = k[plen:]
+                    if bn in self.params:
+                        candidates.add(bn)
+        items = []
+        for base_name in sorted(candidates):
+            patches = self._patches_for(base_name)
+            if patches:
+                items.append((base_name, _identity(patches)))
+        sig = tuple(items)
+        if not self.wrappers:
+            self._all_patches_sig = sig
+        return sig
 
     def has(self, name: str) -> bool:
         base_name = quant.base_weight_name(name)
@@ -150,8 +171,25 @@ class EffectiveWeights:
         return src.data
 
     def _fingerprint(self) -> str:  # samples every weight: two checkpoints can differ in only a few layers (a merged LoRA)
-        heads = [_fingerprint_head(self.base(n)) for n in sorted(self.params)]
-        return hashlib.sha256(torch.cat(heads).numpy().tobytes()).hexdigest() if heads else ""
+        if not self.params:
+            return ""
+        raw_heads = [_fingerprint_head(self.base(n), to_cpu=False) for n in sorted(self.params)]
+        # Batch GPU slices into one D2H copy per device while preserving exact sorted-name byte order.
+        by_dev = {}
+        for idx, h in enumerate(raw_heads):
+            if h.device.type != "cpu":
+                by_dev.setdefault(h.device, []).append((idx, h))
+        if by_dev:
+            cpu_heads = list(raw_heads)
+            for dev, items in by_dev.items():
+                joined = torch.cat([h for _, h in items]).cpu()
+                off = 0
+                for idx, h in items:
+                    n = h.numel()
+                    cpu_heads[idx] = joined[off : off + n]
+                    off += n
+            raw_heads = cpu_heads
+        return hashlib.sha256(torch.cat(raw_heads).numpy().tobytes()).hexdigest()
 
     def is_patched(self, name: str) -> bool:
         if quant.is_any_scale_weight(name):
@@ -159,10 +197,23 @@ class EffectiveWeights:
         return bool(self._patches_for(name))
 
     def signature(self, name: str):
+        if not self.patches and not self.wrappers:
+            return self._base_act_sig if quant.is_act_scale_weight(name) else self._base_sig
         if quant.is_act_scale_weight(name):
-            return self.base_version, "act_scale", self.all_patches_signature()
+            return (self.base_version, "act_scale", self.all_patches_signature())
+        base_name = quant.base_weight_name(name)
+        full = PREFIX + base_name
+        if full not in self.patches and full not in self.wrappers:
+            return self._base_sig
+        if full not in self.wrappers:
+            cached = self._sig_cache.get(name)
+            if cached is not None:
+                return cached
         patches = self._patches_for(name)
-        return self.base_version, _identity(patches) if patches else None
+        sig = (self.base_version, _identity(patches) if patches else None)
+        if full not in self.wrappers:
+            self._sig_cache[name] = sig
+        return sig
 
     _LORA_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 

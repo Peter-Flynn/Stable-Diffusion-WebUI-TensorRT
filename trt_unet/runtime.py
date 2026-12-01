@@ -162,6 +162,7 @@ class TrtModel:
         self.applied = {}
         self._sync_seq = 0
         self._plan_bytes = {}
+        self._call_bytes_cache = {}
         self.took = {}  # latent (batch, h, w) -> VRAM TensorRT actually needed to run it, recorded when it didn't fit
         self.keep = True  # whether unloading serializes the engine to RAM first (refits.py)
 
@@ -170,9 +171,15 @@ class TrtModel:
             from .engine import Engine
 
             arena = _unet_arena(self.load_device)
-            self.engine = Engine(self.record.plan, arena, self.owner)
+            try:
+                self.engine = Engine(self.record.plan, arena, self.owner, use_cuda_graph=True)
+            except TypeError:
+                self.engine = Engine(self.record.plan, arena, self.owner)
             if self.hacks:
-                self.shallow = Engine(self.record.shallow_plan, arena, self.owner)
+                try:
+                    self.shallow = Engine(self.record.shallow_plan, arena, self.owner, use_cuda_graph=True)
+                except TypeError:
+                    self.shallow = Engine(self.record.shallow_plan, arena, self.owner)
         return self.engine
 
     @property
@@ -470,6 +477,7 @@ class TrtModel:
                 self.shallow.unload()
             self.engine.unload()
             self.applied, self.shallow_failed, self.want_shallow, self.weights = {}, False, False, None
+            self._call_bytes_cache.clear()
             left = gpu.ledger(self.owner)
             if left:
                 logger.debug(f"TensorRT still holds {common.gib(left)} of the {self.name}'s VRAM after unloading it.")
@@ -885,6 +893,8 @@ class Pass:
         self.arch_id = arch.id
         self.schedule = self.tracker = self.dit_speed = None
         self._rope_cache = {}
+        self._select_cache = {}
+        self._ctx_rep_cache = None
         self._apply_sigma = None
         if hacks and _is_spectrum_wrapper(patcher):
             logger.debug("Disabled TensorRT Speed Hacks while Spectrum wrapper is active.")
@@ -1333,9 +1343,16 @@ class Pass:
             common.mm().soft_empty_cache(force=True)
 
     def _select(self, b: int, h: int, w: int, context: int):
+        cur_key = self.model.record.key if (self.model is not None and self.model.loaded) else None
+        ckey = (b, h, w, context, cur_key)
+        hit = self._select_cache.get(ckey)
+        if hit is not None:
+            return hit
         allow = self.arch.allow_context_repeat
         choice = profiles.select(self.shapes, b, h, w, context, prefer=self.preferred(), allow_context_repeat=allow)
-        if choice is None or self.model is None or not self.model.loaded or self.slots[choice[0]][0].key == self.model.record.key:
+        if choice is None or cur_key is None or self.slots[choice[0]][0].key == cur_key:
+            if choice is not None and cur_key is not None and len(self._select_cache) < 32:
+                self._select_cache[ckey] = choice
             return choice
         # Prefer another engine already resident in VRAM over loading an unloaded one from RAM or disk.
         loaded = {i for i, (r, _) in enumerate(self.slots) if (m := _models.get(r.key)) is not None and m.loaded}
@@ -1738,6 +1755,8 @@ class Pass:
         self._torch_partial = self._torch_fast_loaded = self._no_coexist = self._torch_mode = False
         self._torch_snap = self._torch_joint_key = self._apply_sigma = None
         self._rope_cache.clear()
+        self._select_cache.clear()
+        self._ctx_rep_cache = None
         if self.model is not None and self.model.loaded:
             self.model.engine.release_activations()
         else:
@@ -1765,7 +1784,12 @@ class Pass:
             b, _, h, w = arch.spatial(input_shape)
             h, w = _padded_hw(arch, h, w)
             lengths = [int(s[1]) if arch.context_extra else math.prod(s[1:-1]) for s in cond_shapes.get("c_crossattn", ()) if len(s) >= 3]
-            context = math.lcm(*lengths) if lengths else None
+            if not arch.allow_context_repeat:
+                if len(set(lengths)) > 1:
+                    return float("inf")
+                context = lengths[0] if lengths else None
+            else:
+                context = math.lcm(*lengths) if lengths else None
             if profiles.select(shapes, b, h, w, context, allow_context_repeat=arch.allow_context_repeat) is None:
                 return float("inf")
             if self._torch_mode and callable(base_fn):
@@ -1822,10 +1846,19 @@ class Pass:
 
     def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int, extra_conds=None) -> dict:
         t = timesteps.reshape(-1)
+        if repeats > 1:
+            hit = self._ctx_rep_cache
+            if hit is not None and hit[0] is context and hit[1] == context._version and hit[2] == repeats:
+                ctx_t = hit[3]
+            else:
+                ctx_t = context.repeat(1, repeats, 1)
+                self._ctx_rep_cache = (context, context._version, repeats, ctx_t)
+        else:
+            ctx_t = context
         feed = {
             "sample": x,
             "timesteps": t if t.shape[0] == b else t.expand(b),
-            "encoder_hidden_states": context.repeat(1, repeats, 1) if repeats > 1 else context,
+            "encoder_hidden_states": ctx_t,
         }
         if y is not None and self.takes_y:
             feed["y"] = y if y.shape[0] == b else y.expand(b, *y.shape[1:])
@@ -2008,12 +2041,15 @@ class Pass:
                     self.fall_back("The engine produced NaN/Inf values")
 
         def _try_dit_out(out_t, mode_name):
-            if torch.isfinite(out_t).all():
-                self.dit_speed.note_counts(mode_name)
-                _touch_anchor(engine_key)
-                return _finish(out_t)
-            self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
-            return None
+            chk_key = (engine_key, mode_name)
+            if chk_key not in self.shallow_checked:
+                self.shallow_checked.add(chk_key)
+                if not torch.isfinite(out_t).all():
+                    self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
+                    return None
+            self.dit_speed.note_counts(mode_name)
+            _touch_anchor(engine_key)
+            return _finish(out_t)
 
         # DiT Speed Hacks (quality-tiered dual VDE/FreqCa forecasting + orthogonal CFG acceleration)
         dit_plan = dit_sigma = batched_cfg = None
@@ -2041,7 +2077,8 @@ class Pass:
                         run_groups = [(gi, slc, bkey) for gi, (slc, bkey, is_u, _) in enumerate(dit_plan["groups"]) if not is_u]
                         synth_groups = [gi for gi, (_, _, is_u, _) in enumerate(dit_plan["groups"]) if is_u]
                         if run_groups and synth_groups:
-                            x_sub = torch.cat([x[slc] for _, slc, _ in run_groups], dim=0)
+                            take = (lambda t: t[run_groups[0][1]]) if len(run_groups) == 1 else (lambda t: torch.cat([t[slc] for _, slc, _ in run_groups], dim=0))
+                            x_sub = take(x)
                             b_sub = x_sub.shape[0]
                             sub_choice = profiles.select(
                                 record.profile_shapes, b_sub, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat
@@ -2050,13 +2087,13 @@ class Pass:
                                 sub_profile, sub_padded, sub_repeats = sub_choice
                                 t_flat = timesteps.reshape(-1)
                                 t_full = t_flat if t_flat.shape[0] == b else t_flat.expand(b)
-                                t_sub = torch.cat([t_full[slc] for _, slc, _ in run_groups], dim=0)
-                                ctx_sub = torch.cat([context[slc] for _, slc, _ in run_groups], dim=0)
+                                t_sub = take(t_full)
+                                ctx_sub = take(context)
                                 if y is None:
                                     y_sub = None
                                 else:
                                     y_full = y if y.shape[0] == b else y.expand(b, *y.shape[1:])
-                                    y_sub = torch.cat([y_full[slc] for _, slc, _ in run_groups], dim=0)
+                                    y_sub = take(y_full)
                                 extra_sub = None
                                 if extra_conds:
                                     extra_sub = {}
@@ -2065,7 +2102,7 @@ class Pass:
                                             continue
                                         ef = ev.reshape(-1) if ev.ndim <= 1 else ev
                                         ef = ef if ef.shape[0] == b else ef.expand(b, *ef.shape[1:])
-                                        extra_sub[ek] = torch.cat([ef[slc] for _, slc, _ in run_groups], dim=0)
+                                        extra_sub[ek] = take(ef)
                                 feed_sub = self._build_feed(x_sub, t_sub, ctx_sub, y_sub, b_sub, h, w, sub_padded, sub_repeats, extra_sub)
                                 batched_cfg = (mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub)
                 if batched_cfg is not None and self.dit_speed is not None:
@@ -2137,8 +2174,12 @@ class Pass:
                 out = self._infer_with_room(feed, profile, stream, vol=vol)
         if dit_plan is not None and self.dit_speed is not None:
             with self._speed_hacks():
+                b1to1 = bool(dit_plan.get("batched_1to1", False))
+                w_ref = x[dit_plan["groups"][0][0]] if (b1to1 and dit_plan["groups"]) else None
                 for slc, bkey, _, _ in dit_plan["groups"]:
-                    self.dit_speed.record_full(bkey, x[slc], dit_sigma[slc], out[slc], context[slc], dit_plan["u"])
+                    self.dit_speed.record_full(
+                        bkey, x[slc], dit_sigma[slc], out[slc], context[slc], dit_plan["u"], same_latent=b1to1, wiener_x_ref=w_ref
+                    )
                 self.dit_speed.note_counts("full")
         _touch_anchor(engine_key)
         return _finish(out)
@@ -2429,8 +2470,17 @@ def _call_bytes(model: TrtModel, x, unet_batch: int = None) -> int:
     if found is None:
         return 0
     profile, shapes = found
+    cache = getattr(model, "_call_bytes_cache", None)
+    key = (profile, tuple(sorted(shapes.items())))
+    if cache is not None and key in cache:
+        return cache[key]
     act = model.engine.estimate_activation_bytes(profile, shapes, torch.cuda.current_stream(model.load_device).cuda_stream)
-    return act + sum(model.engine.io_bytes().values())
+    total = act + sum(model.engine.io_bytes().values())
+    if cache is not None:
+        if len(cache) >= 32:
+            cache.clear()
+        cache[key] = total
+    return total
 
 
 def _note_torch_call(p: Pass, x, out, cond_or_uncond):
@@ -2861,7 +2911,18 @@ def _wrap_calc_cond_uncond_batch(original):
             )
         ):
             with contextlib.suppress(Exception):
-                split_cond_first = model.memory_required([2 * x_in.shape[0], *x_in.shape[1:]]) >= common.mm().get_free_memory(x_in.device)
+                c_shapes = []
+                for item in (cond[0], uncond[0]):
+                    ca = (item.get("model_conds") or {}).get("c_crossattn")
+                    t_ca = getattr(ca, "cond", ca)
+                    if isinstance(t_ca, torch.Tensor):
+                        c_shapes.append(tuple(t_ca.shape))
+                in_shape = [2 * x_in.shape[0], *x_in.shape[1:]]
+                try:
+                    req = model.memory_required(in_shape, {"c_crossattn": c_shapes}) if c_shapes else model.memory_required(in_shape)
+                except TypeError:
+                    req = model.memory_required(in_shape)
+                split_cond_first = req >= common.mm().get_free_memory(x_in.device)
         if split_cond_first:
             out_cond, _ = original(model, cond, None, x_in, timestep, model_options)
             _, out_uncond = original(model, [], uncond, x_in, timestep, model_options)

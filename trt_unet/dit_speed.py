@@ -19,16 +19,30 @@ from .dit_math import (
     to_x0,
     vde_decompose,
     vde_predict,
-    wiener_filter_latent,
+    wiener_filter_latent,  # noqa: F401 — kept for callers/tests
+    wiener_rfft_latent,
+    wiener_spec_dist,
+    wiener_spec_norm,
 )
+
+
+def _same_storage(a: torch.Tensor, b: torch.Tensor, b_ver: int) -> bool:
+    return (
+        a.device == b.device
+        and a.dtype == b.dtype
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.data_ptr() == b.data_ptr()
+        and a._version == b_ver
+    )
 
 
 class _BranchState:
     __slots__ = (
-        "us", "ys", "prompt", "prompt_norm", "last_full_index", "last_seen_index", "last_full_u",
+        "us", "ys", "prompt", "prompt_norm", "prompt_ver", "last_full_index", "last_seen_index", "last_full_u",
         "last_err", "last_err_du", "consec_skips", "accum_err",
         "kf_primary", "kf_primary_var", "kf_vde", "kf_vde_var",
-        "vde_us", "vde_alphas", "vde_betas", "vde_dir", "wiener_x", "wiener_norm",
+        "vde_us", "vde_alphas", "vde_betas", "vde_dir", "wiener_x", "wiener_w", "wiener_shape", "wiener_norm",
     )
 
     def __init__(self):
@@ -43,13 +57,13 @@ class _BranchState:
         self.vde_us.clear()
         self.vde_alphas.clear()
         self.vde_betas.clear()
-        self.prompt = self.prompt_norm = self.last_full_u = self.last_err = self.last_err_du = None
+        self.prompt = self.prompt_norm = self.prompt_ver = self.last_full_u = self.last_err = self.last_err_du = None
         self.last_full_index = -1
         self.consec_skips = 0
         self.accum_err = 0.0
         self.kf_primary = self.kf_vde = None
         self.kf_primary_var = self.kf_vde_var = 0.25
-        self.vde_dir = self.wiener_x = self.wiener_norm = None
+        self.vde_dir = self.wiener_x = self.wiener_w = self.wiener_shape = self.wiener_norm = None
 
 
 def _skey_of(bkey: tuple) -> tuple:
@@ -124,11 +138,11 @@ class _CfgCache:
             return None
         return entry[1]
 
-    def update_pair(self, skey, step_index: int, progress: float, cond_scale: float, adaptive_cos: float, readback, weight_err_fn) -> bool:
+    def update_pair(self, skey, step_index: int, progress: float, cond_scale: float, adaptive_cos: float, readback, weight_err_fn, *, same_latent: bool = False) -> bool:
         fc, fu = self.fresh_cond.get(skey), self.last_uncond.get(skey)
         if fc is None or fu is None or fc[0] != step_index or not fc[2] or fu[0] != step_index:
             return True
-        if not _same_latent(fc[3], fu[2]):
+        if not same_latent and not _same_latent(fc[3], fu[2]):
             return False
         c_out, u_out = fc[1].float(), fu[1].float()
         delta = u_out - c_out
@@ -189,11 +203,12 @@ class DiTSchedule:
         self._total_steps = 20
         self._cond_scale = 5.0
         self._asymmetric_cfg = self._no_skip = self._step_used_cfg_shortcut = False
-        self._prev_u = self._step_u = None
+        self._prev_u = self._step_u = self._step_sigma = None
 
         self.branches = {}
         self._tag_counts = {}
         self._step_skip = {}
+        self._step_wiener = {}
         self.volatile = set()
         self._volatile_skeys = set()
         self._volatile_gkeys = set()
@@ -238,10 +253,11 @@ class DiTSchedule:
         self.branches.clear()
         self._cfg.release()
         self._step_skip.clear()
+        self._step_wiener.clear()
         self._tag_counts.clear()
         self._moved.clear()
         self._readback.clear()
-        self._prev_u = self._step_u = None
+        self._prev_u = self._step_u = self._step_sigma = None
 
     def _group_key(self, bkey: tuple) -> tuple:
         return (bkey[3], bkey[5]) if self._asymmetric_cfg else _skey_of(bkey)
@@ -268,9 +284,10 @@ class DiTSchedule:
         self.index = index
         if self._step_u is not None:
             self._prev_u = self._step_u
-        self._step_u = None
+        self._step_u = self._step_sigma = None
         self._tag_counts.clear()
         self._step_skip.clear()
+        self._step_wiener.clear()
         self._cfg.clear_step()
         self._step_used_cfg_shortcut = False
         if cond_scale is not None:
@@ -411,10 +428,21 @@ class DiTSchedule:
             return st.last_err * (max(0.25, du / st.last_err_du) ** 1.5)
         return None
 
+    def _wiener_spec(self, x_slice: torch.Tensor, u_now: float) -> tuple:
+        key = (x_slice.data_ptr(), x_slice.stride(), tuple(x_slice.shape), u_now)
+        hit = self._step_wiener.get(key)
+        if hit is not None and hit[0]._version == x_slice._version:
+            return hit[1], hit[2], hit[3]
+        spec, w_dim = wiener_rfft_latent(x_slice, u_now)
+        norm = wiener_spec_norm(spec, w_dim).clamp_min(1e-6)
+        self._step_wiener[key] = (x_slice, spec, w_dim, norm)
+        return spec, w_dim, norm
+
     def _wiener_ok(self, st: _BranchState, x_slice: torch.Tensor, u_now: float) -> bool:
-        if self.wiener_thresh == math.inf or st.wiener_x is None or st.wiener_norm is None or st.wiener_x.shape != x_slice.shape:
+        if self.wiener_thresh == math.inf or st.wiener_x is None or st.wiener_norm is None or st.wiener_shape != tuple(x_slice.shape):
             return True
-        drift = float((torch.dist(wiener_filter_latent(x_slice, u_now), st.wiener_x) / st.wiener_norm).item())
+        spec, w_dim, _ = self._wiener_spec(x_slice, u_now)
+        drift = float((wiener_spec_dist(spec, st.wiener_x, w_dim) / st.wiener_norm).item())
         return drift <= self._effective_tol(self.wiener_thresh)
 
     def _branch_volatile(self, bkey: tuple) -> bool:
@@ -440,12 +468,16 @@ class DiTSchedule:
             return False
         if self.tolerance == math.inf:
             return True
-        if x_slice is not None and not self._wiener_ok(st, x_slice, u_now):
-            return False
+        # Cheap CPU Kalman/step gate runs BEFORE the GPU Wiener cuFFT + .item() sync.
         pred = self._pred_step_err(st, du, bkey)
         if pred is None:
-            return len(st.ys) >= 3 and st.consec_skips == 0
-        return (st.accum_err + pred) <= self._effective_tol(self.tolerance)
+            if not (len(st.ys) >= 3 and st.consec_skips == 0):
+                return False
+        elif (st.accum_err + pred) > self._effective_tol(self.tolerance):
+            return False
+        if x_slice is not None and not self._wiener_ok(st, x_slice, u_now):
+            return False
+        return True
 
     def _can_tail_drop_uncond(self, skey=None) -> bool:
         return (
@@ -497,6 +529,8 @@ class DiTSchedule:
             st.reset()
             self._cfg.clear_skey(_skey_of(bkey))
             return False
+        if st.prompt_ver is not None and _same_storage(prompt_tensor, st.prompt, st.prompt_ver):
+            return True
         if st.prompt_norm is None:
             st.prompt_norm = st.prompt.float().norm().clamp_min(1e-30)
         self._readback.send(("move", bkey, st.last_full_index), torch.dist(prompt_tensor.float(), st.prompt.float()) / st.prompt_norm)
@@ -504,19 +538,23 @@ class DiTSchedule:
 
     def plan_call(self, x: torch.Tensor, sigma: torch.Tensor, context: torch.Tensor, cond_or_uncond, prompt_ids: tuple) -> dict:
         if self.index is None:
-            return {"mode": "full", "groups": [], "u": 0.0, "skey": None}
+            return {"mode": "full", "groups": [], "u": 0.0, "skey": None, "batched_1to1": False}
         self._ensure_decided()
         b = x.shape[0]
-        u_now = float(torch.as_tensor(sigma).reshape(-1)[0].item())
-        self._step_u = u_now
+        if self._step_sigma is not None and isinstance(sigma, torch.Tensor) and sigma is self._step_sigma[0] and sigma._version == self._step_sigma[1]:
+            u_now = self._step_u
+        else:
+            u_now = float(torch.as_tensor(sigma).reshape(-1)[0].item())
+            self._step_u = u_now
+            self._step_sigma = (sigma, sigma._version) if isinstance(sigma, torch.Tensor) else None
         spatial = tuple(x.shape[1:])
         tags = list(cond_or_uncond) if cond_or_uncond else [0]
         if cond_or_uncond and (not tags or b % len(tags) != 0):
-            return {"mode": "full", "groups": [], "u": u_now, "skey": None}
+            return {"mode": "full", "groups": [], "u": u_now, "skey": None, "batched_1to1": False}
         n_groups = len(tags)
         chunk = b // n_groups
 
-        groups, occs = [], []
+        raw_groups, occs = [], []
         upward_jump = self._is_upward_jump(u_now)
         for gi, tag in enumerate(tags):
             start, end = gi * chunk, (gi + 1) * chunk
@@ -532,12 +570,11 @@ class DiTSchedule:
                 st.last_seen_index = self.index
                 if self._is_upward_jump(u_now, st):
                     upward_jump = True
-            can_skip = False if self.done else self._branch_can_skip(bkey, u_now, x_slice=x[start:end])
-            groups.append((slice(start, end), bkey, itag == 1, can_skip))
+            raw_groups.append((slice(start, end), bkey, itag == 1))
 
         occ_match = len(set(occs)) == 1
         skey = (occs[0], chunk, spatial, prompt_ids) if occ_match else None
-        if n_groups == 1 and groups[0][2] and skey is not None:
+        if n_groups == 1 and raw_groups[0][2] and skey is not None:
             fc_chk = self._cfg.fresh_cond.get(skey)
             if fc_chk is not None and fc_chk[0] == self.index and not _same_latent(x[0:chunk], fc_chk[3]):
                 self._disable_cfg(no_skip=True)
@@ -546,9 +583,17 @@ class DiTSchedule:
             occ_match
             and n_groups == 2
             and not self._asymmetric_cfg
-            and {groups[0][1][0], groups[1][1][0]} == {0, 1}
-            and _same_latent(x[groups[0][0]], x[groups[1][0]])
+            and {raw_groups[0][1][0], raw_groups[1][1][0]} == {0, 1}
+            and _same_latent(x[raw_groups[0][0]], x[raw_groups[1][0]])
         )
+        # When batched_1to1 holds, both halves share the identical latent so one Wiener rfft2 serves both groups.
+        canon_x = x[raw_groups[0][0]] if batched_1to1 else None
+        groups = []
+        for slc, bkey, is_u in raw_groups:
+            x_slc = canon_x if canon_x is not None else x[slc]
+            can_skip = False if self.done else self._branch_can_skip(bkey, u_now, x_slice=x_slc)
+            groups.append((slc, bkey, is_u, can_skip))
+
         pair_cfg_ok = occ_match and (n_groups == 1 or batched_1to1)
         tail_drop = pair_cfg_ok and not upward_jump and (self._can_tail_drop_uncond(skey) or self._can_adaptive_drop_uncond(skey))
         fc_ok = pair_cfg_ok and not upward_jump and self._can_fastercache_uncond(skey)
@@ -586,18 +631,18 @@ class DiTSchedule:
 
         if not self.done and not self._no_skip:
             if all(g[3] for g in groups) or (batched_1to1 and (tail_drop or fc_ok) and any(g[1][0] == 0 and g[3] for g in groups)):
-                return {"mode": "skip_all", "groups": groups, "u": u_now, "skey": skey, "tail_drop": tail_drop, "fc_ok": fc_ok}
+                return {"mode": "skip_all", "groups": groups, "u": u_now, "skey": skey, "tail_drop": tail_drop, "fc_ok": fc_ok, "batched_1to1": batched_1to1}
 
         if n_groups == 1 and groups[0][2] and skey is not None and self.fresh_cond_for(skey, require_real_full=True, x_slice=x[0:chunk]) is not None:
             if tail_drop or fc_ok:
                 self._step_used_cfg_shortcut = True
-                return {"mode": "unbatched_cfg_drop" if tail_drop else "unbatched_fastercache", "groups": groups, "u": u_now, "skey": skey}
+                return {"mode": "unbatched_cfg_drop" if tail_drop else "unbatched_fastercache", "groups": groups, "u": u_now, "skey": skey, "batched_1to1": False}
 
         if batched_1to1 and (tail_drop or fc_ok):
             self._step_used_cfg_shortcut = True
-            return {"mode": "batched_cfg_drop" if tail_drop else "batched_fastercache", "groups": groups, "u": u_now, "skey": skey}
+            return {"mode": "batched_cfg_drop" if tail_drop else "batched_fastercache", "groups": groups, "u": u_now, "skey": skey, "batched_1to1": True}
 
-        return {"mode": "full", "groups": groups, "u": u_now, "skey": skey}
+        return {"mode": "full", "groups": groups, "u": u_now, "skey": skey, "batched_1to1": batched_1to1}
 
     def synthesize_uncond(self, skey, mode: str, cond_out: torch.Tensor, x_dtype: torch.dtype) -> torch.Tensor:
         if mode in ("unbatched_cfg_drop", "batched_cfg_drop"):
@@ -609,6 +654,7 @@ class DiTSchedule:
     def forecast_step(self, plan: dict, x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
         skey, groups, u_now = plan["skey"], plan["groups"], plan["u"]
         tail_drop, fc_ok = bool(plan.get("tail_drop", False)), bool(plan.get("fc_ok", False))
+        batched_1to1 = bool(plan.get("batched_1to1", False))
         assembled = [None] * len(groups)
         can_couple = skey is not None and (len(groups) == 1 or (len(groups) == 2 and {groups[0][1][0], groups[1][1][0]} == {0, 1}))
         c_hat = c_x = None
@@ -622,7 +668,7 @@ class DiTSchedule:
                     self._cfg.fresh_cond[skey] = (self.index, c_hat.detach(), False, c_x.detach())
         for gi, (slc, bkey, is_u, _) in enumerate(groups):
             if is_u:
-                if can_couple and c_hat is not None and _same_latent(x[slc], c_x):
+                if can_couple and c_hat is not None and (batched_1to1 or _same_latent(x[slc], c_x)):
                     c_ref = c_hat
                 elif can_couple:
                     c_ref = self.fresh_cond_for(skey, require_real_full=False, x_slice=x[slc])
@@ -654,7 +700,18 @@ class DiTSchedule:
             return ((pred - target).pow(2) * wmap).sum().sqrt() / (target.pow(2) * wmap).sum().sqrt().clamp_min(1e-6)
         return torch.dist(pred, target) / target.norm().clamp_min(1e-6)
 
-    def record_full(self, bkey: tuple, x_slice: torch.Tensor, sigma_slice: torch.Tensor, out_slice: torch.Tensor, context_slice: torch.Tensor, u_now: float):
+    def record_full(
+        self,
+        bkey: tuple,
+        x_slice: torch.Tensor,
+        sigma_slice: torch.Tensor,
+        out_slice: torch.Tensor,
+        context_slice: torch.Tensor,
+        u_now: float,
+        *,
+        same_latent: bool = False,
+        wiener_x_ref: torch.Tensor = None,
+    ):
         if self.index is None or bkey in self.volatile:
             return
         tag, skey = bkey[0], _skey_of(bkey)
@@ -676,7 +733,7 @@ class DiTSchedule:
 
         if tag in (0, 1) and skey not in self._volatile_skeys and not self._asymmetric_cfg:
             if not self._cfg.update_pair(
-                skey, self.index, self._progress, self._cond_scale, self.adaptive_cos, self._readback, self._weighted_rel_err
+                skey, self.index, self._progress, self._cond_scale, self.adaptive_cos, self._readback, self._weighted_rel_err, same_latent=same_latent
             ):
                 self._disable_cfg(no_skip=True)
 
@@ -699,10 +756,11 @@ class DiTSchedule:
             _push_hist(st.vde_us, (st.vde_alphas, st.vde_betas), u_now, (alpha, beta), 3)
             st.vde_dir = u_dir
         if self.wiener_thresh < math.inf:
-            wx = wiener_filter_latent(x_slice, u_now)
-            st.wiener_x, st.wiener_norm = wx, wx.norm().clamp_min(1e-6)
+            w_src = wiener_x_ref if wiener_x_ref is not None else x_slice
+            spec, w_dim, norm = self._wiener_spec(w_src, u_now)
+            st.wiener_x, st.wiener_w, st.wiener_shape, st.wiener_norm = spec, w_dim, tuple(x_slice.shape), norm
 
-        st.prompt, st.prompt_norm = context_slice.detach(), None
+        st.prompt, st.prompt_norm, st.prompt_ver = context_slice.detach(), None, context_slice._version
         st.last_full_index = st.last_seen_index = self.index
         st.last_full_u = u_now
         st.consec_skips, st.accum_err = 0, 0.0
@@ -722,6 +780,7 @@ class DiTSchedule:
         self.branches.clear()
         self._tag_counts.clear()
         self._step_skip.clear()
+        self._step_wiener.clear()
         self._readback.clear()
         self._cfg.release()
-        self._prev_u = self._step_u = None
+        self._prev_u = self._step_u = self._step_sigma = None

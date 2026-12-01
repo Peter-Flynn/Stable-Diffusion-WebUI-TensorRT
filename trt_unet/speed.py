@@ -303,6 +303,15 @@ class Schedule:
         for t, reference in zip(prompt, kept[2]):
             r = reference[0]
             if t is not None and r is not None:
+                if (
+                    t.device == r.device
+                    and t.dtype == r.dtype
+                    and t.shape == r.shape
+                    and t.stride() == r.stride()
+                    and t.data_ptr() == r.data_ptr()
+                    and t._version == reference[2]
+                ):
+                    continue
                 if reference[1] is None:
                     reference[1] = r.float().norm().clamp_min(1e-30)
                 m = torch.dist(t.float(), r.float()) / reference[1]
@@ -317,7 +326,7 @@ class Schedule:
 
     def keep(self, slot: int, key: tuple, deep, prompt: tuple):
         if (slot, key) not in self.volatile:
-            self.deep[(slot, key)] = [deep, self.index, [[t, None] for t in prompt], self.index]
+            self.deep[(slot, key)] = [deep, self.index, [[t, None, t._version if t is not None else None] for t in prompt], self.index]
 
     def release(self):
         self.deep.clear()
