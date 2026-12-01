@@ -891,7 +891,7 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
                 if expect_shallow:
                     if graphs["shallow"] is not None:
                         shallow_profiles = [{**speed.shallow_shapes(s, graphs["deep"]), **fresh.input_shapes(s, graphs["deep"]["latent_channels"])} for s in unet_shapes]
-                        shallow_opt = min(int(optimization_level), 2) if optimization_level is not None else 2
+                        shallow_opt = min(int(optimization_level), 1) if optimization_level is not None else 1
                         shallow_job = {
                             **job,
                             "onnx": os.path.join(folder, "shallow.onnx"),

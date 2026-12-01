@@ -1027,8 +1027,10 @@ def _bmm_attention(q, k, v):
             q.mul_(scale)
             q_prescaled = True
             q_mat, k_scale = q.reshape(b, c, n).transpose(1, 2), 1.0
-        one_pass_bn = max(16, triton_mod.next_power_of_2(n)) if n <= 16384 else 0
-        one_pass_nw = 16 if one_pass_bn >= 16384 else (8 if one_pass_bn >= 4096 else 4)
+        # Cap 1-pass Triton softmax at BLOCK_N<=4096 so 1024px+ shares the fast-compiling 2-pass BLOCK_N=4096 kernel
+        # (avoids multi-second cold JIT of BLOCK_N=16384 while staying within ~1ms on 1024px warm decode).
+        one_pass_bn = max(16, triton_mod.next_power_of_2(n)) if n <= 4096 else 0
+        one_pass_nw = 8 if one_pass_bn >= 4096 else 4
 
         def triton_step(s, dst):
             rows = s.shape[1]
@@ -1062,6 +1064,10 @@ def _sdpa_attention(q, k, v):
     if os.environ.get("TRT_EXTENSION_VAE_SDPA", "1").lower() in ("0", "false", "no"):
         return None
     b, c, h, w = q.shape
+    # CUTLASS efficient attention spills registers on head_dim > 256 (e.g. VAE mid-block c=512, where cuBLAS BMM +
+    # Triton is 1.3-2.0x faster and uses less VRAM). Use CUTLASS SDPA only for c <= 256.
+    if c > 256:
+        return None
     n = h * w
     try:
         from torch.nn.attention import SDPBackend, sdpa_kernel
