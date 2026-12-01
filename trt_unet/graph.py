@@ -170,6 +170,20 @@ def _eval_fast(node, values):
         return [np.asarray(np.divide(a, b))]
     if op == "Pow":
         a, b = ins[0], ins[1]
+        if np.issubdtype(a.dtype, np.integer):
+            if np.issubdtype(b.dtype, np.integer):
+                if (
+                    np.any(b < 0)
+                    or (a.dtype == np.uint64 and np.issubdtype(b.dtype, np.signedinteger))
+                    or (b.dtype == np.uint64 and np.issubdtype(a.dtype, np.signedinteger))
+                ):
+                    raise ValueError("unsupported integer Pow")
+                return [np.asarray(np.power(a, b), dtype=a.dtype)]
+            res = np.power(a.astype(np.float64), b.astype(np.float64))
+            info = np.iinfo(a.dtype)
+            if not np.all(np.isfinite(res)) or np.any((res < info.min) | (res > info.max)):
+                raise ValueError("non-finite or out-of-range integer Pow")
+            return [np.asarray(res, dtype=a.dtype)]
         if a.dtype != b.dtype:
             return [np.asarray(np.power(a.astype(np.float64), b.astype(np.float64)), dtype=a.dtype)]
         return [np.asarray(np.power(a, b), dtype=a.dtype)]
@@ -486,6 +500,17 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
             return None
         return dims, inputs_map[name].type.tensor_type.elem_type
 
+    def _parent_scope(w_name: str) -> str:
+        # Restrict horizontal fusion to siblings within the same module/block so cross-block projections
+        # sharing a global input (e.g. encoder_hidden_states across 70 SDXL blocks) stay local and cache-friendly.
+        parts = w_name.split(".")
+        if len(parts) <= 2:
+            return ""
+        # Sequential sub-branches like `blocks.0.adaln_modulation_self_attn.1.weight` group under `blocks.0`.
+        if len(parts) >= 4 and parts[-2].isdigit():
+            return ".".join(parts[:-3])
+        return ".".join(parts[:-2])
+
     # Candidate tuple: (op_kind, anchor_idx, x_name, w_name, w_elem, out_f, in_f, tr_idx, mm_out, add_idx, b_name, out_name)
     groups = collections.OrderedDict()
     for idx, node in enumerate(graph.node):
@@ -518,7 +543,7 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
                     vb = _valid_weight(other, 1)
                     if vb is not None and vb[0] == [out_f] and vb[1] == w_elem:
                         add_idx, b_name, out_name = a_idx, other, a_node.output[0]
-            key = ("MatMul", x_name, w_elem, in_f, _q_key(w_name, [out_f, in_f]))
+            key = ("MatMul", _parent_scope(w_name), x_name, w_elem, in_f, _q_key(w_name, [out_f, in_f]))
             groups.setdefault(key, []).append(
                 ("MatMul", idx, x_name, w_name, w_elem, out_f, in_f, tr_idx, mm_out, add_idx, b_name, out_name)
             )
@@ -541,7 +566,7 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
                 if vb is None or vb[0] != [out_f] or vb[1] != w_elem:
                     continue
                 b_name = node.input[2]
-            key = ("Gemm", x_name, w_elem, in_f, _q_key(w_name, [out_f, in_f]), b_name is not None)
+            key = ("Gemm", _parent_scope(w_name), x_name, w_elem, in_f, _q_key(w_name, [out_f, in_f]), b_name is not None)
             groups.setdefault(key, []).append(
                 ("Gemm", idx, x_name, w_name, w_elem, out_f, in_f, None, node.output[0], None, b_name, node.output[0])
             )
@@ -569,11 +594,10 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
         if fuse_bias:
             b_names = [c[10] for c in cands]
             if len(set(b_names)) != len(b_names):
-                fuse_bias = False
-            else:
-                b_fused = quant.fused_weight_name(b_names)
-                if b_fused in inputs_map or b_fused in weights:
-                    continue
+                continue
+            b_fused = quant.fused_weight_name(b_names)
+            if b_fused in inputs_map or b_fused in weights:
+                continue
         out_sizes = [c[5] for c in cands]
         sum_out = sum(out_sizes)
         gid = fused_groups

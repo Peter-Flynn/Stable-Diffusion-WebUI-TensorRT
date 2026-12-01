@@ -565,15 +565,16 @@ class Engine:
                                             joined = torch.cat([flat.view(torch.uint8) for _, _, flat, _ in items]).to("cpu").view(dt)
                                         else:
                                             joined = torch.cat([flat for _, _, flat, _ in items]).to("cpu")
+                                    except (torch.cuda.OutOfMemoryError, RuntimeError):
+                                        while items:
+                                            name, proto, flat, shape = items.pop(0)
+                                            bind(name, proto, flat.to("cpu").reshape(shape), trt.TensorLocation.HOST)
+                                    else:
                                         off = 0
                                         for name, proto, flat, shape in items:
                                             n = flat.numel()
                                             bind(name, proto, joined[off : off + n].reshape(shape), trt.TensorLocation.HOST)
                                             off += n
-                                    except (torch.cuda.OutOfMemoryError, RuntimeError):
-                                        while items:
-                                            name, proto, flat, shape = items.pop(0)
-                                            bind(name, proto, flat.to("cpu").reshape(shape), trt.TensorLocation.HOST)
 
                             def bind_tensor(name, proto, t, allow_device: bool = True):
                                 nonlocal gpu_bytes

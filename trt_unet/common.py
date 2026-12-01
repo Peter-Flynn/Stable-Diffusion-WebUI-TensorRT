@@ -107,11 +107,11 @@ def inference_mode(fn):
 
 
 def tensor_version(t):
-    # Inference tensors do not track a version counter and raise RuntimeError on `._version`.
+    # Inference tensors and active torch.inference_mode() blocks do not track version counters safely.
     if t is None:
         return None
     try:
-        return None if t.is_inference() else int(t._version)
+        return None if (t.is_inference() or torch.is_inference_mode_enabled()) else int(t._version)
     except Exception:
         return None
 

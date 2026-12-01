@@ -101,7 +101,15 @@ class _Memory:
             if pool is None:
                 copy_span((start, end))
             else:
-                list(pool.map(copy_span, ((s, min(s + _FILL_SUB, end)) for s in range(start, end, _FILL_SUB))))
+                fs = []
+                try:
+                    for s in range(start, end, _FILL_SUB):
+                        fs.append(pool.submit(copy_span, (s, min(s + _FILL_SUB, end))))
+                    for f in fs:
+                        f.result()
+                finally:
+                    if fs:
+                        concurrent.futures.wait(fs)
             if after_chunk is not None:
                 after_chunk(start, end)
         return not self._doomed
@@ -256,11 +264,15 @@ class _LinuxMemory(_Memory):
                     w[:, 1] = sv[:, 1]
                 return True
 
-            fs = [_work_pool().submit(take_span, span) for span in spans]
+            fs = []
             try:
+                for span in spans:
+                    fs.append(_work_pool().submit(take_span, span))
                 return all(f.result() for f in fs)
             finally:
-                concurrent.futures.wait(fs)
+                aborted[0] = True
+                if fs:
+                    concurrent.futures.wait(fs)
         finally:
             del words, saved
 
@@ -285,11 +297,14 @@ class _LinuxMemory(_Memory):
                         w[:, 1] = _MARKS[1]
                     return True
 
-                fs = [_work_pool().submit(mark, span) for span in spans]
+                fs = []
                 try:
+                    for span in spans:
+                        fs.append(_work_pool().submit(mark, span))
                     ok = all(f.result() for f in fs)
                 finally:
-                    concurrent.futures.wait(fs)
+                    if fs:
+                        concurrent.futures.wait(fs)
                 if not ok:
                     return False
             else:

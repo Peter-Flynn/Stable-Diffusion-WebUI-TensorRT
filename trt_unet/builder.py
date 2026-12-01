@@ -250,8 +250,11 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
     if job.get("exact_fp32"):
         # fresh.py's FP32 layers: TF32's 10-bit mantissa breaks its Gram-Schmidt fit. FP16 layers aren't affected.
         config.clear_flag(trt.BuilderFlag.TF32)
-    if job.get("optimization_level") is not None:
-        config.builder_optimization_level = int(job["optimization_level"])
+    opt_level = job.get("optimization_level")
+    if opt_level is None and os.environ.get("TRT_EXTENSION_OPT_LEVEL"):
+        opt_level = int(os.environ["TRT_EXTENSION_OPT_LEVEL"])
+    if opt_level is not None:
+        config.builder_optimization_level = int(opt_level)
     free_b = _free_vram_bytes()
     if free_b > (512 << 20):
         with contextlib.suppress(Exception):

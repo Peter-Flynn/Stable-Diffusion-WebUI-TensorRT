@@ -296,13 +296,17 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
             torch.cuda.empty_cache()  # return trace VRAM to driver before builder subprocess
         built, done, total = {}, 0, len(todo)
         light_opt = min(int(optimization_level), 2) if optimization_level is not None else 2
+        strip_opt_env = os.environ.get("TRT_EXTENSION_VAE_STRIP_OPT")
+        strip_opt = int(strip_opt_env) if strip_opt_env else min(light_opt, 1)
 
         def _opt_for(part: str):
-            # PRE, ENCODE_POST, and fallback strip engines are tiny/fallback nets where TRT opt_level=2 builds much
-            # faster with identical runtime; keep full optimization_level on heavy POST and ENCODE_PRE engines.
+            # Fallback strip plans only run when whole-image VAE overflows VRAM/2^31; opt_level=1 cuts 40+ strip
+            # builds dramatically. PRE/ENCODE_POST use light_opt=2; heavy POST/ENCODE_PRE keep full optimization_level.
             if part in (POST, ENCODE_PRE):
                 return optimization_level
-            return light_opt
+            if part in (PRE, ENCODE_POST):
+                return light_opt
+            return strip_opt
 
         def job(part, plan_shapes):
             onnx_name = f"strip-{part}" if part in kinds_todo else part if part.startswith(ENCODE_STRIP) else f"vae_{part}"
@@ -334,7 +338,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                 ]
                 batch_step = (lambda f, t: progress((base_done + f * len(names)) / max(1, total), t)) if progress else None
                 batch_res = export._build_batch(
-                    {"timing_cache": store.timing_cache_path(), "optimization_level": light_opt, "strip": True, "jobs": batch_jobs},
+                    {"timing_cache": store.timing_cache_path(), "optimization_level": strip_opt, "strip": True, "jobs": batch_jobs},
                     work,
                     batch_step,
                 )

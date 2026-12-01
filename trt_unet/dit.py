@@ -170,11 +170,20 @@ def _qk_attn(q, k, v, b, n_heads, head_dim, q_norm, k_norm, compute_dtype, rope_
 # Anima
 # ---------------------------------------------------------------------------
 
-def _anima_block(block, x_res: torch.Tensor, t_emb: torch.Tensor, adaln_lora: torch.Tensor, context: torch.Tensor, rope_seq: torch.Tensor, compute_dtype: torch.dtype, attn_fn=None) -> torch.Tensor:
+def _anima_adaln(mod, t_emb: torch.Tensor, t_silu: torch.Tensor) -> torch.Tensor:
+    if isinstance(mod, torch.nn.Sequential) and len(mod) >= 2 and isinstance(mod[0], torch.nn.SiLU):
+        y = t_silu
+        for layer in mod[1:]:
+            y = layer(y)
+        return y
+    return mod(t_emb)
+
+
+def _anima_block(block, x_res: torch.Tensor, t_emb: torch.Tensor, t_silu: torch.Tensor, adaln_lora: torch.Tensor, context: torch.Tensor, rope_seq: torch.Tensor, compute_dtype: torch.dtype, attn_fn=None) -> torch.Tensor:
     b, res_dtype = x_res.shape[0], x_res.dtype
-    shift_sa, scale_sa, gate_sa = (block.adaln_modulation_self_attn(t_emb) + adaln_lora).chunk(3, dim=-1)
-    shift_ca, scale_ca, gate_ca = (block.adaln_modulation_cross_attn(t_emb) + adaln_lora).chunk(3, dim=-1)
-    shift_ml, scale_ml, gate_ml = (block.adaln_modulation_mlp(t_emb) + adaln_lora).chunk(3, dim=-1)
+    shift_sa, scale_sa, gate_sa = (_anima_adaln(block.adaln_modulation_self_attn, t_emb, t_silu) + adaln_lora).chunk(3, dim=-1)
+    shift_ca, scale_ca, gate_ca = (_anima_adaln(block.adaln_modulation_cross_attn, t_emb, t_silu) + adaln_lora).chunk(3, dim=-1)
+    shift_ml, scale_ml, gate_ml = (_anima_adaln(block.adaln_modulation_mlp, t_emb, t_silu) + adaln_lora).chunk(3, dim=-1)
 
     sa = block.self_attn
     h = _adaln_layer_norm_fp32(x_res, scale_sa, shift_sa, 1e-6, compute_dtype)
@@ -214,14 +223,15 @@ def anima_traceable_forward(
     t_sin = _sinusoidal_emb(timesteps.reshape(-1).float(), module.t_embedder[0].num_channels // 2).reshape(b, 1, -1).to(compute_dtype)
     t_emb, adaln_lora = module.t_embedder[1](t_sin)
     t_emb = _rms_norm_fp32(t_emb, module.t_embedding_norm.weight, _norm_eps(module.t_embedding_norm, 1e-6), out_dtype=compute_dtype)
+    t_silu = F.silu(t_emb)
     rope_seq = _rope_pair(rope.reshape(1, -1, 1, rope.shape[-2], 2))
 
     x_res = x_seq.float() if (fp32_residual or compute_dtype == torch.float16) else x_seq
     for block in module.blocks:
-        x_res = _anima_block(block, x_res, t_emb, adaln_lora, context, rope_seq, compute_dtype, attn_fn=attn_fn)
+        x_res = _anima_block(block, x_res, t_emb, t_silu, adaln_lora, context, rope_seq, compute_dtype, attn_fn=attn_fn)
 
     fl = module.final_layer
-    shift_f, scale_f = (fl.adaln_modulation(t_emb) + adaln_lora[:, :, : 2 * fl.hidden_size]).chunk(2, dim=-1)
+    shift_f, scale_f = (_anima_adaln(fl.adaln_modulation, t_emb, t_silu) + adaln_lora[:, :, : 2 * fl.hidden_size]).chunk(2, dim=-1)
     out = fl.linear(_adaln_layer_norm_fp32(x_res, scale_f, shift_f, 1e-6, compute_dtype))
     out_c = module.out_channels
     return out.reshape(b, 1, h_p, w_p, ps, ps, pt, out_c).permute(0, 7, 1, 6, 2, 4, 3, 5).reshape(b, out_c, pt, h_p * ps, w_p * ps)

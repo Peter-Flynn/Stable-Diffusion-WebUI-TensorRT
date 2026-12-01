@@ -891,12 +891,14 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
                 if expect_shallow:
                     if graphs["shallow"] is not None:
                         shallow_profiles = [{**speed.shallow_shapes(s, graphs["deep"]), **fresh.input_shapes(s, graphs["deep"]["latent_channels"])} for s in unet_shapes]
+                        shallow_opt = min(int(optimization_level), 2) if optimization_level is not None else 2
                         shallow_job = {
                             **job,
                             "onnx": os.path.join(folder, "shallow.onnx"),
                             "plan": os.path.join(folder, "shallow.plan"),
                             "weights": sorted(graphs["shallow"]),
                             "profiles": shallow_profiles,
+                            "optimization_level": shallow_opt,
                             "exact_fp32": True,
                         }
                         logger.info(f"Building the {what}'s Speed Hacks part.")
