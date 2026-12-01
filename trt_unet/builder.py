@@ -251,10 +251,11 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
         # fresh.py's FP32 layers: TF32's 10-bit mantissa breaks its Gram-Schmidt fit. FP16 layers aren't affected.
         config.clear_flag(trt.BuilderFlag.TF32)
     opt_level = job.get("optimization_level")
-    if opt_level is None and os.environ.get("TRT_EXTENSION_OPT_LEVEL"):
-        opt_level = int(os.environ["TRT_EXTENSION_OPT_LEVEL"])
+    if opt_level is None and (env_opt := os.environ.get("TRT_EXTENSION_OPT_LEVEL", "").strip()):
+        with contextlib.suppress(ValueError):
+            opt_level = max(0, min(5, int(env_opt)))
     if opt_level is not None:
-        config.builder_optimization_level = int(opt_level)
+        config.builder_optimization_level = max(0, min(5, int(opt_level)))
     if job.get("no_jit_conv") or os.environ.get("TRT_EXTENSION_NO_JIT_CONV", "").lower() in ("1", "true", "yes"):
         with contextlib.suppress(Exception):
             config.set_tactic_sources(config.get_tactic_sources() & ~(1 << int(trt.TacticSource.JIT_CONVOLUTIONS)))

@@ -449,10 +449,13 @@ class EffectiveWeights:
                 ]
                 if all(r is not None for r in passed):
                     self.passthrough_count += 1
-                    return (
-                        torch.cat([r[0] for r in passed], dim=0).contiguous(),
-                        torch.cat([r[1] for r in passed], dim=0).contiguous(),
+                    q_dt = passed[0][0].dtype
+                    q_cat = (
+                        torch.cat([r[0].contiguous().view(torch.uint8) for r in passed], dim=0).view(q_dt)
+                        if q_dt.itemsize == 1 and q_dt != torch.uint8
+                        else torch.cat([r[0] for r in passed], dim=0)
                     )
+                    return q_cat.contiguous(), torch.cat([r[1] for r in passed], dim=0).contiguous()
             w_fp32 = self.apply_on_gpu(name, compat.FusedBase(gparts), torch.float32, device=device)
             return quant.quantize_for_refit(
                 w_fp32, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, transposed=quant.is_transposed_weight(name), in_place=True,
@@ -485,6 +488,9 @@ class EffectiveWeights:
                 if dtype is not None and t.dtype != dtype:
                     t = t.to(dtype)
                 tensors.append(t)
+            if device is None and len({t.device for t in tensors}) > 1:
+                dev = common.device()
+                tensors = [t if t.device == dev else t.to(dev) for t in tensors]
             return torch.cat(tensors, dim=0).contiguous()
         base = self.base(name)
         if not self.needs_gpu(name, dtype):

@@ -881,6 +881,13 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
 
     shard_results = []
     try:
+        # Spawn worker subprocesses on the calling thread (not inside ThreadPoolExecutor) because Linux
+        # PR_SET_PDEATHSIG binds to the spawning thread and would SIGKILL workers when pool threads exit.
+        if not CANCEL.is_set():
+            for w in workers:
+                if w.proc is None or _exited(w.proc):
+                    w._kill()
+                    w._start()
         with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="trt-strip-build") as ex:
             fs = []
             try:

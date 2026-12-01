@@ -345,6 +345,7 @@ class Engine:
         self._drop_alt()
         self.context = None  # created on first use, after the weights are refitted in
         self._last_evicted_key = None
+        self._calls_on_key = 0
         self._graph_failed.clear()
         self._reset_context_state()
         return time.perf_counter() - start
@@ -1131,28 +1132,33 @@ class Engine:
                 if skey == self._active_key:
                     self._calls_on_key += 1
                 else:
-                    if self._alt is not None:
-                        if self._alt._active_key == skey:
+                    if self._alt is not None and self._alt._active_key == skey:
+                        try:
+                            return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
+                        except torch.cuda.OutOfMemoryError:
+                            self._drop_alt()
+                    elif skey == self._last_evicted_key and self._calls_on_key <= 4:
+                        if self._alt is not None:
                             try:
                                 return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
                             except torch.cuda.OutOfMemoryError:
                                 self._drop_alt()
-                    elif skey == self._last_evicted_key and self._calls_on_key <= 4:
-                        has_room = False
-                        with contextlib.suppress(Exception):
-                            has_room = common.free(dev, trim=False) >= (256 << 20)
-                        if has_room:
-                            alt = self.twin()
-                            try:
-                                out = alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
-                                self._alt = alt
-                                return out
-                            except Exception:
-                                alt._drop_context()
-                                alt.engine = None
-                                if alt.extra:
-                                    gpu.unloaded(alt.owner, alt.extra)
-                                    alt.extra = 0
+                        else:
+                            has_room = False
+                            with contextlib.suppress(Exception):
+                                has_room = common.free(dev, trim=False) >= (256 << 20)
+                            if has_room:
+                                alt = self.twin()
+                                try:
+                                    out = alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
+                                    self._alt = alt
+                                    return out
+                                except Exception:
+                                    alt._drop_context()
+                                    alt.engine = None
+                                    if alt.extra:
+                                        gpu.unloaded(alt.owner, alt.extra)
+                                        alt.extra = 0
                     self._last_evicted_key = self._active_key
                     self._calls_on_key = 1
 

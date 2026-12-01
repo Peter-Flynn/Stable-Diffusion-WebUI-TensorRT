@@ -296,12 +296,16 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
             torch.cuda.empty_cache()  # return trace VRAM to driver before builder subprocess
         built, done, total = {}, 0, len(todo)
         default_vae_opt = min(int(optimization_level), 1) if optimization_level is not None else 1
-        vae_opt_env = os.environ.get("TRT_EXTENSION_VAE_OPT")
-        vae_opt = int(vae_opt_env) if vae_opt_env else default_vae_opt
-        strip_opt_env = os.environ.get("TRT_EXTENSION_VAE_STRIP_OPT")
+        vae_opt = default_vae_opt
+        if (vae_opt_env := os.environ.get("TRT_EXTENSION_VAE_OPT", "").strip()):
+            with contextlib.suppress(ValueError):
+                vae_opt = max(0, min(5, int(vae_opt_env)))
         # Fallback strip plans only run when whole-image VAE overflows VRAM/2^31; opt_level=0 skips GPU tactic
         # benchmarking completely, enabling deterministic 4-way parallel CPU compilation (4-5x faster VAE builds).
-        strip_opt = int(strip_opt_env) if strip_opt_env else 0
+        strip_opt = 0
+        if (strip_opt_env := os.environ.get("TRT_EXTENSION_VAE_STRIP_OPT", "").strip()):
+            with contextlib.suppress(ValueError):
+                strip_opt = max(0, min(5, int(strip_opt_env)))
 
         def _opt_for(part: str):
             # VAE whole engines are pure Conv2d/GroupNorm nets where TRT 11.5 opt_level=1 builds 2.5-5x faster with
