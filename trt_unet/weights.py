@@ -159,10 +159,16 @@ class EffectiveWeights:
         return sig
 
     def has(self, name: str) -> bool:
+        parts = quant.split_fused_weight_name(name)
+        if parts is not None:
+            return all(self.has(p) for p in parts)
         base_name = quant.base_weight_name(name)
         return base_name in self.params or PREFIX + base_name in self.backup
 
     def base(self, name: str) -> torch.Tensor:
+        parts = quant.split_fused_weight_name(name)
+        if parts is not None:
+            return compat.FusedBase(self.base(p) for p in parts)
         base_name = quant.base_weight_name(name)
         backup = self.backup.get(PREFIX + base_name)
         if backup is None and base_name not in self.params:
@@ -198,6 +204,9 @@ class EffectiveWeights:
     def is_patched(self, name: str) -> bool:
         if quant.is_any_scale_weight(name):
             return False
+        parts = quant.split_fused_weight_name(name)
+        if parts is not None:
+            return any(self.is_patched(p) for p in parts)
         return bool(self._patches_for(name))
 
     def signature(self, name: str):
@@ -205,6 +214,11 @@ class EffectiveWeights:
             return self._base_act_sig if quant.is_act_scale_weight(name) else self._base_sig
         if quant.is_act_scale_weight(name):
             return (self.base_version, "act_scale", self.all_patches_signature())
+        parts = quant.split_fused_weight_name(name)
+        if parts is not None:
+            if not any((PREFIX + p) in self.patches or (PREFIX + p) in self.wrappers for p in parts):
+                return self._base_sig
+            return (self.base_version, "fused", tuple(self.signature(p) for p in parts))
         base_name = quant.base_weight_name(name)
         full = PREFIX + base_name
         if full not in self.patches and full not in self.wrappers:
@@ -231,6 +245,8 @@ class EffectiveWeights:
         if quant.is_act_scale_weight(name):
             return False
         if quant.is_weight_scale_weight(name):
+            return True
+        if quant.split_fused_weight_name(name) is not None:
             return True
         base_name = quant.base_weight_name(name)
         if self._patches_for(base_name) or self.converters.get(base_name) is not None or self._has_module_scale(base_name):
@@ -286,6 +302,11 @@ class EffectiveWeights:
         return scales
 
     def act_scale(self, name: str, dtype: torch.dtype, kind: str = quant.INT8) -> torch.Tensor:
+        parts = quant.split_fused_weight_name(name)
+        if parts is not None:
+            min_scale = compat.min_scale_for(dtype)
+            val = max(float(self.act_scale(p, torch.float32, kind=kind).item()) for p in parts)
+            return torch.tensor(max(min_scale, val), dtype=dtype)
         base_name = quant.base_weight_name(name)
         min_scale = compat.min_scale_for(dtype)
         if not self.all_patches_signature():
@@ -305,6 +326,8 @@ class EffectiveWeights:
 
     def fast_lora(self, name: str):
         # Standard LoRA (up @ down) can stage alongside base in pinned memory for in-place FP32 addmm_; unusual patches return None.
+        if quant.split_fused_weight_name(name) is not None:
+            return None
         base_name = quant.base_weight_name(name)
         if self.converters.get(base_name) is not None or self._has_module_scale(base_name):
             return None
@@ -356,6 +379,23 @@ class EffectiveWeights:
         return weight if dtype == torch.float32 else weight.to(dtype)
 
     def apply_on_gpu(self, name: str, gpu_base: torch.Tensor, dtype=torch.float16, gpu_lora: list = None, *, device=None) -> torch.Tensor:
+        parts = quant.split_fused_weight_name(name)
+        if parts is not None:
+            gparts = (
+                gpu_base.parts
+                if isinstance(gpu_base, compat.FusedBase)
+                else tuple(compat.move_weight(self.base(p), device if device is not None else common.device()) for p in parts)
+            )
+            if all(
+                type(gb) is torch.Tensor
+                and self.converters.get(p) is None
+                and not self._has_module_scale(p)
+                and not self._patches_for(p)
+                and gb.dtype == dtype
+                for p, gb in zip(parts, gparts)
+            ):
+                return torch.cat(gparts, dim=0).contiguous()
+            return torch.cat([self.apply_on_gpu(p, gb, dtype, device=device) for p, gb in zip(parts, gparts)], dim=0).contiguous()
         base_name = quant.base_weight_name(name)
         if gpu_lora is not None:
             return self.apply_fast_lora(gpu_base, gpu_lora, dtype)
@@ -393,6 +433,29 @@ class EffectiveWeights:
         gscale_dtype: torch.dtype = None,
         device=None,
     ) -> tuple:
+        parts = quant.split_fused_weight_name(name)
+        if parts is not None:
+            dev = device if device is not None else common.device()
+            gparts = gpu_base.parts if isinstance(gpu_base, compat.FusedBase) else tuple(compat.move_weight(self.base(p), dev) for p in parts)
+            if (
+                quant_kind in (quant.FP8, quant.INT8, quant.MXFP8)
+                and not quant.is_transposed_weight(name)
+                and not any(self._patches_for(p) for p in parts)
+            ):
+                passed = [
+                    compat.passthrough_quant(gb, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, module=self.weight_modules.get(p))
+                    for p, gb in zip(parts, gparts)
+                ]
+                if all(r is not None for r in passed):
+                    self.passthrough_count += 1
+                    return (
+                        torch.cat([r[0] for r in passed], dim=0).contiguous(),
+                        torch.cat([r[1] for r in passed], dim=0).contiguous(),
+                    )
+            w_fp32 = self.apply_on_gpu(name, compat.FusedBase(gparts), torch.float32, device=device)
+            return quant.quantize_for_refit(
+                w_fp32, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, transposed=quant.is_transposed_weight(name), in_place=True,
+            )
         base_name = quant.base_weight_name(name)
         if gpu_lora is None and not self._patches_for(base_name) and not quant.is_transposed_weight(name):
             native = compat.passthrough_quant(
@@ -413,6 +476,15 @@ class EffectiveWeights:
         if quant.is_act_scale_weight(name):
             t = self.act_scale(name, dtype)
             return t if device is None else t.to(device)
+        parts = quant.split_fused_weight_name(name)
+        if parts is not None:
+            tensors = []
+            for p in parts:
+                t = self.tensor(p, device, dtype)
+                if dtype is not None and t.dtype != dtype:
+                    t = t.to(dtype)
+                tensors.append(t)
+            return torch.cat(tensors, dim=0).contiguous()
         base = self.base(name)
         if not self.needs_gpu(name, dtype):
             return base if device is None else base.to(device)

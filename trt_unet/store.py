@@ -19,8 +19,8 @@ from .profiles import Profile
 PER_PROFILE, MERGED = "per_profile", "merged"
 SHALLOW = ".shallow.plan"
 MODES = (PER_PROFILE, MERGED)
-GRAPH_VERSION = 3  # 2: FP32 GroupNorm; 3: decomposed FP32 GroupNorm (avoids TRT 11 __myl_Gnor on small dynamic profiles)
-DIT_GRAPH_VERSION = 2  # 2: FP32-fused Q/K RMSNorm->RoPE (eliminates per-block FP32->BF16->FP32 casts)
+GRAPH_VERSION = 4  # 3: decomposed FP32 GroupNorm; 4: horizontal sibling Linear fusion (QKV/KV)
+DIT_GRAPH_VERSION = 3  # 2: FP32-fused Q/K RMSNorm->RoPE; 3: horizontal sibling Linear fusion + hoisted RoPE/modulation
 
 
 def root() -> str:
@@ -201,24 +201,9 @@ class Record:
 
     @property
     def stale_graph(self) -> bool:
-        if self.arch.is_dit:
-            g = self.meta.get("graph", 0)
-            return not common.is_int(g) or g != DIT_GRAPH_VERSION
-        g = self.meta.get("graph", 1)
-        if not common.is_int(g) or g < 2 or g > GRAPH_VERSION:
-            return True
-        if g == GRAPH_VERSION:
-            return False
-        # Graph v2 used ONNX GroupNorm in FP32, which still hits TensorRT 11's broken __myl_Gnor kernel when a
-        # spatially dynamic profile is small enough for a group to fit in __myl_Gnor's tile (~24,576 elements).
-        d = self.arch.multiple
-        for p in self.profiles:
-            if p.width[0] == p.width[2] and p.height[0] == p.height[2]:
-                continue
-            w, h = p.width[2], p.height[2]
-            if (w // 32) * (h // 32) <= 1300 or (d >= 64 and (w // d) * (h // d) <= 650):
-                return True
-        return False
+        want = DIT_GRAPH_VERSION if self.arch.is_dit else GRAPH_VERSION
+        g = self.meta.get("graph", 0)
+        return not common.is_int(g) or g != want
 
     @property
     def stale_speed_hacks(self) -> bool:  # built with another fresh.SIGNATURE: a different shallow graph

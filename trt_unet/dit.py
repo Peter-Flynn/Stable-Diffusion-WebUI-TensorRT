@@ -63,6 +63,7 @@ def _modulated_rms_norm_fp32(
     out_dtype: torch.dtype = None,
     *,
     add_one: bool = False,
+    scale_is_plus_one: bool = False,
 ) -> torch.Tensor:
     # Matches moss_image.modulated_rms_norm and krea.RMSNorm.modulated:
     # rms_norm(x) * (eff_weight * (1 + scale)) + shift.
@@ -71,35 +72,41 @@ def _modulated_rms_norm_fp32(
     w = weight.float()
     if add_one:
         w = w + 1.0
-    y = y * (w * (1.0 + scale.float()))
+    sc = (scale if scale.dtype == torch.float32 else scale.float()) if scale_is_plus_one else (1.0 + scale.float())
+    y = y * (w * sc)
     if shift is not None:
-        y = y + shift.float()
+        y = y + (shift if shift.dtype == torch.float32 else shift.float())
     return _to_dtype(y, x.dtype if out_dtype is None else out_dtype)
 
 
-def _apply_rope_split_half(x: torch.Tensor, rope_cs: torch.Tensor, out_dtype: torch.dtype = None) -> torch.Tensor:
+def _rope_pair(rope_cs):
+    if rope_cs is None:
+        return None
+    return rope_cs if isinstance(rope_cs, tuple) else (rope_cs[..., 0], rope_cs[..., 1])
+
+
+def _apply_rope_split_half(x: torch.Tensor, rope_cs, out_dtype: torch.dtype = None) -> torch.Tensor:
     # Matches comfy_kitchen.backends.eager.rope.apply_rope_split_half1:
-    # x: (B, L, H, D), rope_cs: (1, L, 1, D//2, 2) FP32 where [..., 0]=cos, [..., 1]=sin.
+    # x: (B, L, H, D), rope_cs: (1, L, 1, D//2, 2) FP32 or pre-unbound (cos, sin) pair.
     target = x.dtype if out_dtype is None else out_dtype
     xf = x if x.dtype == torch.float32 else x.float()
     half = xf.shape[-1] // 2
     x1 = xf[..., :half]
     x2 = xf[..., half:]
-    cos = rope_cs[..., 0]
-    sin = rope_cs[..., 1]
+    cos, sin = _rope_pair(rope_cs)
     out = torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1)
     return _to_dtype(out, target)
 
 
-def _apply_rope_interleaved(x: torch.Tensor, rope_cs: torch.Tensor, out_dtype: torch.dtype = None) -> torch.Tensor:
+def _apply_rope_interleaved(x: torch.Tensor, rope_cs, out_dtype: torch.dtype = None) -> torch.Tensor:
     # Matches comfy_kitchen.apply_rope and qwen.apply_rotary_emb on EmbedND matrices:
-    # x: (B, L, H, D), rope_cs: (1, L, 1, D//2, 2) FP32 where [..., 0]=cos, [..., 1]=sin.
+    # x: (B, L, H, D), rope_cs: (1, L, 1, D//2, 2) FP32 or pre-unbound (cos, sin) pair.
     target = x.dtype if out_dtype is None else out_dtype
     xf = x if x.dtype == torch.float32 else x.float()
     b, l, h, d = xf.shape
     pairs = xf.reshape(b, l, h, d // 2, 2)
     x0, x1 = pairs[..., 0], pairs[..., 1]
-    cos, sin = rope_cs[..., 0], rope_cs[..., 1]
+    cos, sin = _rope_pair(rope_cs)
     out = torch.stack([x0 * cos - x1 * sin, x1 * cos + x0 * sin], dim=-1).reshape(b, l, h, d)
     return _to_dtype(out, target)
 
@@ -207,7 +214,7 @@ def anima_traceable_forward(
     t_sin = _sinusoidal_emb(timesteps.reshape(-1).float(), module.t_embedder[0].num_channels // 2).reshape(b, 1, -1).to(compute_dtype)
     t_emb, adaln_lora = module.t_embedder[1](t_sin)
     t_emb = _rms_norm_fp32(t_emb, module.t_embedding_norm.weight, _norm_eps(module.t_embedding_norm, 1e-6), out_dtype=compute_dtype)
-    rope_seq = rope.reshape(1, -1, 1, rope.shape[-2], 2)
+    rope_seq = _rope_pair(rope.reshape(1, -1, 1, rope.shape[-2], 2))
 
     x_res = x_seq.float() if (fp32_residual or compute_dtype == torch.float16) else x_seq
     for block in module.blocks:
@@ -224,16 +231,16 @@ def anima_traceable_forward(
 # MOSS-Image
 # ---------------------------------------------------------------------------
 
-def _moss_block(block, x_res: torch.Tensor, mod: tuple, rope_all: torch.Tensor, head_dim: int, compute_dtype: torch.dtype, attn_fn=None) -> torch.Tensor:
+def _moss_block(block, x_res: torch.Tensor, mod_f: tuple, rope_all, head_dim: int, compute_dtype: torch.dtype, attn_fn=None) -> torch.Tensor:
     b, res_dtype = x_res.shape[0], x_res.dtype
-    y = _modulated_rms_norm_fp32(x_res, block.norm1.weight, mod[1], mod[0], _norm_eps(block.norm1, 1e-6), compute_dtype)
+    y = _modulated_rms_norm_fp32(x_res, block.norm1.weight, mod_f[1], mod_f[0], _norm_eps(block.norm1, 1e-6), compute_dtype, scale_is_plus_one=True)
     q, k, v = block.proj["qkv"](y).chunk(3, dim=-1) if block.fused_qkv else (block.proj["q"](y), block.proj["k"](y), block.proj["v"](y))
     attn_out = _qk_attn(q, k, v, b, block.num_heads, head_dim, block.q_norm, block.k_norm, compute_dtype, rope_all, attn_fn)
-    x_res = x_res + block.proj["o"](attn_out).to(res_dtype) * mod[2].to(res_dtype)
+    x_res = x_res + block.proj["o"](attn_out).to(res_dtype) * mod_f[2]
 
-    y2 = _modulated_rms_norm_fp32(x_res, block.norm2.weight, mod[4], mod[3], _norm_eps(block.norm2, 1e-6), compute_dtype)
+    y2 = _modulated_rms_norm_fp32(x_res, block.norm2.weight, mod_f[4], mod_f[3], _norm_eps(block.norm2, 1e-6), compute_dtype, scale_is_plus_one=True)
     hidden, gate = block.proj["ffn_up_gate"](y2).chunk(2, dim=-1)
-    return x_res + block.proj["ffn_down"](_situ_fp32(hidden, gate, compute_dtype)).to(res_dtype) * mod[5].to(res_dtype)
+    return x_res + block.proj["ffn_down"](_situ_fp32(hidden, gate, compute_dtype)).to(res_dtype) * mod_f[5]
 
 
 def moss_traceable_forward(
@@ -253,22 +260,24 @@ def moss_traceable_forward(
 
     vec = module.time_embedding(_sinusoidal_emb(1000.0 * timesteps.reshape(-1).float(), 128).to(compute_dtype))
     mod = module.shared_block_modulation(vec).reshape(b, 6, 1, -1).unbind(1)
+    mod_f = (mod[0].float(), 1.0 + mod[1].float(), mod[2].to(res_dtype), mod[3].float(), 1.0 + mod[4].float(), mod[5].to(res_dtype))
     head_shift, head_scale = module.video_head_modulation(vec).reshape(b, 2, 1, -1).unbind(1)
 
     head_dim = rope_img.shape[-2] * 2
+    rope_txt_pair = _rope_pair(rope_txt)
     txt_res = module.text_embedder.proj(context).to(res_dtype)
     for tb in module.text_embedder.blocks:
         h1 = _rms_norm_fp32(txt_res, tb.norm1.weight, _norm_eps(tb.norm1, 1e-6), out_dtype=compute_dtype)
         q, k, v = tb.qkv(h1).chunk(3, dim=-1)
-        txt_res = txt_res + tb.proj(_qk_attn(q, k, v, b, tb.num_heads, head_dim, tb.q_norm, tb.k_norm, compute_dtype, rope_txt, attn_fn)).to(res_dtype)
+        txt_res = txt_res + tb.proj(_qk_attn(q, k, v, b, tb.num_heads, head_dim, tb.q_norm, tb.k_norm, compute_dtype, rope_txt_pair, attn_fn)).to(res_dtype)
         h2 = _rms_norm_fp32(txt_res, tb.norm2.weight, _norm_eps(tb.norm2, 1e-6), out_dtype=compute_dtype)
         txt_res = txt_res + tb.ffn_down(_situ_fp32(tb.ffn_up(h2), tb.ffn_gate(h2), compute_dtype)).to(res_dtype)
 
     vid = module.video_embedder(x.reshape(b, c, -1).transpose(1, 2))
     x_res = torch.cat([vid.to(res_dtype), txt_res], dim=1)
-    rope_all = torch.cat([rope_img.reshape(1, -1, 1, rope_img.shape[-2], 2), rope_txt], dim=1)
+    rope_all = _rope_pair(torch.cat([rope_img.reshape(1, -1, 1, rope_img.shape[-2], 2), rope_txt], dim=1))
     for block in module.layers:
-        x_res = _moss_block(block, x_res, mod, rope_all, head_dim, compute_dtype, attn_fn=attn_fn)
+        x_res = _moss_block(block, x_res, mod_f, rope_all, head_dim, compute_dtype, attn_fn=attn_fn)
 
     hf = _modulated_rms_norm_fp32(x_res[:, : h * w], module.final_norm_video.weight, head_scale, head_shift, _norm_eps(module.final_norm_video, 1e-6), compute_dtype)
     return module.final_linear_video(hf).transpose(1, 2).reshape(b, module.latent_channels, h, w)
@@ -295,7 +304,7 @@ def _flux_double_block(
     img_res: torch.Tensor,
     txt_res: torch.Tensor,
     vec,
-    rope_img_seq: torch.Tensor,
+    rope_img_seq,
     rope_txt_seq,
     head_dim: int,
     compute_dtype: torch.dtype,
@@ -330,13 +339,22 @@ def _flux_double_block(
     return img_res, txt_res
 
 
+def _flux_single_rope_all(txt_res: torch.Tensor, rope_img_pair: tuple, rope_txt_seq) -> tuple:
+    if rope_txt_seq is not None:
+        tc, ts = _rope_pair(rope_txt_seq)
+        return torch.cat((tc, rope_img_pair[0]), dim=1), torch.cat((ts, rope_img_pair[1]), dim=1)
+    # txt_ids == 0 (identity rotation [cos=1, sin=0]): build prefix once before all 38 single blocks.
+    half_d = rope_img_pair[0].shape[-1]
+    zeros = (txt_res[:1, :, :1].float().unsqueeze(-1) * 0.0).expand(1, -1, 1, half_d)
+    ones = zeros + 1.0
+    return torch.cat((ones, rope_img_pair[0]), dim=1), torch.cat((zeros, rope_img_pair[1]), dim=1)
+
+
 def _flux_single_block(
     block,
     x_res: torch.Tensor,
     vec,
-    txt_len,
-    rope_img_seq: torch.Tensor,
-    rope_txt_seq,
+    rope_all_pair: tuple,
     head_dim: int,
     compute_dtype: torch.dtype,
     attn_fn=None,
@@ -350,14 +368,8 @@ def _flux_single_block(
     q_norm, k_norm = block.norm.query_norm, block.norm.key_norm
     q = _rms_norm_fp32(q, q_norm.weight, _norm_eps(q_norm), out_dtype=torch.float32)
     k = _rms_norm_fp32(k, k_norm.weight, _norm_eps(k_norm), out_dtype=torch.float32)
-    if rope_txt_seq is not None:
-        rope_all = torch.cat((rope_txt_seq, rope_img_seq), dim=1)
-        q = _apply_rope_interleaved(q, rope_all, out_dtype=compute_dtype)
-        k = _apply_rope_interleaved(k, rope_all, out_dtype=compute_dtype)
-    else:
-        # txt_ids == 0 (identity rotation): only rotate the image tail.
-        q = torch.cat((_to_dtype(q[:, :txt_len], compute_dtype), _apply_rope_interleaved(q[:, txt_len:], rope_img_seq, out_dtype=compute_dtype)), dim=1)
-        k = torch.cat((_to_dtype(k[:, :txt_len], compute_dtype), _apply_rope_interleaved(k[:, txt_len:], rope_img_seq, out_dtype=compute_dtype)), dim=1)
+    q = _apply_rope_interleaved(q, rope_all_pair, out_dtype=compute_dtype)
+    k = _apply_rope_interleaved(k, rope_all_pair, out_dtype=compute_dtype)
     attn = _attn_bhsd(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_fn)
 
     if getattr(block, "yak_mlp", False):
@@ -409,16 +421,18 @@ def flux_traceable_forward(
 
     vec_orig = vec
     double_vec = (module.double_stream_modulation_img(vec_orig), module.double_stream_modulation_txt(vec_orig)) if getattr(module, "global_modulation", False) else vec_orig
-    rope_img_seq = rope_img.reshape(1, -1, 1, rope_img.shape[-2], 2)
+    rope_img_pair = _rope_pair(rope_img.reshape(1, -1, 1, rope_img.shape[-2], 2))
+    rope_txt_pair = _rope_pair(rope_txt)
 
     for block in module.double_blocks:
-        img_res, txt_res = _flux_double_block(block, img_res, txt_res, double_vec, rope_img_seq, rope_txt, head_dim, compute_dtype, attn_fn=attn_fn)
+        img_res, txt_res = _flux_double_block(block, img_res, txt_res, double_vec, rope_img_pair, rope_txt_pair, head_dim, compute_dtype, attn_fn=attn_fn)
 
     txt_len = txt_res.shape[1]
     x_res = torch.cat((txt_res, img_res), dim=1)
+    rope_all_pair = _flux_single_rope_all(txt_res, rope_img_pair, rope_txt_pair)
     single_vec = module.single_stream_modulation(vec_orig)[0] if getattr(module, "global_modulation", False) else vec_orig
     for block in module.single_blocks:
-        x_res = _flux_single_block(block, x_res, single_vec, txt_len, rope_img_seq, rope_txt, head_dim, compute_dtype, attn_fn=attn_fn)
+        x_res = _flux_single_block(block, x_res, single_vec, rope_all_pair, head_dim, compute_dtype, attn_fn=attn_fn)
 
     fl = module.final_layer
     vec_f = vec_orig[:, None, :] if vec_orig.ndim == 2 else vec_orig
@@ -464,7 +478,7 @@ def chroma_traceable_forward(
     mod_vectors = approx.out_proj(mv)
 
     txt_res = module.txt_in(context).to(res_dtype)
-    rope_img_seq = rope_img.reshape(1, -1, 1, rope_img.shape[-2], 2)
+    rope_img_pair = _rope_pair(rope_img.reshape(1, -1, 1, rope_img.shape[-2], 2))
     skip_mmdit = set(getattr(module, "skip_mmdit", ()) or ())
     skip_dit = set(getattr(module, "skip_dit", ()) or ())
 
@@ -472,15 +486,16 @@ def chroma_traceable_forward(
         if i in skip_mmdit:
             continue
         double_mod = (module.get_modulations(mod_vectors, "double_img", idx=i), module.get_modulations(mod_vectors, "double_txt", idx=i))
-        img_res, txt_res = _flux_double_block(block, img_res, txt_res, double_mod, rope_img_seq, None, head_dim, compute_dtype, attn_fn=attn_fn)
+        img_res, txt_res = _flux_double_block(block, img_res, txt_res, double_mod, rope_img_pair, None, head_dim, compute_dtype, attn_fn=attn_fn)
 
     txt_len = txt_res.shape[1]
     x_res = torch.cat((txt_res, img_res), dim=1)
+    rope_all_pair = _flux_single_rope_all(txt_res, rope_img_pair, None)
     for i, block in enumerate(module.single_blocks):
         if i in skip_dit:
             continue
         single_mod = module.get_modulations(mod_vectors, "single", idx=i)
-        x_res = _flux_single_block(block, x_res, single_mod, txt_len, rope_img_seq, None, head_dim, compute_dtype, attn_fn=attn_fn)
+        x_res = _flux_single_block(block, x_res, single_mod, rope_all_pair, head_dim, compute_dtype, attn_fn=attn_fn)
 
     shift_f, scale_f = module.get_modulations(mod_vectors, "final")
     fl = module.final_layer

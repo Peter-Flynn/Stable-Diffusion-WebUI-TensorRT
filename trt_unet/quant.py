@@ -36,6 +36,8 @@ SCALE_SUFFIX = ".__trt_scale__"
 GSCALE_SUFFIX = ".__trt_gscale__"
 ACT_SCALE_SUFFIX = ".__trt_act_scale__"
 TRANSPOSE_SUFFIX = ".__trt_t__"
+FUSED_PREFIX = "__fused__:"
+FUSED_SEP = "||"
 INT4_BLOCK_SIZE = 64
 FP4_BLOCK_SIZE = 16
 MXFP8_BLOCK_SIZE = 32
@@ -98,6 +100,17 @@ def is_transposed_weight(name: str) -> bool:
 
 def base_weight_name(name: str) -> str:
     return weight_name_of_scale(name).removesuffix(ACT_SCALE_SUFFIX).removesuffix(TRANSPOSE_SUFFIX)
+
+
+def fused_weight_name(parts) -> str:
+    return FUSED_PREFIX + FUSED_SEP.join(parts)
+
+
+def split_fused_weight_name(name: str):
+    base = base_weight_name(name)
+    if base.startswith(FUSED_PREFIX):
+        return tuple(base[len(FUSED_PREFIX):].split(FUSED_SEP))
+    return None
 
 
 def scale_weight_name(name: str) -> str:
@@ -399,12 +412,18 @@ def is_quantized_precision(precision: str) -> bool:
 
 
 def _fp4_uses_fp8_fallback(name: str, arch=None) -> bool:
+    parts = split_fused_weight_name(name)
+    if parts is not None:
+        return any(_fp4_uses_fp8_fallback(p, arch=arch) for p in parts)
     # Keep separate attention V projections in FP8 inside NVFP4 engines (avoids TensorRT#4879 on SM100/120).
     suffixes = _arch_opt(arch, "fp4_fp8_fallback_suffixes")
     return bool(suffixes) and name.endswith(suffixes)
 
 
 def _eligible_weight(name: str, dims: list, precision: str, arch=None) -> bool:
+    parts = split_fused_weight_name(name)
+    if parts is not None:
+        return len(dims) == 2 and all(_eligible_weight(p, dims, precision, arch=arch) for p in parts)
     if len(dims) != 2 or not name.endswith(".weight") or dims[0] < MIN_QUANT_DIM or dims[1] < MIN_QUANT_DIM:
         return False
     prefixes = _arch_opt(arch, "quant_prefixes")
@@ -435,6 +454,9 @@ def _fp8_act_scale_for(weight_name: str) -> float:
 
 
 def fallback_act_scale(weight_name: str, kind: str = INT8) -> float:
+    parts = split_fused_weight_name(weight_name)
+    if parts is not None:
+        return max(fallback_act_scale(p, kind) for p in parts)
     base = base_weight_name(weight_name)
     if kind == FP8:
         return _fp8_act_scale_for(base)

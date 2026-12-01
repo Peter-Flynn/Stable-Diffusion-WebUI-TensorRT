@@ -230,6 +230,7 @@ def _weightless_graph(
     weight_bytes_out: list = None,
     arch: Arch = None,
     model=None,
+    fuse_linears: bool = False,
 ) -> dict:
     # Turns weight inputs into initializers backed by one small sparse file of zeros: TensorRT identifies weights by
     # file offset, so each starts PLACEHOLDER_STRIDE bytes after the previous (scales overlap per-dtype in positive-normal regions).
@@ -257,15 +258,19 @@ def _weightless_graph(
         raise RuntimeError(f"{len(wrong)} exported weights don't match the loaded model's (e.g. {wrong[0]})")
     start = time.time()
     backup = model.SerializeToString()
+    shapes_backup = dict(shapes)
     try:
-        before, after = graph_mod.tidy(model, shapes)
+        before, after = graph_mod.tidy(
+            model, shapes, fuse_linears=fuse_linears, quantize_precision=quantize_precision, arch=arch
+        )
         if not quiet:
             logger.debug(f"Tidied {os.path.basename(onnx_path)} from {before:,} to {after:,} nodes in {duration(time.time() - start)}.")
     except Exception as e:
         model = onnx.load_from_string(backup)
         graph = model.graph
+        shapes = shapes_backup
         logger.warning(f"Couldn't tidy {os.path.basename(onnx_path)}, so it's built as exported: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-    del backup
+    del backup, shapes_backup
     used = {name for node in graph.node for name in node.input}
     kept_inputs = []
     for value in graph.input:
@@ -421,7 +426,7 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
 
     wb_full = []
     full_shapes = _weightless_graph(
-        onnx_path, names, (exported, _loaded_shapes(patcher)), quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_full, arch=arch, model=onnx_model,
+        onnx_path, names, (exported, _loaded_shapes(patcher)), quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_full, arch=arch, model=onnx_model, fuse_linears=True,
     )
     return {"unet": full_shapes, "shallow": None, "deep": None, "weight_bytes": wb_full[0], "precision": precision}
 
@@ -482,11 +487,11 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
     del unet, inputs, deep
     _release_export_memory()
     loaded = _loaded_shapes(patcher)
-    result = {"unet": _weightless_graph(paths["unet"], names, (exported, loaded), model=unet_model), "shallow": None, "deep": info}
+    result = {"unet": _weightless_graph(paths["unet"], names, (exported, loaded), model=unet_model, fuse_linears=True), "shallow": None, "deep": info}
     del unet_model
     if shallow and shallow_model is not None:
         try:
-            result["shallow"] = _weightless_graph(paths["shallow"], names + ["deep", *fresh.INPUTS], (exported, loaded), model=shallow_model)
+            result["shallow"] = _weightless_graph(paths["shallow"], names + ["deep", *fresh.INPUTS], (exported, loaded), model=shallow_model, fuse_linears=True)
         except Exception as e:
             logger.warning(f"Couldn't prepare the UNet's Speed Hacks part, so these engines are built without it: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
     return result

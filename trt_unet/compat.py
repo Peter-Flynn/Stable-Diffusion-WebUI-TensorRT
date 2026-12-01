@@ -634,7 +634,18 @@ def logical_shape(t) -> tuple:
     return tuple(getattr(t, "shape", ()))
 
 
+class FusedBase:
+    """Lightweight container for constituent base weights of a horizontally fused Linear weight or bias."""
+
+    __slots__ = ("parts",)
+
+    def __init__(self, parts):
+        self.parts = tuple(parts)
+
+
 def move_weight(t, dev):
+    if isinstance(t, FusedBase):
+        return FusedBase(move_weight(p, dev) for p in t.parts)
     # Preserve Parameter subclasses (Params4bit / Int8Params) whose .to() can drop quant metadata; dequantize_weight moves them.
     if _is_bnb_4bit(t) or _is_bnb_int8(t):
         return t
@@ -674,7 +685,25 @@ def _with_params(cls, layout, params, updates, qdata):
 
 
 def staging_plan(t):
-    """Unpacks a weight (`Tensor`, `ParameterGGUF`, or `QuantizedTensor`) into `(raw_tensors, rebuild_fn)` for async DMA."""
+    """Unpacks a weight (`Tensor`, `ParameterGGUF`, `QuantizedTensor`, or `FusedBase`) into `(raw_tensors, rebuild_fn)` for async DMA."""
+    if isinstance(t, FusedBase):
+        all_raw, slices, rebuilders = [], [], []
+        for p in t.parts:
+            sp = staging_plan(p)
+            if sp is None:
+                return None
+            raws, reb = sp
+            start = len(all_raw)
+            all_raw.extend(raws)
+            slices.append((start, len(all_raw)))
+            rebuilders.append(reb)
+        if not all_raw:
+            return None
+
+        def _rebuild_fused(views, _slices=slices, _rebs=rebuilders):
+            return FusedBase(reb(views[a:b]) for (a, b), reb in zip(_slices, _rebs))
+
+        return all_raw, _rebuild_fused
     if type(t) is torch.Tensor:
         return None if t.device.type == "meta" else ([t], _first_part)
     if getattr(t, "gguf_cls", None) is not None and callable(getattr(t, "copy_with_data", None)):

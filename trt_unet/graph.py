@@ -53,7 +53,7 @@ _BINARY_NP = {
 _REF_OP_CACHE = {}
 
 
-def tidy(model, weights) -> tuple:
+def tidy(model, weights, *, fuse_linears: bool = False, quantize_precision: str = None, arch=None) -> tuple:
     graph = model.graph
     start = len(graph.node)
     _unsqueezed_weights(graph, set(weights))
@@ -62,6 +62,8 @@ def tidy(model, weights) -> tuple:
         changed = _fold(model, graph)
         if not changed and len(graph.node) == before:
             break
+    if fuse_linears and isinstance(weights, dict):
+        fuse_horizontal_linears(model, weights, quantize_precision=quantize_precision, arch=arch)
     del graph.value_info[:]
     return start, len(graph.node)
 
@@ -436,3 +438,210 @@ def _drop_unused(graph):
             needed.update(i for i in node.input if i)
     del graph.node[:]
     graph.node.extend(reversed(kept))
+
+
+def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = None, arch=None) -> int:
+    """Fuses sibling Linears (`MatMul(X, Transpose(W))` or `Gemm(X, W)`) sharing input `X` into one GEMM + `Split`.
+
+    Eliminates redundant activation reads and GEMM launches across QKV, KV, Gate+Up, and adaLN siblings for BOTH
+    UNets (SDXL: -210 GEMMs) and DiTs (Anima: -140 GEMMs, MOSS, Flux, Lumina2, Qwen, Krea2). Virtual fused weights
+    use `quant.fused_weight_name(parts)` and are concatenated on GPU during `EffectiveWeights` refit.
+    """
+    import os
+
+    if os.environ.get("TRT_EXTENSION_FUSE_LINEARS", "1").lower() in ("0", "false", "no"):
+        return 0
+
+    from . import quant
+
+    graph = model.graph
+    inputs_map = {vi.name: vi for vi in graph.input}
+    graph_outputs = {o.name for o in graph.output}
+    users = collections.Counter(inp for n in graph.node for inp in n.input if inp)
+    producers = {out: (idx, n) for idx, n in enumerate(graph.node) for out in n.output if out}
+    user_nodes = collections.defaultdict(list)
+    for idx, n in enumerate(graph.node):
+        for inp in n.input:
+            if inp:
+                user_nodes[inp].append((idx, n))
+
+    use_quant = bool(quantize_precision and quant.is_quantized_precision(quantize_precision))
+
+    def _q_key(w_name: str, dims: list):
+        if not use_quant:
+            return None
+        if not quant._eligible_weight(w_name, dims, quantize_precision, arch=arch):
+            return "skip"
+        if quantize_precision == quant.FP4 and quant._fp4_uses_fp8_fallback(w_name, arch=arch):
+            return quant.FP8
+        return quantize_precision
+
+    def _valid_weight(name: str, expect_rank: int):
+        if not name or name.startswith(quant.FUSED_PREFIX) or name not in weights or name not in inputs_map:
+            return None
+        if users[name] != 1 or name in graph_outputs:
+            return None
+        dims = weights[name]
+        if len(dims) != expect_rank or any(d <= 0 for d in dims):
+            return None
+        return dims, inputs_map[name].type.tensor_type.elem_type
+
+    # Candidate tuple: (op_kind, anchor_idx, x_name, w_name, w_elem, out_f, in_f, tr_idx, mm_out, add_idx, b_name, out_name)
+    groups = collections.OrderedDict()
+    for idx, node in enumerate(graph.node):
+        op = node.op_type
+        if op == "MatMul" and len(node.input) == 2:
+            x_name, wt_name = node.input[0], node.input[1]
+            if not x_name or not wt_name or users[wt_name] != 1 or wt_name in graph_outputs:
+                continue
+            prod = producers.get(wt_name)
+            if prod is None:
+                continue
+            tr_idx, tr_node = prod
+            if tr_node.op_type != "Transpose" or len(tr_node.input) != 1:
+                continue
+            perm = _attr(tr_node, "perm")
+            if perm is not None and list(perm) != [1, 0]:
+                continue
+            w_name = tr_node.input[0]
+            vw = _valid_weight(w_name, 2)
+            if vw is None:
+                continue
+            (out_f, in_f), w_elem = vw
+            mm_out = node.output[0]
+            add_idx = b_name = None
+            out_name = mm_out
+            if users[mm_out] == 1 and mm_out not in graph_outputs:
+                a_idx, a_node = user_nodes[mm_out][0]
+                if a_node.op_type == "Add" and len(a_node.input) == 2:
+                    other = a_node.input[0] if a_node.input[1] == mm_out else a_node.input[1]
+                    vb = _valid_weight(other, 1)
+                    if vb is not None and vb[0] == [out_f] and vb[1] == w_elem:
+                        add_idx, b_name, out_name = a_idx, other, a_node.output[0]
+            key = ("MatMul", x_name, w_elem, in_f, _q_key(w_name, [out_f, in_f]))
+            groups.setdefault(key, []).append(
+                ("MatMul", idx, x_name, w_name, w_elem, out_f, in_f, tr_idx, mm_out, add_idx, b_name, out_name)
+            )
+        elif op == "Gemm" and len(node.input) in (2, 3):
+            if (
+                _attr(node, "transA", 0) != 0
+                or _attr(node, "transB", 0) != 1
+                or float(_attr(node, "alpha", 1.0)) != 1.0
+                or float(_attr(node, "beta", 1.0)) != 1.0
+            ):
+                continue
+            x_name, w_name = node.input[0], node.input[1]
+            vw = _valid_weight(w_name, 2)
+            if vw is None:
+                continue
+            (out_f, in_f), w_elem = vw
+            b_name = None
+            if len(node.input) == 3 and node.input[2]:
+                vb = _valid_weight(node.input[2], 1)
+                if vb is None or vb[0] != [out_f] or vb[1] != w_elem:
+                    continue
+                b_name = node.input[2]
+            key = ("Gemm", x_name, w_elem, in_f, _q_key(w_name, [out_f, in_f]), b_name is not None)
+            groups.setdefault(key, []).append(
+                ("Gemm", idx, x_name, w_name, w_elem, out_f, in_f, None, node.output[0], None, b_name, node.output[0])
+            )
+
+    remove_indices = set()
+    insert_at = {}  # first_idx -> list[NodeProto]
+    remove_inputs = set()
+    add_inputs = []
+    add_inits = []
+    fused_groups = 0
+
+    for cands in groups.values():
+        if len(cands) < 2:
+            continue
+        w_names = [c[3] for c in cands]
+        if len(set(w_names)) != len(w_names):
+            continue
+        op_kind = cands[0][0]
+        x_name, w_elem, in_f = cands[0][2], cands[0][4], cands[0][6]
+        fuse_bias = all(c[10] is not None for c in cands)
+        w_fused = quant.fused_weight_name(w_names)
+        if w_fused in inputs_map or w_fused in weights:
+            continue
+        b_fused = None
+        if fuse_bias:
+            b_names = [c[10] for c in cands]
+            if len(set(b_names)) != len(b_names):
+                fuse_bias = False
+            else:
+                b_fused = quant.fused_weight_name(b_names)
+                if b_fused in inputs_map or b_fused in weights:
+                    continue
+        out_sizes = [c[5] for c in cands]
+        sum_out = sum(out_sizes)
+        gid = fused_groups
+        fused_groups += 1
+
+        split_name = f"__trt_fused_split_{gid}"
+        add_inits.append(helper.make_tensor(split_name, TensorProto.INT64, [len(out_sizes)], out_sizes))
+        add_inputs.append(helper.make_tensor_value_info(w_fused, w_elem, [sum_out, in_f]))
+        weights[w_fused] = [sum_out, in_f]
+        for wn in w_names:
+            remove_inputs.add(wn)
+            weights.pop(wn, None)
+
+        if fuse_bias:
+            add_inputs.append(helper.make_tensor_value_info(b_fused, w_elem, [sum_out]))
+            weights[b_fused] = [sum_out]
+            for bn in b_names:
+                remove_inputs.add(bn)
+                weights.pop(bn, None)
+
+        first_idx = min(c[1] for c in cands)
+        new_nodes = []
+        if op_kind == "MatMul":
+            wt_fused = f"__trt_fused_wt_{gid}"
+            mm_fused = f"__trt_fused_mm_{gid}"
+            new_nodes.append(helper.make_node("Transpose", [w_fused], [wt_fused], perm=[1, 0]))
+            new_nodes.append(helper.make_node("MatMul", [x_name, wt_fused], [mm_fused]))
+            if fuse_bias:
+                add_fused = f"__trt_fused_add_{gid}"
+                new_nodes.append(helper.make_node("Add", [mm_fused, b_fused], [add_fused]))
+                split_in = add_fused
+                split_outs = [c[11] for c in cands]
+                for c in cands:
+                    remove_indices.add(c[7])  # Transpose
+                    remove_indices.add(c[1])  # MatMul
+                    remove_indices.add(c[9])  # Add
+            else:
+                split_in = mm_fused
+                split_outs = [c[8] for c in cands]  # mm_out (preserves any mixed individual bias Add!)
+                for c in cands:
+                    remove_indices.add(c[7])  # Transpose
+                    remove_indices.add(c[1])  # MatMul
+            new_nodes.append(helper.make_node("Split", [split_in, split_name], split_outs, axis=-1))
+        else:
+            gemm_fused = f"__trt_fused_gemm_{gid}"
+            g_in = [x_name, w_fused, b_fused] if fuse_bias else [x_name, w_fused]
+            new_nodes.append(helper.make_node("Gemm", g_in, [gemm_fused], alpha=1.0, beta=1.0, transB=1))
+            split_outs = [c[11] for c in cands]
+            new_nodes.append(helper.make_node("Split", [gemm_fused, split_name], split_outs, axis=-1))
+            for c in cands:
+                remove_indices.add(c[1])
+        insert_at.setdefault(first_idx, []).extend(new_nodes)
+
+    if not fused_groups:
+        return 0
+
+    rebuilt = []
+    for idx, node in enumerate(graph.node):
+        if idx in insert_at:
+            rebuilt.extend(insert_at[idx])
+        if idx not in remove_indices:
+            rebuilt.append(node)
+    del graph.node[:]
+    graph.node.extend(rebuilt)
+
+    kept_inputs = [vi for vi in graph.input if vi.name not in remove_inputs]
+    kept_inputs.extend(add_inputs)
+    del graph.input[:]
+    graph.input.extend(kept_inputs)
+    graph.initializer.extend(add_inits)
+    return fused_groups

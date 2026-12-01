@@ -184,8 +184,8 @@ class Wan2DRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         xf = x.float()
-        denom = torch.sqrt((xf * xf).sum(dim=1, keepdim=True)).clamp_min(1e-12 * self.eps_scale)
-        return ((xf / denom) * (self.scale * self.gamma.float())).to(x.dtype)
+        inv = torch.rsqrt((xf * xf).sum(dim=1, keepdim=True).clamp_min((1e-12 * self.eps_scale) ** 2))
+        return (xf * (inv * (self.scale * self.gamma.float()))).to(x.dtype)
 
 
 class Wan2DResample(nn.Module):
