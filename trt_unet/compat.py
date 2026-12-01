@@ -117,31 +117,103 @@ def moss_class():
     return dit_class("moss_image")
 
 
-def _build_meta(cls, cfg: dict, device, dtype):
+def materialize_shared(model: torch.nn.Module, device) -> torch.nn.Module:
+    # Aliases all floating-point parameters of each dtype onto one compact GPU/CPU slab with distinct
+    # 16-element-aligned offsets so TorchScript ONNX export keeps every weight input distinct in <150 MiB VRAM.
+    dev = torch.device(device)
+    if dev.type == "meta":
+        return model.eval()
+    is_cuda = dev.type == "cuda"
+    stride = 16
+    fp_by_dt = {}
+    seen_fp = set()
+    for mod in model.modules():
+        for t in mod._parameters.values():
+            if t is None or id(t) in seen_fp or not t.is_floating_point() or t.numel() == 0:
+                continue
+            seen_fp.add(id(t))
+            dt = t.dtype
+            info = fp_by_dt.get(dt)
+            if info is None:
+                fp_by_dt[dt] = [t.numel(), 1]
+            else:
+                if t.numel() > info[0]:
+                    info[0] = t.numel()
+                info[1] += 1
+    slabs = {}
+    for dt, (max_n, count) in fp_by_dt.items():
+        total = max_n + count * stride
+        slab = torch.empty(total, dtype=dt, device=dev)
+        if is_cuda:
+            slab.normal_(0.0, 0.02)
+        else:
+            # Fast distinct finite values without slow CPU RNG across millions of elements.
+            pattern = torch.linspace(-0.02, 0.02, min(total, 4096), dtype=torch.float32)
+            pattern = torch.where(pattern.abs() < 1e-4, torch.full_like(pattern, 0.01), pattern).to(dt)
+            reps = (total + pattern.numel() - 1) // pattern.numel()
+            slab.copy_(pattern.repeat(reps)[:total])
+        slabs[dt] = [slab, 0]
+    mapped = {}
+    for mod in model.modules():
+        for kind, store in (("param", mod._parameters), ("buf", mod._buffers)):
+            for name, t in list(store.items()):
+                if t is None:
+                    continue
+                tid = id(t)
+                if tid in mapped:
+                    store[name] = mapped[tid]
+                    continue
+                if kind == "param" and t.is_floating_point() and t.numel() > 0:
+                    slab, idx = slabs[t.dtype]
+                    slabs[t.dtype][1] = idx + 1
+                    off = idx * stride
+                    view = slab[off : off + t.numel()].view(t.shape)
+                    val = torch.nn.Parameter(view, requires_grad=False)
+                elif t.device.type == "meta":
+                    raw = (torch.ones if (kind == "buf" and "var" in name) else torch.zeros)(t.shape, dtype=t.dtype, device=dev)
+                    val = torch.nn.Parameter(raw, requires_grad=False) if kind == "param" else raw
+                else:
+                    raw = t.to(device=dev)
+                    val = torch.nn.Parameter(raw, requires_grad=False) if kind == "param" else raw
+                mapped[tid] = val
+                store[name] = val
+    model._trt_shared_slabs = tuple(v[0] for v in slabs.values())
+    return model.eval()
+
+
+def _build_meta(cls, cfg: dict, device, dtype, *, shared: bool = False):
     with torch.device("meta"):
         model = cls(**cfg)
     model = model.to(dtype=dtype)
     if torch.device(device).type != "meta":
+        if shared:
+            return materialize_shared(model, device)
         model = model.to_empty(device=device)
     return model.eval()
 
 
-def fresh_unet(config: dict, device, dtype=torch.float16):
+def fresh_unet(config: dict, device, dtype=torch.float16, *, shared: bool = False):
     try:
         import ldm_patched.modules.ops as ops
         from ldm_patched.ldm.modules.diffusionmodules.openaimodel import UNetModel
 
+        if shared and torch.device(device).type != "meta":
+            try:
+                m = UNetModel(**config, dtype=dtype, device="meta", operations=ops.disable_weight_init)
+                return materialize_shared(m, device)
+            except Exception:
+                pass
         return UNetModel(**config, dtype=dtype, device=device, operations=ops.disable_weight_init).eval()
     except ImportError:
         from backend.nn.unet import IntegratedUNet2DConditionModel
 
-        return _build_meta(IntegratedUNet2DConditionModel, config, device, dtype)
+        return _build_meta(IntegratedUNet2DConditionModel, config, device, dtype, shared=shared)
 
 
 _FRESH_DIT_SKIP = frozenset({"image_model", "allow_fp16", "nunchaku"})
 
 
-def fresh_dit(kind: str, config: dict, device, dtype=torch.bfloat16):
+def fresh_dit(kind: str, config: dict, device, dtype=torch.bfloat16, *, shared: bool = False):
     import inspect
 
     model_cls = dit_class(kind)
@@ -158,7 +230,7 @@ def fresh_dit(kind: str, config: dict, device, dtype=torch.bfloat16):
             cfg = {k: v for k, v in cfg.items() if k in params}
     except (TypeError, ValueError):
         pass
-    return _build_meta(model_cls, cfg, device, dtype)
+    return _build_meta(model_cls, cfg, device, dtype, shared=shared)
 
 
 def timestep_embedding(timesteps, dim, repeat_only: bool = False):
@@ -212,7 +284,7 @@ def sampling_module():
     return _import_attr(("modules_forge.forge_sampler", None), ("backend.sampling.sampling_function", None))
 
 
-def fresh_vae(cfg: dict, device, dtype, encoding: bool = False):
+def fresh_vae(cfg: dict, device, dtype, encoding: bool = False, *, shared: bool = False):
     cls_name = "Encoder" if encoding else "Decoder"
     try:
         import ldm_patched.modules.ops as ops
@@ -224,20 +296,30 @@ def fresh_vae(cfg: dict, device, dtype, encoding: bool = False):
 
         cls, conv_cls = getattr(vae_mod, cls_name), torch.nn.Conv2d
 
-    module = torch.nn.Module()
-    common_kw = dict(ch=cfg["ch"], ch_mult=cfg["ch_mult"], num_res_blocks=cfg["num_res_blocks"], attn_resolutions=[], resolution=256, dropout=0.0)
-    if encoding:
-        module.encoder = cls(out_ch=cfg["in_channels"], in_channels=cfg["in_channels"], z_channels=cfg["out_channels"], double_z=False, **common_kw)
-        if cfg["quant_conv"]:
-            module.quant_conv = conv_cls(cfg["out_channels"], cfg["moments"], 1)
-    else:
-        module.decoder = cls(out_ch=cfg["out_ch"], in_channels=3, z_channels=cfg["z_channels"], **common_kw)
-        if cfg["post_quant_conv"]:
-            module.post_quant_conv = conv_cls(cfg["latent_channels"], cfg["z_channels"], 1)
-    for name, m in module.named_modules():
-        if name in cfg["padding"]:
-            m.padding_mode = cfg["padding"][name]
-    return module.to(device=device, dtype=dtype).eval()
+    def _construct():
+        module = torch.nn.Module()
+        common_kw = dict(ch=cfg["ch"], ch_mult=cfg["ch_mult"], num_res_blocks=cfg["num_res_blocks"], attn_resolutions=[], resolution=256, dropout=0.0)
+        if encoding:
+            module.encoder = cls(out_ch=cfg["in_channels"], in_channels=cfg["in_channels"], z_channels=cfg["out_channels"], double_z=False, **common_kw)
+            if cfg["quant_conv"]:
+                module.quant_conv = conv_cls(cfg["out_channels"], cfg["moments"], 1)
+        else:
+            module.decoder = cls(out_ch=cfg["out_ch"], in_channels=3, z_channels=cfg["z_channels"], **common_kw)
+            if cfg["post_quant_conv"]:
+                module.post_quant_conv = conv_cls(cfg["latent_channels"], cfg["z_channels"], 1)
+        for name, m in module.named_modules():
+            if name in cfg["padding"]:
+                m.padding_mode = cfg["padding"][name]
+        return module
+
+    if shared and torch.device(device).type != "meta":
+        try:
+            with torch.device("meta"):
+                module = _construct()
+            return materialize_shared(module.to(dtype=dtype), device)
+        except Exception:
+            pass
+    return _construct().to(device=device, dtype=dtype).eval()
 
 
 def module_params(module) -> dict:

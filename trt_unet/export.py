@@ -1,7 +1,7 @@
 import contextlib
-import copy
 import gc
 import inspect
+import io
 import json
 import logging
 import math
@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import threading
@@ -98,7 +99,10 @@ def _attention(q, k, v, mask=None, upcast=False, scale=None):
     scores = torch.matmul(q * root, (k * root).transpose(-2, -1))
     if mask is not None:
         scores = scores.masked_fill(~mask, float("-inf")) if mask.dtype == torch.bool else scores + mask
-    return torch.matmul(scores.softmax(-1).to(v.dtype), v)
+    probs = scores.softmax(-1)
+    if probs.dtype != v.dtype:
+        probs = probs.to(v.dtype)
+    return torch.matmul(probs, v)
 
 
 def _optimized_attention(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
@@ -166,6 +170,8 @@ def _traceable_attention():
 
 def _randomize(model, device):
     # Distinct finite non-zero weights keep TorchScript from deduplicating/renaming weight inputs.
+    if getattr(model, "_trt_shared_slabs", None):
+        return model
     is_cuda = torch.device(device).type == "cuda"
     for idx, t in enumerate(model.state_dict(keep_vars=True).values()):
         if t.is_floating_point():
@@ -176,32 +182,41 @@ def _randomize(model, device):
     return model
 
 
-def _dummy_scale_bytes(elem_type: int, dims: list, s_idx: int) -> bytes:
-    # Distinct positive normal dummy scales so TRT's parser accepts DequantizeLinear scales and never deduplicates them.
+def _export_onnx_mem(model, args, **kwargs):
     import onnx
 
-    if elem_type in (onnx.TensorProto.UINT8, onnx.TensorProto.FLOAT8E4M3FN):
-        # 64x64 = 4096 distinct 2-byte pairs: E8M0 (127=1.0, [96..159]) or FP8 E4M3FN (0x38=1.0, [0x20..0x5F]).
-        fill, base = (127, 96) if elem_type == onnx.TensorProto.UINT8 else (0x38, 0x20)
-        buf = torch.full(dims, fill, dtype=torch.uint8).reshape(-1)
-        if buf.numel() >= 1:
-            buf[0] = base + (s_idx % 64)
-        if buf.numel() >= 2:
-            buf[1] = base + ((s_idx // 64) % 64)
-        return buf.contiguous().numpy().tobytes()
-    dt = {onnx.TensorProto.FLOAT: torch.float32, onnx.TensorProto.FLOAT16: torch.float16, onnx.TensorProto.BFLOAT16: torch.bfloat16}[elem_type]
-    if dt == torch.bfloat16:
-        v = torch.tensor(0x3D00 + (s_idx % 2048) + 1, dtype=torch.uint16).view(torch.bfloat16)
-    elif dt == torch.float16:
-        v = torch.tensor(0x3000 + (s_idx % 4096) + 1, dtype=torch.uint16).view(torch.float16)
-    else:
-        v = torch.tensor(1.0 + (s_idx + 1) * 1e-4, dtype=torch.float32)
-    buf = torch.ones(dims, dtype=dt).reshape(-1)
-    if buf.numel() >= 1:
-        buf[0] = v
-    if buf.numel() >= 2:
-        buf[1] = 1.0 + ((s_idx // 1024) + 1) * 0.015625
-    return buf.contiguous().view(torch.uint8).numpy().tobytes()
+    buf = io.BytesIO()
+    torch.onnx.export(model, args, buf, **kwargs)
+    return onnx.load_from_string(buf.getvalue())
+
+
+def _scale_fill_and_prefix(elem_type: int, s_idx: int) -> tuple:
+    # Returns (1.0 element bytes, unique strictly-positive-normal prefix bytes) for an ONNX scale elem_type.
+    import onnx
+
+    if elem_type == onnx.TensorProto.UINT8:
+        return b"\x7f", bytes((96 + (s_idx % 64), 96 + ((s_idx // 64) % 64)))
+    if elem_type == onnx.TensorProto.FLOAT8E4M3FN:
+        return b"\x38", bytes((0x20 + (s_idx % 64), 0x20 + ((s_idx // 64) % 64)))
+    if elem_type == onnx.TensorProto.BFLOAT16:
+        return b"\x80\x3f", struct.pack("<HH", 0x3D01 + (s_idx % 2048), 0x3F80 + ((s_idx // 2048) % 512))
+    if elem_type == onnx.TensorProto.FLOAT16:
+        return struct.pack("<e", 1.0), struct.pack("<HH", 0x3001 + (s_idx % 4096), 0x3C00 + ((s_idx // 4096) % 1024))
+    if elem_type == onnx.TensorProto.FLOAT:
+        return struct.pack("<f", 1.0), struct.pack("<f", 1.0 + (s_idx + 1) * 1e-4)
+    raise ValueError(f"Unsupported dummy scale elem_type {elem_type}")
+
+
+def _dummy_scale_bytes(elem_type: int, dims: list, s_idx: int) -> bytes:
+    # Kept for direct unit-test compatibility; _weightless_graph uses overlapped per-dtype regions.
+    nbytes = quant.onnx_tensor_nbytes(elem_type, dims)
+    if nbytes <= 0:
+        return b""
+    one, prefix = _scale_fill_and_prefix(elem_type, s_idx)
+    buf = bytearray(one * (nbytes // len(one)))
+    take = min(nbytes, len(prefix))
+    buf[:take] = prefix[:take]
+    return bytes(buf)
 
 
 def _weightless_graph(
@@ -214,49 +229,69 @@ def _weightless_graph(
     act_dtype: torch.dtype = None,
     weight_bytes_out: list = None,
     arch: Arch = None,
+    model=None,
 ) -> dict:
     # Turns weight inputs into initializers backed by one small sparse file of zeros: TensorRT identifies weights by
-    # file offset, so each starts PLACEHOLDER_STRIDE bytes after the previous (scales get non-overlapping tail slices).
+    # file offset, so each starts PLACEHOLDER_STRIDE bytes after the previous (scales overlap per-dtype in positive-normal regions).
     import onnx
 
     from . import graph as graph_mod
 
-    model = onnx.load(onnx_path)
+    if model is None:
+        model = onnx.load(onnx_path)
     graph = model.graph
+    input_set = set(input_names)
     used = {name for node in graph.node for name in node.input}
-    shapes = {}
-    for value in list(graph.input):
-        if value.name in input_names:
-            continue
-        if value.name in used:
+    shapes, kept_inputs = {}, []
+    for value in graph.input:
+        if value.name in input_set:
+            kept_inputs.append(value)
+        elif value.name in used:
             shapes[value.name] = [d.dim_value for d in value.type.tensor_type.shape.dim]
-        else:
-            graph.input.remove(value)
+            kept_inputs.append(value)
+    if len(kept_inputs) != len(graph.input):
+        del graph.input[:]
+        graph.input.extend(kept_inputs)
     wrong = [k for k, s in shapes.items() if any(other.get(k) != s for other in agree_with)]
     if wrong:
         raise RuntimeError(f"{len(wrong)} exported weights don't match the loaded model's (e.g. {wrong[0]})")
     start = time.time()
+    backup = model.SerializeToString()
     try:
-        tidied = copy.deepcopy(model)
-        before, after = graph_mod.tidy(tidied, shapes)
-        model, graph = tidied, tidied.graph
+        before, after = graph_mod.tidy(model, shapes)
         if not quiet:
             logger.debug(f"Tidied {os.path.basename(onnx_path)} from {before:,} to {after:,} nodes in {duration(time.time() - start)}.")
     except Exception as e:
+        model = onnx.load_from_string(backup)
+        graph = model.graph
         logger.warning(f"Couldn't tidy {os.path.basename(onnx_path)}, so it's built as exported: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+    del backup
     used = {name for node in graph.node for name in node.input}
-    for value in [i for i in graph.input if i.name in shapes and i.name not in used]:  # unused weights can't be marked refittable
-        graph.input.remove(value)
-        del shapes[value.name]
+    kept_inputs = []
+    for value in graph.input:
+        if value.name in shapes and value.name not in used:  # unused weights can't be marked refittable
+            del shapes[value.name]
+        else:
+            kept_inputs.append(value)
+    if len(kept_inputs) != len(graph.input):
+        del graph.input[:]
+        graph.input.extend(kept_inputs)
 
     if quantize_precision and quant.is_quantized_precision(quantize_precision):
         quant.quantize_onnx_graph(model, quantize_precision, act_dtype or torch.bfloat16, shapes=shapes, arch=arch)
 
     data_name = os.path.basename(onnx_path) + ".zeros"
     end = total_bytes = 0
-    weight_inputs = [i for i in graph.input if i.name in shapes]
-    regular_inputs = [v for v in weight_inputs if not quant.is_any_scale_weight(v.name)]
-    scale_inputs = [v for v in weight_inputs if quant.is_any_scale_weight(v.name)]
+    real_inputs, regular_inputs, scale_inputs = [], [], []
+    for value in graph.input:
+        if value.name not in shapes:
+            real_inputs.append(value)
+        elif quant.is_any_scale_weight(value.name):
+            scale_inputs.append(value)
+        else:
+            regular_inputs.append(value)
+    del graph.input[:]
+    graph.input.extend(real_inputs)
 
     def _add_external_init(value, offset: int):
         nonlocal end, total_bytes
@@ -265,27 +300,51 @@ def _weightless_graph(
         nbytes = quant.onnx_tensor_nbytes(t.elem_type, dims)
         total_bytes += nbytes
         end = max(end, offset + nbytes)
-        graph.input.remove(value)
         init = graph.initializer.add()
         init.name, init.data_type, init.data_location = value.name, t.elem_type, onnx.TensorProto.EXTERNAL
         init.dims.extend(dims)
         for key, val in (("location", data_name), ("offset", str(offset)), ("length", str(nbytes))):
             entry = init.external_data.add()
             entry.key, entry.value = key, val
-        return t.elem_type, dims
+        return t.elem_type, nbytes
 
     for index, value in enumerate(regular_inputs):
         _add_external_init(value, index * PLACEHOLDER_STRIDE)
 
-    scale_writes = []
-    for s_idx, value in enumerate(scale_inputs):
-        offset = compat.align16(end)
-        elem_type, dims = _add_external_init(value, offset)
-        scale_writes.append((offset, _dummy_scale_bytes(elem_type, dims, s_idx)))
+    # Overlap dummy scales per elem_type at PLACEHOLDER_STRIDE: every element in every tensor stays a valid positive
+    # normal value of its own elem_type while each scale has a unique offset & leading prefix (cuts MOSS .zeros ~40x).
+    scale_groups = {}
+    for value in scale_inputs:
+        t = value.type.tensor_type
+        dims = [d.dim_value for d in t.shape.dim]
+        scale_groups.setdefault(t.elem_type, []).append((value, quant.onnx_tensor_nbytes(t.elem_type, dims)))
+
+    scale_regions = []
+    for elem_type, items in scale_groups.items():
+        region_base = compat.align16(end)
+        region_end = region_base
+        for s_idx, (value, _) in enumerate(items):
+            off = region_base + s_idx * PLACEHOLDER_STRIDE
+            _, nbytes = _add_external_init(value, off)
+            region_end = max(region_end, off + nbytes)
+        region_len = region_end - region_base
+        if region_len > 0:
+            one, _ = _scale_fill_and_prefix(elem_type, 0)
+            units = (region_len + len(one) - 1) // len(one)
+            buf = bytearray((one * units)[:region_len])
+            for s_idx, (_, nbytes) in enumerate(items):
+                if nbytes <= 0:
+                    continue
+                _, prefix = _scale_fill_and_prefix(elem_type, s_idx)
+                local = s_idx * PLACEHOLDER_STRIDE
+                take = min(nbytes, len(prefix), region_len - local)
+                if take > 0:
+                    buf[local : local + take] = prefix[:take]
+            scale_regions.append((region_base, buf))
 
     with open(os.path.join(os.path.dirname(onnx_path), data_name), "wb") as f:
         f.truncate(end)
-        for offset, raw in scale_writes:
+        for offset, raw in scale_regions:
             f.seek(offset)
             f.write(raw)
     onnx.save(model, onnx_path)
@@ -318,15 +377,13 @@ def _dit_trace_device(patcher, requested_device):
     dev = torch.device(requested_device)
     if dev.type != "cuda" or not torch.cuda.is_available():
         return dev
-    dm = getattr(getattr(patcher, "model", None), "diffusion_model", None)
-    est_w16 = quant.param_count(dm) * 2
     try:
         free_vram = int(torch.cuda.mem_get_info(dev)[0])
     except Exception:
         free_vram = 0
-    # 5B BF16 models (~10 GiB) exceed 8-12 GB GPUs during tracing; tracing on CPU uses RAM and takes ~2-4s on tiny shapes.
-    if est_w16 and free_vram < est_w16 + (3 << 30):
-        logger.debug(f"Tracing DiT ONNX on CPU ({gib(est_w16)} weights vs {gib(free_vram)} free VRAM).")
+    # Shared-slab weightless tracing uses <150 MiB VRAM even for 5B-20B DiTs; only fall back to CPU if GPU is nearly full.
+    if free_vram < (512 << 20):
+        logger.debug(f"Tracing DiT ONNX on CPU ({gib(free_vram)} free VRAM).")
         return torch.device("cpu")
     return dev
 
@@ -340,7 +397,11 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
     act_dtype = quant.compute_dtype(precision)
     fp32_res = quant.uses_fp32_residual(precision)
     trace_dev = _dit_trace_device(patcher, device)
-    model = _randomize(compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype), trace_dev)
+    try:
+        fresh_m = compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype, shared=True)
+    except TypeError:
+        fresh_m = compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype)
+    model = _randomize(fresh_m, trace_dev)
     onnx_path = os.path.join(folder, "unet.onnx")
     names, inputs, axes = spec.trace_inputs(arch, model, act_dtype, trace_dev)
     full_fn = lambda m, *args: spec.trace_forward(m, *args, fp32_residual=fp32_res, attn_fn=_optimized_attention)
@@ -349,7 +410,7 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
     with _traceable_attention(), fast_weightless_export(), quiet_warnings():
         try:
             model.forward = types.MethodType(full_fn, model)
-            torch.onnx.export(model, inputs, onnx_path, input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
+            onnx_model = _export_onnx_mem(model, inputs, input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
         finally:
             with contextlib.suppress(AttributeError):
                 del model.forward
@@ -360,7 +421,7 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
 
     wb_full = []
     full_shapes = _weightless_graph(
-        onnx_path, names, (exported, _loaded_shapes(patcher)), quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_full, arch=arch
+        onnx_path, names, (exported, _loaded_shapes(patcher)), quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_full, arch=arch, model=onnx_model,
     )
     return {"unet": full_shapes, "shallow": None, "deep": None, "weight_bytes": wb_full[0], "precision": precision}
 
@@ -371,10 +432,14 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
     if arch.is_dit:
         prec = precision or store.active_precision(arch, patcher)
         return _export_dit_onnx(arch, patcher, folder, device, prec)
-    unet = _randomize(compat.fresh_unet(unet_config(patcher), device, dtype), device)
+    try:
+        fresh_u = compat.fresh_unet(unet_config(patcher), device, dtype, shared=True)
+    except TypeError:
+        fresh_u = compat.fresh_unet(unet_config(patcher), device, dtype)
+    unet = _randomize(fresh_u, device)
     names = [n for n in INPUTS if n != "y" or arch.adm_channels]
     inputs = [
-        torch.randn(2, arch.in_channels, 64, 64, dtype=dtype, device=device),
+        torch.randn(2, arch.in_channels, 32, 40, dtype=dtype, device=device),
         torch.rand(2, device=device) * 999,  # FP32: FP16 can't represent fractional timesteps near 1000
         torch.randn(2, 77, arch.context_dim, dtype=dtype, device=device),
     ]
@@ -384,6 +449,7 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
     axes = {k: v for k, v in DYNAMIC_AXES.items() if k in names or k == "latent"}
     logger.info(f"Exporting the {arch.name} UNet to ONNX.")
     shallow = True
+    unet_model = shallow_model = None
     with _traceable_attention(), fast_weightless_export(), quiet_warnings():
         try:
             deep = speed.full_forward(unet, *inputs)[1]
@@ -391,19 +457,19 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
             axes["deep"] = {0: "batch", 2: "height", 3: "width"} if scale == 1 else {0: "batch", 2: "deep_height", 3: "deep_width"}
             info = {"channels": int(deep.shape[1]), "scale": int(scale), "branch": speed.BRANCH, "latent_channels": int(unet.out_channels)}
             unet.forward = types.MethodType(speed.full_forward, unet)  # on the UNet itself so the weights keep their names
-            torch.onnx.export(unet, tuple(inputs), paths["unet"], input_names=names, output_names=["latent", "deep"], dynamic_axes=axes, **ONNX_KWARGS)
+            unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent", "deep"], dynamic_axes=axes, **ONNX_KWARGS)
         except Exception as e:
             logger.warning(f"Couldn't export the UNet for Speed Hacks, so these engines are built without them: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
             shallow, deep, info = False, None, None
             with contextlib.suppress(AttributeError):
                 del unet.forward
             axes.pop("deep", None)
-            torch.onnx.export(unet, tuple(inputs), paths["unet"], input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
+            unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
         try:
             if shallow:
                 unet.forward = types.MethodType(_as_shallow, unet)
-                torch.onnx.export(
-                    unet, (*inputs, deep, *fresh.example_inputs(inputs[0], info["latent_channels"])), paths["shallow"], input_names=names + ["deep", *fresh.INPUTS],
+                shallow_model = _export_onnx_mem(
+                    unet, (*inputs, deep, *fresh.example_inputs(inputs[0], info["latent_channels"])), input_names=names + ["deep", *fresh.INPUTS],
                     output_names=fresh.OUTPUTS, dynamic_axes={**axes, **fresh.dynamic_axes()}, **ONNX_KWARGS,
                 )
         except Exception as e:
@@ -416,10 +482,11 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
     del unet, inputs, deep
     _release_export_memory()
     loaded = _loaded_shapes(patcher)
-    result = {"unet": _weightless_graph(paths["unet"], names, (exported, loaded)), "shallow": None, "deep": info}
-    if shallow:
+    result = {"unet": _weightless_graph(paths["unet"], names, (exported, loaded), model=unet_model), "shallow": None, "deep": info}
+    del unet_model
+    if shallow and shallow_model is not None:
         try:
-            result["shallow"] = _weightless_graph(paths["shallow"], names + ["deep", *fresh.INPUTS], (exported, loaded))
+            result["shallow"] = _weightless_graph(paths["shallow"], names + ["deep", *fresh.INPUTS], (exported, loaded), model=shallow_model)
         except Exception as e:
             logger.warning(f"Couldn't prepare the UNet's Speed Hacks part, so these engines are built without it: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
     return result
@@ -554,7 +621,167 @@ def run_builder(job_path: str, progress=None) -> dict:
     return result
 
 
+_ORIG_RUN_BUILDER = run_builder
+_active_worker = None
+
+
+class _BuilderWorker:
+    # Persistent builder.py --worker subprocess reusing one TRT Builder, CUDA/cuBLAS/Myelin context, and timing cache
+    # across all profiles, shallow engines, and VAE engines in one build(). Restarts on any error or memory warning.
+    def __init__(self, cache_path: str = None):
+        self.cache_path = cache_path
+        self.proc = None
+
+    def _start(self):
+        from . import builder
+
+        args = [sys.executable, "-u", os.path.abspath(builder.__file__), "--worker"]
+        if self.cache_path:
+            args.append(self.cache_path)
+        self.proc = subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_builder_env(),
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            start_new_session=os.name != "nt",
+        )
+
+    def _kill(self):
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        _kill_tree(proc)
+        _exited(proc, block=True)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=5)
+        for stream in (proc.stdin, proc.stdout):
+            with contextlib.suppress(Exception):
+                stream.close()
+
+    def close(self):
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+                proc.wait(timeout=15)
+        except Exception:
+            _kill_tree(proc)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
+        finally:
+            if os.name != "nt" and proc.poll() is None:
+                _kill_tree(proc)
+            for stream in (proc.stdin, proc.stdout):
+                with contextlib.suppress(Exception):
+                    stream.close()
+
+    def run(self, job: dict, progress=None) -> dict:
+        from . import builder
+
+        if CANCEL.is_set():
+            return {"ok": False, "error": "cancelled"}
+        if self.proc is None or self.proc.poll() is not None:
+            self._kill()
+            self._start()
+        proc = self.proc
+        result, state, lock = {}, {}, threading.Lock()
+        done_ev = threading.Event()
+
+        def stop(reason=None):
+            with lock:
+                if "done" not in state:
+                    if reason:
+                        state.setdefault("reason", reason)
+                    state["killed"] = True
+                    _kill_tree(proc)
+
+        def watch():
+            while not done_ev.is_set():
+                if CANCEL.wait(0.5):
+                    return stop("cancelled")
+                if done_ev.is_set():
+                    return
+                if _exited(proc):
+                    return
+                short = _memory_short()
+                if short:
+                    return stop(short)
+
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        got_result = False
+        try:
+            proc.stdin.write(json.dumps(job) + "\n")
+            proc.stdin.flush()
+            for line in proc.stdout:
+                if line.startswith(builder.PROGRESS):
+                    if progress is not None:
+                        with contextlib.suppress(Exception):
+                            message = json.loads(line[len(builder.PROGRESS):])
+                            progress(message["fraction"], message["text"])
+                elif line.startswith(builder.LOG):
+                    with contextlib.suppress(Exception):
+                        message = json.loads(line[len(builder.LOG):])
+                        logger.log(logging.getLevelName(message["level"]), message["message"])
+                elif line.startswith(builder.RESULT):
+                    with contextlib.suppress(ValueError):
+                        result = json.loads(line[len(builder.RESULT):])
+                    got_result = True
+                    break
+                elif line.strip():
+                    logger.debug(f"Builder: {line.rstrip()}")
+        except Exception as e:
+            if not result:
+                result = {"ok": False, "error": str(e) or type(e).__name__}
+        finally:
+            with lock:
+                state["done"] = True
+            done_ev.set()
+            watcher.join(timeout=1.0)
+
+        reason = state.get("reason")
+        if CANCEL.is_set() or reason == "cancelled":
+            self._kill()
+            return {"ok": False, "error": "cancelled"}
+        if reason:
+            self._kill()
+            return {"ok": False, "error": reason}
+        if not got_result or not result:
+            code = proc.poll()
+            self._kill()
+            return {"ok": False, "error": f"the builder exited unexpectedly (code {code})"}
+        ok = bool(result.get("ok"))
+        result["ok"] = ok
+        # Reclaim GPU state immediately on failure or memory pressure so retries start clean.
+        if not ok or (result.get("memory_warnings") or 0) > 0:
+            self.close()
+        return result
+
+
+@contextlib.contextmanager
+def builder_session(cache_path: str = None):
+    global _active_worker
+    if _active_worker is not None:
+        yield _active_worker
+        return
+    worker = _BuilderWorker(cache_path)
+    _active_worker = worker
+    try:
+        yield worker
+    finally:
+        if _active_worker is worker:
+            _active_worker = None
+        worker.close()
+
+
 def _run_job(job: dict, path: str, step) -> dict:
+    if _active_worker is not None and run_builder is _ORIG_RUN_BUILDER:
+        return _active_worker.run(job, step)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(job, f)
     return run_builder(path, step)
@@ -609,112 +836,113 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
                 progress(0.0, f"Exporting the {arch.name} graph" if arch.is_dit else "Exporting the UNet graphs")
             graphs = export_onnx(arch, patcher, folder, precision=prec)
             shapes = graphs["unet"]
-        for n, group in enumerate(groups):
-            if CANCEL.is_set():
-                result = {"ok": False, "error": "cancelled"}
-                break
-            start = time.time()
-            prec_note = f" [{quant.LABELS.get(prec, prec)}]" if arch.is_dit else ""
-            what = f"merged {arch.name} engine{prec_note}" if merged else f"{arch.name} engine for profile {group[0][0] + 1}{prec_note}"
-            step = shallow_step = None
-            if progress:
-                title = (f"Merged engine, {len(group)} profiles" if merged else f"Profile {group[0][0] + 1} ({n + 1} of {len(groups)} to build)")
-                share = 1 - SHALLOW_SHARE if graphs["shallow"] is not None else 1
-                step = lambda f, t, n=n, title=title, share=share: progress((n + share * f) / total, f"{title}: {t}")
-                shallow_step = lambda f, t, n=n, title=title: progress((n + 1 - SHALLOW_SHARE + SHALLOW_SHARE * f) / total, f"{title}, Speed Hacks part: {t}")
-            unet_shapes = [p.engine_shapes(arch, module) for _, p in group]
-            job = {
-                "onnx": os.path.join(folder, "unet.onnx"),
-                "plan": os.path.join(folder, "engine.plan"),
-                "weights": sorted(shapes),
-                "profiles": unet_shapes,
-                "timing_cache": store.timing_cache_path(),
-                "optimization_level": optimization_level,
-            }
-            if merged:
-                logger.info(f"Building the {what} for {len(group)} profiles: " + "; ".join(p.describe() for _, p in group))
-            else:
-                logger.info(f"Building the {what} ({n + 1} of {len(groups)}): {group[0][1].describe()}")
-            result = _build_plan(job, folder, step)
-            memory_warnings += result.get("memory_warnings") or 0
-            if not result["ok"]:
-                if result.get("error") != "cancelled":
-                    logger.error(f"Couldn't build the {what}: {result.get('error')}")
-                break
-            hacks = shallow_plan = hack_error = None
-            if expect_shallow:
-                if graphs["shallow"] is not None:
-                    shallow_profiles = [{**speed.shallow_shapes(s, graphs["deep"]), **fresh.input_shapes(s, graphs["deep"]["latent_channels"])} for s in unet_shapes]
-                    shallow_job = {
-                        **job,
-                        "onnx": os.path.join(folder, "shallow.onnx"),
-                        "plan": os.path.join(folder, "shallow.plan"),
-                        "weights": sorted(graphs["shallow"]),
-                        "profiles": shallow_profiles,
-                        "exact_fp32": True,
-                    }
-                    logger.info(f"Building the {what}'s Speed Hacks part.")
-                    shallow = _build_plan(shallow_job, folder, shallow_step)
-                    memory_warnings += shallow.get("memory_warnings") or 0
-                    if shallow.get("error") == "cancelled" or CANCEL.is_set():
-                        result = {"ok": False, "error": "cancelled"}
-                        break
-                    if shallow["ok"]:
-                        shallow_plan = shallow_job["plan"]
-                        hacks = {
-                            "deep": graphs["deep"],
-                            "shapes": shallow_job["profiles"],
-                            "weights": shallow_job["weights"],
-                            "weight_bytes": sum(math.prod(graphs["shallow"][w]) * 2 for w in shallow_job["weights"]),
-                            "stripped": shallow["stripped"],
-                            "fresh": fresh.SIGNATURE,
-                        }
-                    else:
-                        hack_error = str(shallow.get("error"))
-                        logger.warning(f"Couldn't build the {what}'s Speed Hacks part, so it runs without Speed Hacks: {hack_error}")
-                else:
-                    hack_error = "the shallow graph couldn't be exported"
-                if hack_error:
-                    hack_errors.append(hack_error)
-            if merged:
-                meta = {"mode": store.MERGED, "profiles": [p.to_dict() for _, p in group], "indexes": [i for i, _ in group], "shapes": unet_shapes}
-            else:
-                meta = {"mode": store.PER_PROFILE, "profile": group[0][1].to_dict(), "index": group[0][0], "shapes": unet_shapes[0]}
-            weight_bytes = int(graphs["weight_bytes"]) if arch.is_dit else sum(math.prod(s) * 2 for s in shapes.values())
-            meta.update({
-                "weights": job["weights"],
-                "weight_bytes": weight_bytes,
-                "stripped": result["stripped"],
-                "graph": store.DIT_GRAPH_VERSION if arch.is_dit else store.GRAPH_VERSION,
-                "trt": common.trt_version(),
-                "gpu": common.gpu_tag(),
-                "gpu_name": torch.cuda.get_device_name(common.device()),
-                "created": time.strftime("%Y-%m-%d %H:%M"),
-            })
-            if arch.is_dit:
-                meta["precision"] = prec
-            if hacks:
-                meta["speed_hacks"] = hacks
-            elif expect_shallow:
-                meta["speed_hacks_error"] = hack_error
-                base_k = store.merged_key([p for _, p in group]) if merged else store.profile_key(group[0][1])
-                replaced = before.get(base_k)
-                meta["speed_hacks_retried"] = replaced is not None and "speed_hacks_error" in replaced.meta
-            records.append(store.save(arch, job["plan"], meta, shallow_plan))
-            logger.info(f"Built the {what} in {duration(time.time() - start)} ({gib(records[-1].disk_bytes)}).")
-        if vae_part and result["ok"]:
-            if CANCEL.is_set():
-                result = {"ok": False, "error": "cancelled"}
-            else:
-                start = time.time()
-                logger.info(f"Building the engines for {vae_part}.")
-                step = (lambda f, t: progress((len(groups) + f) / total, f"VAE: {t}")) if progress else None
-                vae_record, vae_error, skipped = vae_build.build(arch, profiles, folder, optimization_level, step)
-                memory_warnings += skipped
-                if vae_record is not None:
-                    logger.info(f"Built the VAE engines in {duration(time.time() - start)}.")
-                elif vae_error == "cancelled" or CANCEL.is_set():
+        with builder_session(store.timing_cache_path()):
+            for n, group in enumerate(groups):
+                if CANCEL.is_set():
                     result = {"ok": False, "error": "cancelled"}
+                    break
+                start = time.time()
+                prec_note = f" [{quant.LABELS.get(prec, prec)}]" if arch.is_dit else ""
+                what = f"merged {arch.name} engine{prec_note}" if merged else f"{arch.name} engine for profile {group[0][0] + 1}{prec_note}"
+                step = shallow_step = None
+                if progress:
+                    title = (f"Merged engine, {len(group)} profiles" if merged else f"Profile {group[0][0] + 1} ({n + 1} of {len(groups)} to build)")
+                    share = 1 - SHALLOW_SHARE if graphs["shallow"] is not None else 1
+                    step = lambda f, t, n=n, title=title, share=share: progress((n + share * f) / total, f"{title}: {t}")
+                    shallow_step = lambda f, t, n=n, title=title: progress((n + 1 - SHALLOW_SHARE + SHALLOW_SHARE * f) / total, f"{title}, Speed Hacks part: {t}")
+                unet_shapes = [p.engine_shapes(arch, module) for _, p in group]
+                job = {
+                    "onnx": os.path.join(folder, "unet.onnx"),
+                    "plan": os.path.join(folder, "engine.plan"),
+                    "weights": sorted(shapes),
+                    "profiles": unet_shapes,
+                    "timing_cache": store.timing_cache_path(),
+                    "optimization_level": optimization_level,
+                }
+                if merged:
+                    logger.info(f"Building the {what} for {len(group)} profiles: " + "; ".join(p.describe() for _, p in group))
+                else:
+                    logger.info(f"Building the {what} ({n + 1} of {len(groups)}): {group[0][1].describe()}")
+                result = _build_plan(job, folder, step)
+                memory_warnings += result.get("memory_warnings") or 0
+                if not result["ok"]:
+                    if result.get("error") != "cancelled":
+                        logger.error(f"Couldn't build the {what}: {result.get('error')}")
+                    break
+                hacks = shallow_plan = hack_error = None
+                if expect_shallow:
+                    if graphs["shallow"] is not None:
+                        shallow_profiles = [{**speed.shallow_shapes(s, graphs["deep"]), **fresh.input_shapes(s, graphs["deep"]["latent_channels"])} for s in unet_shapes]
+                        shallow_job = {
+                            **job,
+                            "onnx": os.path.join(folder, "shallow.onnx"),
+                            "plan": os.path.join(folder, "shallow.plan"),
+                            "weights": sorted(graphs["shallow"]),
+                            "profiles": shallow_profiles,
+                            "exact_fp32": True,
+                        }
+                        logger.info(f"Building the {what}'s Speed Hacks part.")
+                        shallow = _build_plan(shallow_job, folder, shallow_step)
+                        memory_warnings += shallow.get("memory_warnings") or 0
+                        if shallow.get("error") == "cancelled" or CANCEL.is_set():
+                            result = {"ok": False, "error": "cancelled"}
+                            break
+                        if shallow["ok"]:
+                            shallow_plan = shallow_job["plan"]
+                            hacks = {
+                                "deep": graphs["deep"],
+                                "shapes": shallow_job["profiles"],
+                                "weights": shallow_job["weights"],
+                                "weight_bytes": sum(math.prod(graphs["shallow"][w]) * 2 for w in shallow_job["weights"]),
+                                "stripped": shallow["stripped"],
+                                "fresh": fresh.SIGNATURE,
+                            }
+                        else:
+                            hack_error = str(shallow.get("error"))
+                            logger.warning(f"Couldn't build the {what}'s Speed Hacks part, so it runs without Speed Hacks: {hack_error}")
+                    else:
+                        hack_error = "the shallow graph couldn't be exported"
+                    if hack_error:
+                        hack_errors.append(hack_error)
+                if merged:
+                    meta = {"mode": store.MERGED, "profiles": [p.to_dict() for _, p in group], "indexes": [i for i, _ in group], "shapes": unet_shapes}
+                else:
+                    meta = {"mode": store.PER_PROFILE, "profile": group[0][1].to_dict(), "index": group[0][0], "shapes": unet_shapes[0]}
+                weight_bytes = int(graphs["weight_bytes"]) if arch.is_dit else sum(math.prod(s) * 2 for s in shapes.values())
+                meta.update({
+                    "weights": job["weights"],
+                    "weight_bytes": weight_bytes,
+                    "stripped": result["stripped"],
+                    "graph": store.DIT_GRAPH_VERSION if arch.is_dit else store.GRAPH_VERSION,
+                    "trt": common.trt_version(),
+                    "gpu": common.gpu_tag(),
+                    "gpu_name": torch.cuda.get_device_name(common.device()),
+                    "created": time.strftime("%Y-%m-%d %H:%M"),
+                })
+                if arch.is_dit:
+                    meta["precision"] = prec
+                if hacks:
+                    meta["speed_hacks"] = hacks
+                elif expect_shallow:
+                    meta["speed_hacks_error"] = hack_error
+                    base_k = store.merged_key([p for _, p in group]) if merged else store.profile_key(group[0][1])
+                    replaced = before.get(base_k)
+                    meta["speed_hacks_retried"] = replaced is not None and "speed_hacks_error" in replaced.meta
+                records.append(store.save(arch, job["plan"], meta, shallow_plan))
+                logger.info(f"Built the {what} in {duration(time.time() - start)} ({gib(records[-1].disk_bytes)}).")
+            if vae_part and result["ok"]:
+                if CANCEL.is_set():
+                    result = {"ok": False, "error": "cancelled"}
+                else:
+                    start = time.time()
+                    logger.info(f"Building the engines for {vae_part}.")
+                    step = (lambda f, t: progress((len(groups) + f) / total, f"VAE: {t}")) if progress else None
+                    vae_record, vae_error, skipped = vae_build.build(arch, profiles, folder, optimization_level, step)
+                    memory_warnings += skipped
+                    if vae_record is not None:
+                        logger.info(f"Built the VAE engines in {duration(time.time() - start)}.")
+                    elif vae_error == "cancelled" or CANCEL.is_set():
+                        result = {"ok": False, "error": "cancelled"}
         if memory_warnings:
             logger.info(f"TensorRT skipped {memory_warnings} kernels that needed more VRAM than was free, so the largest sizes may run a little slower.")
         return {**result, "records": records, "memory_warnings": memory_warnings, "hack_errors": hack_errors, "vae": vae_record, "vae_error": vae_error}

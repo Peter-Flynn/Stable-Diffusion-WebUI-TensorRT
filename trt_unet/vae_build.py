@@ -86,8 +86,27 @@ _AXES = {0: "batch", 2: "height", 3: "width"}
 _LARGER = {0: "batch", 2: "image_height", 3: "image_width"}
 
 
+def _fresh_vae(cfg: dict, device, dtype, encoding: bool = False):
+    try:
+        return compat.fresh_vae(cfg, device, dtype, encoding=encoding, shared=True)
+    except TypeError:
+        return compat.fresh_vae(cfg, device, dtype, encoding=encoding)
+
+
 @common.inference_mode
-def export_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn: bool = False, scale_exponent: int = 0, encoding: bool = False) -> dict:
+def export_onnx(
+    vae,
+    work: str,
+    dtype,
+    device,
+    seen: set = None,
+    fp32_gn: bool = False,
+    scale_exponent: int = 0,
+    encoding: bool = False,
+    *,
+    module=None,
+    only=None,
+) -> dict:
     from . import export
 
     is_wan = wan_vae.is_wan_vae(vae)
@@ -98,7 +117,7 @@ def export_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn: bool =
             ENCODE_PRE: (pre_cls, ["image"], ["x", "q", "k", "v"], {"image": _LARGER, **{n: _AXES for n in ("x", "q", "k", "v")}}),
             ENCODE_POST: (post_cls, ["x", "attention"], ["moments"], {n: _AXES for n in ("x", "attention", "moments")}),
         }
-        first = torch.randn(1, cfg["in_channels"], 128, 128, dtype=dtype, device=device)
+        first = torch.randn(1, cfg["in_channels"], 64, 64, dtype=dtype, device=device)
         pred = is_encoder_weight
     else:
         cfg = config(vae, ignore_circular=True)
@@ -107,18 +126,25 @@ def export_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn: bool =
             PRE: (pre_cls, ["latent"], ["x", "q", "k", "v"], {n: _AXES for n in ("latent", "x", "q", "k", "v")}),
             POST: (post_cls, ["x", "attention"], ["image"], {"x": _AXES, "attention": _AXES, "image": _LARGER}),
         }
-        first = torch.randn(1, cfg["latent_channels"], 32, 32, dtype=dtype, device=device)
+        first = torch.randn(1, cfg["latent_channels"], 16, 16, dtype=dtype, device=device)
         pred = is_decoder_weight
+    want_parts = [p for p in halves if only is None or p in only]
+    if not want_parts:
+        return {}
     if is_wan:
-        module = wan_vae.fresh_module(cfg, device, dtype, encoding=encoding, scale_exponent=scale_exponent)
+        if module is None:
+            module = wan_vae.fresh_module(cfg, device, dtype, encoding=encoding, scale_exponent=scale_exponent)
         loaded = wan_vae.canonical_shapes(vae.first_stage_model, encoding=encoding)
     else:
-        module = compat.fresh_vae(cfg, device, dtype, encoding=encoding)
+        if module is None:
+            module = _fresh_vae(cfg, device, dtype, encoding=encoding)
         loaded = {k: list(v.shape) for k, v in vae.first_stage_model.state_dict(keep_vars=True).items() if pred(k)}
     export._randomize(module, device)
     (one, two), parts = list(halves), {part: spec[0](module) for part, spec in halves.items()}
-    x = parts[one](first)[0]
-    args = {one: (first,), two: (x, torch.randn_like(x))}
+    args = {one: (first,)}
+    if two in want_parts:
+        x = parts[one](first)[0]
+        args[two] = (x, torch.randn_like(x))
     exported = {k: list(v.shape) for k, v in module.state_dict(keep_vars=True).items()}
     result = {}
     orig_gn, orig_silu = torch.nn.functional.group_norm, torch.nn.functional.silu
@@ -136,10 +162,11 @@ def export_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn: bool =
         torch.nn.functional.group_norm = export._fp32_group_norm
     try:
         with export.fast_weightless_export(), export.quiet_warnings(seen):
-            for part, (_, inputs, outputs, axes) in halves.items():
+            for part in want_parts:
+                _, inputs, outputs, axes = halves[part]
                 path = os.path.join(work, f"vae_{part}.onnx")
-                torch.onnx.export(parts[part], args[part], path, input_names=inputs, output_names=outputs, dynamic_axes=axes, **export.ONNX_KWARGS)
-                result[part] = export._weightless_graph(path, inputs, (exported, loaded))
+                onnx_model = export._export_onnx_mem(parts[part], args[part], input_names=inputs, output_names=outputs, dynamic_axes=axes, **export.ONNX_KWARGS)
+                result[part] = export._weightless_graph(path, inputs, (exported, loaded), model=onnx_model)
     finally:
         torch.nn.functional.group_norm, torch.nn.functional.silu = orig_gn, orig_silu
         if ldm_m is not None:
@@ -147,16 +174,18 @@ def export_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn: bool =
     return result
 
 
-def export_encoder_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn: bool = False, scale_exponent: int = 0) -> dict:
-    return export_onnx(vae, work, dtype, device, seen, fp32_gn, scale_exponent, encoding=True)
+def export_encoder_onnx(vae, work: str, dtype, device, seen: set = None, fp32_gn: bool = False, scale_exponent: int = 0, *, module=None, only=None) -> dict:
+    return export_onnx(vae, work, dtype, device, seen, fp32_gn, scale_exponent, encoding=True, module=module, only=only)
 
 
 @common.inference_mode
-def export_strips(vae, work: str, dtype, device, names, encoding: bool = False, seen: set = None) -> dict:
+def export_strips(vae, work: str, dtype, device, names, encoding: bool = False, seen: set = None, *, module=None) -> dict:
     from . import export
 
     cfg = encoder_config(vae, ignore_circular=True) if encoding else config(vae, ignore_circular=True)
-    module = compat.fresh_vae(cfg, device, dtype, encoding=encoding)
+    owned = module is None
+    if owned:
+        module = _fresh_vae(cfg, device, dtype, encoding=encoding)
     prefix, key = (ENCODE_STRIP, ENCODE_STRIP) if encoding else ("strip-", "")
     export._randomize(module, device)
     found = [s for each in strips.every_way(module, cfg["padding"], encoding=encoding) for s in each]
@@ -167,14 +196,16 @@ def export_strips(vae, work: str, dtype, device, names, encoding: bool = False, 
             stage = next(s for s in found if s.kind.name == name)
             kind, part = stage.kind, strips.StageModule(stage, module)
             path = os.path.join(work, f"{prefix}{name}.onnx")
-            torch.onnx.export(
-                part, strips.example_inputs(kind, dtype, device), path, input_names=list(kind.inputs()),
+            onnx_model = export._export_onnx_mem(
+                part, strips.example_inputs(kind, dtype, device), input_names=list(kind.inputs()),
                 output_names=list(kind.outputs()), dynamic_axes=strips.dynamic_axes(kind), **export.ONNX_KWARGS,
             )
             own = {k: list(v.shape) for k, v in part.state_dict(keep_vars=True).items()}
             theirs = {k: list(loaded[stage.weights[k]].shape) for k in own}
-            result[key + name] = export._weightless_graph(path, kind.inputs(), (own, theirs), quiet=True)
-    del module, found
+            result[key + name] = export._weightless_graph(path, kind.inputs(), (own, theirs), quiet=True, model=onnx_model)
+    del found
+    if owned:
+        del module
     return result
 
 
@@ -243,19 +274,35 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
         graphs, seen_warnings = {}, set()
         whole_exp = EXPONENT if scaled(dtype) else 0
         small_fp32_gn = lambda span: (span[0][2:] != span[2][2:]) and (span[2][2] * span[2][3] <= 49 * 49)
-        if PRE in todo or POST in todo:
-            graphs.update(export_onnx(vae, work, dtype, device, seen_warnings, fp32_gn=small_fp32_gn(asked[PRE]["latent"]), scale_exponent=whole_exp))
-        if ENCODE_PRE in todo:
-            enc_span = enc_wanted["shapes"][ENCODE_POST]["x"]
-            graphs.update(export_onnx(vae, work, dtype, device, seen_warnings, fp32_gn=small_fp32_gn(enc_span), scale_exponent=whole_exp, encoding=True))
-        if enc_kinds_todo:
-            graphs.update(export_strips(vae, work, dtype, device, enc_kinds_todo, encoding=True, seen=seen_warnings))
-        if kinds_todo:
-            graphs.update(export_strips(vae, work, dtype, device, kinds_todo, seen=seen_warnings))
+        need_dec_whole = PRE in todo or POST in todo
+        if need_dec_whole or kinds_todo:
+            dec_mod = None if is_wan else _fresh_vae(config(vae, ignore_circular=True), device, dtype, encoding=False)
+            if need_dec_whole:
+                graphs.update(export_onnx(vae, work, dtype, device, seen_warnings, fp32_gn=small_fp32_gn(asked[PRE]["latent"]), scale_exponent=whole_exp, module=dec_mod, only=todo))
+            if kinds_todo:
+                graphs.update(export_strips(vae, work, dtype, device, kinds_todo, seen=seen_warnings, module=dec_mod))
+            del dec_mod
+        need_enc_whole = ENCODE_PRE in todo or ENCODE_POST in todo
+        if need_enc_whole or enc_kinds_todo:
+            enc_mod = None if is_wan else _fresh_vae(encoder_config(vae, ignore_circular=True), device, dtype, encoding=True)
+            if need_enc_whole:
+                enc_span = enc_wanted["shapes"][ENCODE_POST]["x"]
+                graphs.update(export_onnx(vae, work, dtype, device, seen_warnings, fp32_gn=small_fp32_gn(enc_span), scale_exponent=whole_exp, encoding=True, module=enc_mod, only=todo))
+            if enc_kinds_todo:
+                graphs.update(export_strips(vae, work, dtype, device, enc_kinds_todo, encoding=True, seen=seen_warnings, module=enc_mod))
+            del enc_mod
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()  # return trace VRAM to driver before builder subprocess
         built, done, total = {}, 0, len(todo)
+        light_opt = min(int(optimization_level), 2) if optimization_level is not None else 2
+
+        def _opt_for(part: str):
+            # PRE, ENCODE_POST, and fallback strip engines are tiny/fallback nets where TRT opt_level=2 builds much
+            # faster with identical runtime; keep full optimization_level on heavy POST and ENCODE_PRE engines.
+            if part in (POST, ENCODE_PRE):
+                return optimization_level
+            return light_opt
 
         def job(part, plan_shapes):
             onnx_name = f"strip-{part}" if part in kinds_todo else part if part.startswith(ENCODE_STRIP) else f"vae_{part}"
@@ -265,7 +312,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                 "weights": sorted(graphs[part]),
                 "profiles": [plan_shapes],
                 "timing_cache": store.timing_cache_path(),
-                "optimization_level": optimization_level,
+                "optimization_level": _opt_for(part),
             }
 
         def step(what):
@@ -287,7 +334,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                 ]
                 batch_step = (lambda f, t: progress((base_done + f * len(names)) / max(1, total), t)) if progress else None
                 batch_res = export._build_batch(
-                    {"timing_cache": store.timing_cache_path(), "optimization_level": optimization_level, "strip": True, "jobs": batch_jobs},
+                    {"timing_cache": store.timing_cache_path(), "optimization_level": light_opt, "strip": True, "jobs": batch_jobs},
                     work,
                     batch_step,
                 )
@@ -338,7 +385,9 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                     continue
                 check_cancel(result)
                 err_low = str(result.get("error") or "").lower()
-                oom = bool(warned) or (tries > 0 and "all backend strategies failed" in err_low)
+                oom = bool(warned) or any(
+                    tok in err_low for tok in ("out of memory", "memory pool", "workspace", "all backend strategies failed")
+                )
                 smaller = None
                 if part == retry_part and oom and dtype is not None and vram:
                     while tries < len(RETRY_SHARES):
@@ -355,70 +404,73 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                 logger.info(f"TensorRT found no kernels for the VAE {what} that fit in the VRAM free; trying again up to {w * scale}x{h * scale} ({b} at a time).")
             return plan_shapes, None
 
-        shapes, dec_error = build_parts(
-            [p for p in (POST, PRE) if p in todo],  # post first: it may need a retry at a smaller size
-            shapes,
-            POST,
-            lambda share: shapes_for(profiles, cfg, dtype, vram, share) if PRE in todo else {**shapes, POST: shapes_for(profiles, cfg, dtype, vram, share)[POST]},
-            "decoder",
-        )
-        if not dec_error and POST in todo and PRE not in todo:
-            pre_s, post_s = shapes[PRE]["latent"], shapes[POST]["x"]
-            if max(pre_s[0][3], post_s[0][3]) > min(pre_s[2][3], post_s[2][3]) or max(pre_s[0][2], post_s[0][2]) > min(pre_s[2][2], post_s[2][2]):
-                # Incremental POST retry shrank below kept PRE's lower bound: rebuild PRE with clamped min/opt so they overlap.
-                lo_h, lo_w = min(pre_s[0][2], post_s[2][2]), min(pre_s[0][3], post_s[2][3])
-                hi_h, hi_w = max(pre_s[2][2], post_s[0][2]), max(pre_s[2][3], post_s[0][3])
-                opt_h, opt_w = min(max(pre_s[1][2], lo_h), min(post_s[2][2], hi_h)), min(max(pre_s[1][3], lo_w), min(post_s[2][3], hi_w))
-                shapes = {
-                    **shapes,
-                    PRE: {"latent": [[pre_s[0][0], pre_s[0][1], lo_h, lo_w], [pre_s[1][0], pre_s[1][1], opt_h, opt_w], [pre_s[2][0], pre_s[2][1], hi_h, hi_w]]},
-                }
-                total += 1
-                shapes, dec_error = build_parts([PRE], shapes, "", lambda _: shapes, "decoder")
-        if dec_error:
-            logger.warning(f"Couldn't build the VAE engines, so the VAE runs on PyTorch: {dec_error}")
-            return None, dec_error, skipped
-        enc_meta = old.encoder if old is not None and enc_wanted and ENCODE_PRE not in todo else None
-        enc_error = None
-        if ENCODE_PRE in todo:
-            enc_shapes, enc_error = build_parts(
-                list(ENCODER),
-                enc_wanted["shapes"],
-                ENCODE_PRE,
-                lambda share: shapes_for(profiles, enc_wanted["config"], dtype, vram, share, encoding=True),
-                "encoder",
+        with export.builder_session(store.timing_cache_path()):
+            shapes, dec_error = build_parts(
+                [p for p in (POST, PRE) if p in todo],  # post first: it may need a retry at a smaller size
+                shapes,
+                POST,
+                lambda share: shapes_for(profiles, cfg, dtype, vram, share) if PRE in todo else {**shapes, POST: shapes_for(profiles, cfg, dtype, vram, share)[POST]},
+                "decoder",
             )
-            if enc_error:
-                done = len([p for p in todo if p in (PRE, POST) + ENCODER])
-                total -= len(enc_kinds_todo)
-                logger.warning(f"Couldn't build the VAE encoder's engines, so it encodes on PyTorch: {enc_error}")
-            else:
-                enc_meta = {
-                    "digest": enc_wanted["digest"],
-                    "config": enc_wanted["config"],
-                    "shapes": enc_shapes,
-                    "asked": enc_wanted["shapes"],
-                    "weights": {part: sorted(graphs[part]) for part in ENCODER},
-                    "weight_bytes": weight_bytes(vae, sorted(set(graphs[ENCODE_PRE]) | set(graphs[ENCODE_POST])), dtype, encoding=True),
-                    "stripped": {part: built[part]["stripped"] for part in ENCODER},
-                    "strips": dict(old.encoder_strips) if old is not None and (old.encoder or {}).get("digest") == enc_wanted["digest"] else {},
-                }
-        if enc_meta is not None:
-            kinds = enc_wanted["strips"]
-            enc_meta = dict(enc_meta, strips={k: v for k, v in (enc_meta.get("strips") or {}).items() if k in kinds and k not in enc_kinds_todo})
-            if enc_kinds_todo:
-                enc_meta.pop("strips_error", None)
-                enc_meta.pop("strips_asked", None)
-                got, error = build_kinds({k: kinds[k] for k in enc_kinds_todo}, ENCODE_STRIP, "encoding")
-                if error:
-                    enc_meta.update(strips={}, strips_error=error, strips_asked=kinds)
+            if not dec_error and POST in todo and PRE not in todo:
+                pre_s, post_s = shapes[PRE]["latent"], shapes[POST]["x"]
+                if max(pre_s[0][3], post_s[0][3]) > min(pre_s[2][3], post_s[2][3]) or max(pre_s[0][2], post_s[0][2]) > min(pre_s[2][2], post_s[2][2]):
+                    # Incremental POST retry shrank below kept PRE's lower bound: rebuild PRE with clamped min/opt so they overlap.
+                    lo_h, lo_w = min(pre_s[0][2], post_s[2][2]), min(pre_s[0][3], post_s[2][3])
+                    hi_h, hi_w = max(pre_s[2][2], post_s[0][2]), max(pre_s[2][3], post_s[0][3])
+                    opt_h, opt_w = min(max(pre_s[1][2], lo_h), min(post_s[2][2], hi_h)), min(max(pre_s[1][3], lo_w), min(post_s[2][3], hi_w))
+                    shapes = {
+                        **shapes,
+                        PRE: {"latent": [[pre_s[0][0], pre_s[0][1], lo_h, lo_w], [pre_s[1][0], pre_s[1][1], opt_h, opt_w], [pre_s[2][0], pre_s[2][1], hi_h, hi_w]]},
+                    }
+                    if PRE not in graphs:
+                        graphs.update(export_onnx(vae, work, dtype, device, seen_warnings, fp32_gn=small_fp32_gn(shapes[PRE]["latent"]), scale_exponent=whole_exp, only={PRE}))
+                    total += 1
+                    shapes, dec_error = build_parts([PRE], shapes, "", lambda _: shapes, "decoder")
+            if dec_error:
+                logger.warning(f"Couldn't build the VAE engines, so the VAE runs on PyTorch: {dec_error}")
+                return None, dec_error, skipped
+            enc_meta = old.encoder if old is not None and enc_wanted and ENCODE_PRE not in todo else None
+            enc_error = None
+            if ENCODE_PRE in todo:
+                enc_shapes, enc_error = build_parts(
+                    list(ENCODER),
+                    enc_wanted["shapes"],
+                    ENCODE_PRE,
+                    lambda share: shapes_for(profiles, enc_wanted["config"], dtype, vram, share, encoding=True),
+                    "encoder",
+                )
+                if enc_error:
+                    done = len([p for p in todo if p in (PRE, POST) + ENCODER])
+                    total -= len(enc_kinds_todo)
+                    logger.warning(f"Couldn't build the VAE encoder's engines, so it encodes on PyTorch: {enc_error}")
                 else:
-                    enc_meta["strips"].update(got)
-        strip_meta = {k: v for k, v in old.strips.items() if k in strip_wanted and k not in todo} if old is not None else {}
-        built_kinds, strips_error = build_kinds({name: strip_wanted[name] for name in kinds_todo}, "", "decoding")
-        strip_meta.update(built_kinds)
-        if strips_error:
-            strip_meta = {}  # decoding in strips needs every kind
+                    enc_meta = {
+                        "digest": enc_wanted["digest"],
+                        "config": enc_wanted["config"],
+                        "shapes": enc_shapes,
+                        "asked": enc_wanted["shapes"],
+                        "weights": {part: sorted(graphs[part]) for part in ENCODER},
+                        "weight_bytes": weight_bytes(vae, sorted(set(graphs[ENCODE_PRE]) | set(graphs[ENCODE_POST])), dtype, encoding=True),
+                        "stripped": {part: built[part]["stripped"] for part in ENCODER},
+                        "strips": dict(old.encoder_strips) if old is not None and (old.encoder or {}).get("digest") == enc_wanted["digest"] else {},
+                    }
+            if enc_meta is not None:
+                kinds = enc_wanted["strips"]
+                enc_meta = dict(enc_meta, strips={k: v for k, v in (enc_meta.get("strips") or {}).items() if k in kinds and k not in enc_kinds_todo})
+                if enc_kinds_todo:
+                    enc_meta.pop("strips_error", None)
+                    enc_meta.pop("strips_asked", None)
+                    got, error = build_kinds({k: kinds[k] for k in enc_kinds_todo}, ENCODE_STRIP, "encoding")
+                    if error:
+                        enc_meta.update(strips={}, strips_error=error, strips_asked=kinds)
+                    else:
+                        enc_meta["strips"].update(got)
+            strip_meta = {k: v for k, v in old.strips.items() if k in strip_wanted and k not in todo} if old is not None else {}
+            built_kinds, strips_error = build_kinds({name: strip_wanted[name] for name in kinds_todo}, "", "decoding")
+            strip_meta.update(built_kinds)
+            if strips_error:
+                strip_meta = {}  # decoding in strips needs every kind
         dt_name = dtype_name(dtype)
         dec_digest = digest(vae, ignore_circular=True)
         identity = [dec_digest, dt_name, dt_name, whole_exp, shapes, sorted((k, v["shapes"]) for k, v in strip_meta.items())]

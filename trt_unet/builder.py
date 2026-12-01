@@ -206,6 +206,25 @@ def _save_timing_cache(cache, cache_path):
         log("DEBUG", f"Couldn't save the timing cache: {e}")
 
 
+def _free_vram_bytes() -> int:
+    # Query free VRAM through the CUDA driver library so builder.py stays torch-free.
+    try:
+        import ctypes
+
+        lib = ctypes.WinDLL("nvcuda.dll") if os.name == "nt" else ctypes.CDLL("libcuda.so.1")
+        fn = getattr(lib, "cuMemGetInfo_v2", None) or getattr(lib, "cuMemGetInfo", None)
+        if fn is None:
+            return 0
+        fn.argtypes = (ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t))
+        fn.restype = ctypes.c_int
+        free_b, total_b = ctypes.c_size_t(0), ctypes.c_size_t(0)
+        if fn(ctypes.byref(free_b), ctypes.byref(total_b)) == 0:
+            return int(free_b.value)
+    except Exception:
+        pass
+    return 0
+
+
 def _build_one(builder, cache, job, logger, progress, strip=True):
     network = builder.create_network(0)  # strongly typed: layer precisions come from the ONNX graph
     parser = trt.OnnxParser(network, logger)
@@ -233,6 +252,13 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
         config.clear_flag(trt.BuilderFlag.TF32)
     if job.get("optimization_level") is not None:
         config.builder_optimization_level = int(job["optimization_level"])
+    free_b = _free_vram_bytes()
+    if free_b > (512 << 20):
+        with contextlib.suppress(Exception):
+            ws_limit = max(256 << 20, int(free_b * 0.90))
+            cur_limit = config.get_memory_pool_limit(trt.MemoryPoolType.WORKSPACE)
+            if cur_limit <= 0 or ws_limit < cur_limit:
+                config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, ws_limit)
     if any(lo != hi for shapes in job["profiles"] for lo, _, hi in shapes.values()):
         config.set_preview_feature(trt.PreviewFeature.RUNTIME_ACTIVATION_RESIZE_10_10, True)
     config.progress_monitor = progress
@@ -266,40 +292,46 @@ def _fail(e: Exception, logger, strip: bool) -> dict:
     return {"ok": False, "error": str(e) or type(e).__name__, "retry_without_strip": retry}
 
 
-def build_jobs(job, logger, send_progress) -> dict:
+def _run_with_builder(builder, cache, job, logger, send_progress) -> tuple:
     is_batch = "jobs" in job
     items = job["jobs"] if is_batch else [job]
-    builder = trt.Builder(logger)
-    cache_path = job.get("timing_cache")
-    cache = _load_timing_cache(builder, cache_path, logger)
     default_strip = job.get("strip", True)
     default_opt = job.get("optimization_level")
     results, n, timed = [], max(1, len(items)), False
-    try:
-        for i, sub in enumerate(items):
-            sub_strip = sub.get("strip", default_strip)
-            sub_job = {**sub, "optimization_level": sub.get("optimization_level", default_opt)}
-            log("DEBUG", f"Building {os.path.basename(sub['plan'])} with TensorRT {trt.__version__}.")
-            logger.errors.clear()
-            logger.memory_example = None
+    for i, sub in enumerate(items):
+        sub_strip = sub.get("strip", default_strip)
+        sub_job = {**sub, "optimization_level": sub.get("optimization_level", default_opt)}
+        log("DEBUG", f"Building {os.path.basename(sub['plan'])} with TensorRT {trt.__version__}.")
+        logger.errors.clear()
+        logger.memory_example = None
+        if is_batch:
+            label = sub.get("label") or os.path.basename(sub["plan"])
+            cb = lambda f, t, i=i, label=label: send_progress((i + f) / n, f"{label}: {t}")
+        else:
+            cb = send_progress
+        try:
+            _build_one(builder, cache, sub_job, logger, Progress(cb), strip=sub_strip)
+            timed = True
             if is_batch:
-                label = sub.get("label") or os.path.basename(sub["plan"])
-                cb = lambda f, t, i=i, label=label: send_progress((i + f) / n, f"{label}: {t}")
-            else:
-                cb = send_progress
-            try:
-                _build_one(builder, cache, sub_job, logger, Progress(cb), strip=sub_strip)
+                results.append({"key": sub["key"], "ok": True, "stripped": sub_strip})
+        except Exception as e:
+            if isinstance(e, NoEngine):
                 timed = True
-                if is_batch:
-                    results.append({"key": sub["key"], "ok": True, "stripped": sub_strip})
-            except Exception as e:
-                if isinstance(e, NoEngine):
-                    timed = True
-                err = _fail(e, logger, sub_strip)
-                if is_batch:
-                    err.update(failed_key=sub["key"], results=results)
-                return err
-        return {"ok": True, "error": None, "results": results} if is_batch else {"ok": True, "error": None}
+            err = _fail(e, logger, sub_strip)
+            if is_batch:
+                err.update(failed_key=sub["key"], results=results)
+            return err, timed
+    return ({"ok": True, "error": None, "results": results} if is_batch else {"ok": True, "error": None}), timed
+
+
+def build_jobs(job, logger, send_progress) -> dict:
+    builder = trt.Builder(logger)
+    cache_path = job.get("timing_cache")
+    cache = _load_timing_cache(builder, cache_path, logger)
+    timed = False
+    try:
+        result, timed = _run_with_builder(builder, cache, job, logger, send_progress)
+        return result
     finally:
         if timed:
             _save_timing_cache(cache, cache_path)
@@ -322,6 +354,61 @@ def _exit_with_parent():
     threading.Thread(target=watch, daemon=True).start()
 
 
+def _set_pdeathsig():
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            import ctypes
+
+            ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
+
+
+def worker_main(cache_path: str = None):
+    _set_pdeathsig()
+    logger = Logger()
+    builder = trt.Builder(logger)
+    cache = _load_timing_cache(builder, cache_path, logger) if cache_path else None
+    timed = False
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                job = json.loads(line)
+            except Exception as e:
+                result = _fail(e, logger, True)
+                result["memory_warnings"] = 0
+                _send(RESULT, result)
+                continue
+            if job.get("cmd") == "quit":
+                break
+            req_cache = job.get("timing_cache")
+            if req_cache != cache_path:
+                if timed and cache is not None and cache_path:
+                    _save_timing_cache(cache, cache_path)
+                    timed = False
+                cache_path = req_cache
+                cache = _load_timing_cache(builder, cache_path, logger) if cache_path else None
+            logger.errors.clear()
+            logger._seen.clear()
+            logger.memory_warnings = 0
+            logger.memory_example = None
+            try:
+                result, did_time = _run_with_builder(builder, cache, job, logger, _progress_sender())
+                timed = timed or did_time
+            except Exception as e:
+                result = _fail(e, logger, True)
+            result["memory_warnings"] = logger.memory_warnings
+            if timed and not result.get("ok") and cache is not None and cache_path:
+                _save_timing_cache(cache, cache_path)
+                timed = False
+            _send(RESULT, result)
+    finally:
+        if timed and cache is not None and cache_path:
+            _save_timing_cache(cache, cache_path)
+    return 0
+
+
 def main(job_path):
     _exit_with_parent()
     logger = Logger()
@@ -337,4 +424,6 @@ def main(job_path):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--worker":
+        sys.exit(worker_main(sys.argv[2] if len(sys.argv) >= 3 and sys.argv[2] else None))
     sys.exit(main(sys.argv[1]))
