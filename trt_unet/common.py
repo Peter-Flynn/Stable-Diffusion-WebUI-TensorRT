@@ -106,6 +106,16 @@ def inference_mode(fn):
     return wrapper
 
 
+def tensor_version(t):
+    # Inference tensors do not track a version counter and raise RuntimeError on `._version`.
+    if t is None:
+        return None
+    try:
+        return None if t.is_inference() else int(t._version)
+    except Exception:
+        return None
+
+
 def gpu_tag() -> str:
     major, minor = torch.cuda.get_device_capability(device())
     return f"sm{major}{minor}"

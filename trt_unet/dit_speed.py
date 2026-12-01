@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from . import speed
-from .common import Readback
+from .common import Readback, tensor_version
 from .dit_math import (
     DEFAULT_METHOD,
     HISTORY_LEN,
@@ -26,14 +26,18 @@ from .dit_math import (
 )
 
 
-def _same_storage(a: torch.Tensor, b: torch.Tensor, b_ver: int) -> bool:
+def _same_storage(a: torch.Tensor, b: torch.Tensor, b_ver) -> bool:
+    if b_ver is None:
+        return False
+    a_ver = tensor_version(a)
     return (
-        a.device == b.device
+        a_ver is not None
+        and a_ver == b_ver
+        and a.device == b.device
         and a.dtype == b.dtype
         and a.shape == b.shape
         and a.stride() == b.stride()
         and a.data_ptr() == b.data_ptr()
-        and a._version == b_ver
     )
 
 
@@ -437,13 +441,15 @@ class DiTSchedule:
         return None
 
     def _wiener_spec(self, x_slice: torch.Tensor, u_now: float) -> tuple:
-        key = (x_slice.data_ptr(), x_slice.stride(), tuple(x_slice.shape), u_now)
+        ver = tensor_version(x_slice)
+        key = (x_slice.data_ptr(), x_slice.stride(), tuple(x_slice.shape), x_slice.dtype, x_slice.device, u_now)
         hit = self._step_wiener.get(key)
-        if hit is not None and hit[0]._version == x_slice._version:
-            return hit[1], hit[2], hit[3]
+        if ver is not None and hit is not None and hit[1] == ver:
+            return hit[2], hit[3], hit[4]
         spec, w_dim = wiener_rfft_latent(x_slice, u_now)
         norm = wiener_spec_norm(spec, w_dim).clamp_min(1e-6)
-        self._step_wiener[key] = (x_slice, spec, w_dim, norm)
+        if ver is not None:
+            self._step_wiener[key] = (x_slice, ver, spec, w_dim, norm)
         return spec, w_dim, norm
 
     def _wiener_ok(self, st: _BranchState, x_slice: torch.Tensor, u_now: float) -> bool:
@@ -549,12 +555,13 @@ class DiTSchedule:
             return {"mode": "full", "groups": [], "u": 0.0, "skey": None, "batched_1to1": False}
         self._ensure_decided()
         b = x.shape[0]
-        if self._step_sigma is not None and isinstance(sigma, torch.Tensor) and sigma is self._step_sigma[0] and sigma._version == self._step_sigma[1]:
+        sver = tensor_version(sigma) if isinstance(sigma, torch.Tensor) else None
+        if sver is not None and self._step_sigma is not None and sigma is self._step_sigma[0] and sver == self._step_sigma[1]:
             u_now = self._step_u
         else:
             u_now = float(torch.as_tensor(sigma).reshape(-1)[0].item())
             self._step_u = u_now
-            self._step_sigma = (sigma, sigma._version) if isinstance(sigma, torch.Tensor) else None
+            self._step_sigma = (sigma, sver) if sver is not None else None
         spatial = tuple(x.shape[1:])
         tags = list(cond_or_uncond) if cond_or_uncond else [0]
         if cond_or_uncond and (not tags or b % len(tags) != 0):
@@ -768,7 +775,7 @@ class DiTSchedule:
             spec, w_dim, norm = self._wiener_spec(w_src, u_now)
             st.wiener_x, st.wiener_w, st.wiener_shape, st.wiener_norm = spec, w_dim, tuple(x_slice.shape), norm
 
-        st.prompt, st.prompt_norm, st.prompt_ver = context_slice.detach(), None, context_slice._version
+        st.prompt, st.prompt_norm, st.prompt_ver = context_slice.detach(), None, tensor_version(context_slice)
         st.last_full_index = st.last_seen_index = self.index
         st.last_full_u = u_now
         st.consec_skips, st.accum_err = 0, 0.0

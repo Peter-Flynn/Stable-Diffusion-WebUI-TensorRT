@@ -5,7 +5,7 @@ import math
 import torch
 
 from . import compat
-from .common import Readback
+from .common import Readback, tensor_version
 
 BRANCH = 0  # shallow engine = input blocks 0..BRANCH and output blocks from deep_block(BRANCH) on
 INTERVAL = 3
@@ -306,13 +306,16 @@ class Schedule:
         for t, reference in zip(prompt, kept[2]):
             r = reference[0]
             if t is not None and r is not None:
+                t_ver = tensor_version(t)
                 if (
-                    t.device == r.device
+                    t_ver is not None
+                    and reference[2] is not None
+                    and t_ver == reference[2]
+                    and t.device == r.device
                     and t.dtype == r.dtype
                     and t.shape == r.shape
                     and t.stride() == r.stride()
                     and t.data_ptr() == r.data_ptr()
-                    and t._version == reference[2]
                 ):
                     continue
                 if reference[1] is None:
@@ -329,7 +332,7 @@ class Schedule:
 
     def keep(self, slot: int, key: tuple, deep, prompt: tuple):
         if (slot, key) not in self.volatile:
-            self.deep[(slot, key)] = [deep, self.index, [[t, None, t._version if t is not None else None] for t in prompt], self.index]
+            self.deep[(slot, key)] = [deep, self.index, [[t, None, tensor_version(t)] for t in prompt], self.index]
 
     def release(self):
         self.deep.clear()

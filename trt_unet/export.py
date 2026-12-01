@@ -655,10 +655,11 @@ class _BuilderWorker:
         self.proc = None
         if proc is None:
             return
-        _kill_tree(proc)
-        _exited(proc, block=True)
-        with contextlib.suppress(Exception):
-            proc.wait(timeout=5)
+        if proc.returncode is None:
+            _kill_tree(proc)
+            _exited(proc, block=True)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5)
         for stream in (proc.stdin, proc.stdout):
             with contextlib.suppress(Exception):
                 stream.close()
@@ -669,18 +670,22 @@ class _BuilderWorker:
         if proc is None:
             return
         try:
-            if proc.poll() is None and proc.stdin is not None:
+            if not _exited(proc) and proc.stdin is not None:
                 proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
                 proc.stdin.flush()
                 proc.stdin.close()
                 proc.wait(timeout=15)
         except Exception:
-            _kill_tree(proc)
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=5)
-        finally:
-            if os.name != "nt" and proc.poll() is None:
+            if proc.returncode is None:
                 _kill_tree(proc)
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=5)
+        finally:
+            if os.name != "nt" and proc.returncode is None and not _exited(proc):
+                _kill_tree(proc)
+            if proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=2)
             for stream in (proc.stdin, proc.stdout):
                 with contextlib.suppress(Exception):
                     stream.close()
@@ -690,7 +695,7 @@ class _BuilderWorker:
 
         if CANCEL.is_set():
             return {"ok": False, "error": "cancelled"}
-        if self.proc is None or self.proc.poll() is not None:
+        if self.proc is None or _exited(self.proc):
             self._kill()
             self._start()
         proc = self.proc
@@ -703,7 +708,8 @@ class _BuilderWorker:
                     if reason:
                         state.setdefault("reason", reason)
                     state["killed"] = True
-                    _kill_tree(proc)
+                    if proc.returncode is None:
+                        _kill_tree(proc)
 
         def watch():
             while not done_ev.is_set():
@@ -757,8 +763,15 @@ class _BuilderWorker:
             self._kill()
             return {"ok": False, "error": reason}
         if not got_result or not result:
-            code = proc.poll()
+            if result and not _exited(proc):
+                self._kill()
+                return result
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2)
+            code = proc.returncode
             self._kill()
+            if result and code is None:
+                return result
             return {"ok": False, "error": f"the builder exited unexpectedly (code {code})"}
         ok = bool(result.get("ok"))
         result["ok"] = ok

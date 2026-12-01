@@ -147,8 +147,8 @@ def materialize_shared(model: torch.nn.Module, device) -> torch.nn.Module:
         if is_cuda:
             slab.normal_(0.0, 0.02)
         else:
-            # Fast distinct finite values without slow CPU RNG across millions of elements.
-            pattern = torch.linspace(-0.02, 0.02, min(total, 4096), dtype=torch.float32)
+            # Fast distinct finite values without slow CPU RNG across millions of elements (4099 is coprime to stride=16).
+            pattern = torch.linspace(-0.02, 0.02, min(total, 4099), dtype=torch.float32)
             pattern = torch.where(pattern.abs() < 1e-4, torch.full_like(pattern, 0.01), pattern).to(dt)
             reps = (total + pattern.numel() - 1) // pattern.numel()
             slab.copy_(pattern.repeat(reps)[:total])

@@ -1068,16 +1068,19 @@ def _sdpa_attention(q, k, v):
     except Exception:
         _sdpa_efficient_ok = False
         return None
+    q4 = k4 = v4 = None
     try:
-        q4 = q.reshape(b, c, n).transpose(1, 2).unsqueeze(1)
-        k4 = k.reshape(b, c, n).transpose(1, 2).unsqueeze(1)
-        v4 = v.reshape(b, c, n).transpose(1, 2).unsqueeze(1)
+        # CUTLASS mem-efficient attention strictly requires stride(-1) == 1 on q/k/v.
+        q4 = q.reshape(b, 1, c, n).transpose(2, 3).contiguous()
+        k4 = k.reshape(b, 1, c, n).transpose(2, 3).contiguous()
+        v4 = v.reshape(b, 1, c, n).transpose(2, 3).contiguous()
         with common.on_device(q.device), sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
             out = torch.nn.functional.scaled_dot_product_attention(q4, k4, v4)
         _sdpa_efficient_ok = True
         return out.squeeze(1).transpose(1, 2).reshape(b, c, h, w).contiguous()
     except torch.cuda.OutOfMemoryError:
-        raise
+        q4 = k4 = v4 = None
+        return None
     except Exception as e:
         _sdpa_efficient_ok = False
         logger.debug(f"CUTLASS efficient SDPA unavailable for VAE attention ({e}); using BMM attention.")

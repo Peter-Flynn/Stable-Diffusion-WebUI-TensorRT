@@ -1847,12 +1847,13 @@ class Pass:
     def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int, extra_conds=None) -> dict:
         t = timesteps.reshape(-1)
         if repeats > 1:
+            cver = common.tensor_version(context)
             hit = self._ctx_rep_cache
-            if hit is not None and hit[0] is context and hit[1] == context._version and hit[2] == repeats:
+            if cver is not None and hit is not None and hit[0] is context and hit[1] == cver and hit[2] == repeats:
                 ctx_t = hit[3]
             else:
                 ctx_t = context.repeat(1, repeats, 1)
-                self._ctx_rep_cache = (context, context._version, repeats, ctx_t)
+                self._ctx_rep_cache = (context, cver, repeats, ctx_t) if cver is not None else None
         else:
             ctx_t = context
         feed = {

@@ -1033,7 +1033,7 @@ def _calib_cache_path(arch_id: str) -> str:
     import os
     from . import store
 
-    return os.path.join(store.root(), arch_id, "calib-cache.json")
+    return os.path.join(store.root(), arch_id, ".calib-cache")
 
 
 def _load_disk_calib(arch_id: str, key: str):

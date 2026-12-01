@@ -50,7 +50,6 @@ _BINARY_NP = {
     "Greater": np.greater,
     "Less": np.less,
 }
-_REF_OP_CACHE = {}
 
 
 def tidy(model, weights, *, fuse_linears: bool = False, quantize_precision: str = None, arch=None) -> tuple:
@@ -170,7 +169,10 @@ def _eval_fast(node, values):
             return [np.asarray(np.where((a < 0) ^ (b < 0), -q, q).astype(a.dtype))]
         return [np.asarray(np.divide(a, b))]
     if op == "Pow":
-        return [np.asarray(np.power(ins[0], ins[1]))]
+        a, b = ins[0], ins[1]
+        if a.dtype != b.dtype:
+            return [np.asarray(np.power(a.astype(np.float64), b.astype(np.float64)), dtype=a.dtype)]
+        return [np.asarray(np.power(a, b), dtype=a.dtype)]
     if op == "Max":
         return [np.asarray(functools.reduce(np.maximum, ins))]
     if op == "Min":
@@ -282,14 +284,9 @@ def _evaluate(node, values):
     fast = _eval_fast(node, values)
     if fast is not None:
         return fast
-    op_cls = _REF_OP_CACHE.get(node.op_type)
-    if op_cls is None:
-        from onnx.reference.ops import load_op
+    from onnx.reference import ReferenceEvaluator
 
-        op_cls = _REF_OP_CACHE[node.op_type] = load_op("", node.op_type, version=17)
-    attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
-    res = op_cls(node, {}).run(*(values[name] if name else None for name in node.input), **attrs)
-    return list(res) if isinstance(res, tuple) else [res]
+    return list(ReferenceEvaluator(node, opsets={"": 17}).run(None, {name: values[name] for name in node.input if name}))
 
 
 def _fold(model, graph) -> bool:
@@ -471,6 +468,9 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
         if not use_quant:
             return None
         if not quant._eligible_weight(w_name, dims, quantize_precision, arch=arch):
+            # Do not fuse ineligible <MIN_QUANT_DIM weights whose summed out_f would cross MIN_QUANT_DIM.
+            if len(dims) == 2 and dims[0] < quant.MIN_QUANT_DIM and dims[1] >= quant.MIN_QUANT_DIM:
+                return ("skip", w_name)
             return "skip"
         if quantize_precision == quant.FP4 and quant._fp4_uses_fp8_fallback(w_name, arch=arch):
             return quant.FP8

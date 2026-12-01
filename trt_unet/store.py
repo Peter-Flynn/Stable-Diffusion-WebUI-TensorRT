@@ -286,6 +286,8 @@ def _valid_shapes(shapes, arch: Arch = None) -> bool:
 
 def _read(meta_path: str):
     plan = meta_path[: -len(".json")] + ".plan"
+    if not os.path.isfile(plan):
+        return None
     try:
         record = Record(plan, common.read_json(meta_path))
         hacks_meta = record.meta.get("speed_hacks")
@@ -294,7 +296,7 @@ def _read(meta_path: str):
                 raise TypeError("invalid speed_hacks metadata")
             if "plan" in hacks_meta and not common.plain_name(hacks_meta["plan"]):
                 raise ValueError("invalid shallow engine plan name")
-        if not (os.path.isfile(plan) and (record.shallow_plan is None or os.path.isfile(record.shallow_plan))):
+        if record.shallow_plan is not None and not os.path.isfile(record.shallow_plan):
             return None
         if record.mode not in MODES:
             raise ValueError(f"unknown engine mode {record.mode!r}")
@@ -425,5 +427,7 @@ def delete(group: list):
     for folder in {os.path.dirname(r.plan) for r in group}:
         if not glob.glob(os.path.join(glob.escape(folder), "*.plan")):
             shutil.rmtree(os.path.join(folder, ".build"), ignore_errors=True)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(folder, ".calib-cache"))
             with contextlib.suppress(OSError):
                 os.rmdir(folder)  # leaves folder intact if .draft or another GPU/TRT's vae/ remains

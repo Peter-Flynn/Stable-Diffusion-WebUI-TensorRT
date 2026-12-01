@@ -255,6 +255,7 @@ class Engine:
         self._graph = self._graph_key = self._graph_arena_version = None
         self._graph_in = self._graph_out = None
         self._graph_warmup_key = None
+        self._graph_streams = set()
         self._graph_failed = set()
         self._bound_ptrs = {}
         self._active_key = None
@@ -265,6 +266,7 @@ class Engine:
         self._graph = self._graph_key = self._graph_arena_version = None
         self._graph_in = self._graph_out = None
         self._graph_warmup_key = None
+        self._graph_streams.clear()
         self._bound_ptrs.clear()
 
     def _drop_alt(self):
@@ -553,17 +555,25 @@ class Engine:
                                     by_dt.setdefault(t_c.dtype, []).append((name, proto, t_c.reshape(-1), t_c.shape))
                                 gpu_batch.clear()
                                 gpu_bytes = 0
-                                for items in by_dt.values():
+                                for dt, items in by_dt.items():
                                     if len(items) == 1:
                                         name, proto, flat, shape = items[0]
                                         bind(name, proto, flat.to("cpu").reshape(shape), trt.TensorLocation.HOST)
                                         continue
-                                    joined = torch.cat([flat for _, _, flat, _ in items]).to("cpu")
-                                    off = 0
-                                    for name, proto, flat, shape in items:
-                                        n = flat.numel()
-                                        bind(name, proto, joined[off : off + n].reshape(shape), trt.TensorLocation.HOST)
-                                        off += n
+                                    try:
+                                        if dt.itemsize == 1 and dt != torch.uint8:
+                                            joined = torch.cat([flat.view(torch.uint8) for _, _, flat, _ in items]).to("cpu").view(dt)
+                                        else:
+                                            joined = torch.cat([flat for _, _, flat, _ in items]).to("cpu")
+                                        off = 0
+                                        for name, proto, flat, shape in items:
+                                            n = flat.numel()
+                                            bind(name, proto, joined[off : off + n].reshape(shape), trt.TensorLocation.HOST)
+                                            off += n
+                                    except (torch.cuda.OutOfMemoryError, RuntimeError):
+                                        while items:
+                                            name, proto, flat, shape = items.pop(0)
+                                            bind(name, proto, flat.to("cpu").reshape(shape), trt.TensorLocation.HOST)
 
                             def bind_tensor(name, proto, t, allow_device: bool = True):
                                 nonlocal gpu_bytes
@@ -923,15 +933,22 @@ class Engine:
                 self._bound_ptrs[name] = ptr
             LOGGER.clear()
             g = torch.cuda.CUDAGraph()
+            self._graph_streams.clear()
+            caller_s = torch.cuda.current_stream(dev)
             with _non_default_stream(dev, stream) as run_stream:
-                if not stream:
-                    cur_s = torch.cuda.current_stream(dev)
-                    for t in sin.values():
-                        t.record_stream(cur_s)
-                    for t in sout.values():
-                        t.record_stream(cur_s)
-                    if self.arena.memory is not None:
-                        self.arena.memory.record_stream(cur_s)
+                exec_s = torch.cuda.current_stream(dev)
+                for s_obj in (caller_s, exec_s):
+                    sid = int(s_obj.cuda_stream)
+                    if sid not in self._graph_streams:
+                        self._graph_streams.add(sid)
+                        for t in sin.values():
+                            if t.is_cuda:
+                                t.record_stream(s_obj)
+                        for t in sout.values():
+                            if t.is_cuda:
+                                t.record_stream(s_obj)
+                        if self.arena.memory is not None and self.arena.memory.is_cuda:
+                            self.arena.memory.record_stream(s_obj)
                 capturing = False
                 try:
                     try:
@@ -974,9 +991,23 @@ class Engine:
             and self._graph_arena_version == self.arena.version
             and self.arena.memory is not None
         ):
+            caller_s = torch.cuda.current_stream(dev)
             for name, _ in self._inputs:
                 self._graph_in[name].copy_(feed[name])
             with _non_default_stream(dev, stream):
+                exec_s = torch.cuda.current_stream(dev)
+                for s_obj in (caller_s, exec_s):
+                    sid = int(s_obj.cuda_stream)
+                    if sid not in self._graph_streams:
+                        self._graph_streams.add(sid)
+                        for t in self._graph_in.values():
+                            if t.is_cuda:
+                                t.record_stream(s_obj)
+                        for t in self._graph_out.values():
+                            if t.is_cuda:
+                                t.record_stream(s_obj)
+                        if self.arena.memory is not None and self.arena.memory.is_cuda:
+                            self.arena.memory.record_stream(s_obj)
                 self._graph.replay()
             return self._copy_graph_outputs(dev, into)
 

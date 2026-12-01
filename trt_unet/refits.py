@@ -256,7 +256,11 @@ class _LinuxMemory(_Memory):
                     w[:, 1] = sv[:, 1]
                 return True
 
-            return all(_work_pool().map(take_span, spans))
+            fs = [_work_pool().submit(take_span, span) for span in spans]
+            try:
+                return all(f.result() for f in fs)
+            finally:
+                concurrent.futures.wait(fs)
         finally:
             del words, saved
 
@@ -281,7 +285,12 @@ class _LinuxMemory(_Memory):
                         w[:, 1] = _MARKS[1]
                     return True
 
-                if not all(_work_pool().map(mark, spans)):
+                fs = [_work_pool().submit(mark, span) for span in spans]
+                try:
+                    ok = all(f.result() for f in fs)
+                finally:
+                    concurrent.futures.wait(fs)
+                if not ok:
                     return False
             else:
                 words[:, 0], words[:, 1] = _MARKS

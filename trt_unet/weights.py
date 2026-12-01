@@ -218,7 +218,8 @@ class EffectiveWeights:
         if parts is not None:
             if not any((PREFIX + p) in self.patches or (PREFIX + p) in self.wrappers for p in parts):
                 return self._base_sig
-            return (self.base_version, "fused", tuple(self.signature(p) for p in parts))
+            psigs = tuple(self.signature(p) for p in parts)
+            return self._base_sig if all(s == self._base_sig for s in psigs) else (self.base_version, "fused", psigs)
         base_name = quant.base_weight_name(name)
         full = PREFIX + base_name
         if full not in self.patches and full not in self.wrappers:
