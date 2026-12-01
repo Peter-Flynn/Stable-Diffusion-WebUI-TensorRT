@@ -91,12 +91,16 @@ def fast_weightless_export():
 
 
 def _attention(q, k, v, mask=None, upcast=False, scale=None):
-    # Exported as plain matmul + softmax, which TensorRT fuses. q and k are each multiplied by sqrt(scale) rather than
-    # the product by scale, so q.k can't overflow FP16.
-    root = math.sqrt(scale if scale is not None else 1 / math.sqrt(q.shape[-1]))
+    # Exported as plain matmul + softmax, which TensorRT fuses into FMHA. On FP16, q and k are each multiplied by
+    # sqrt(scale) so q.k can't overflow; BF16/FP32 have 8-bit exponents so post-scaling lets TRT fuse scale into FMHA.
+    sc = scale if scale is not None else 1 / math.sqrt(q.shape[-1])
     if upcast:
         q, k = q.float(), k.float()
-    scores = torch.matmul(q * root, (k * root).transpose(-2, -1))
+    if q.dtype in (torch.bfloat16, torch.float32):
+        scores = torch.matmul(q, k.transpose(-2, -1)) * sc
+    else:
+        root = math.sqrt(sc)
+        scores = torch.matmul(q * root, (k * root).transpose(-2, -1))
     if mask is not None:
         scores = scores.masked_fill(~mask, float("-inf")) if mask.dtype == torch.bool else scores + mask
     probs = scores.softmax(-1)

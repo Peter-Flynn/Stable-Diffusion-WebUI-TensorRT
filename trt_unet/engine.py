@@ -23,6 +23,7 @@ _unsettable = set()
 PROFILE = os.environ.get("TRT_EXTENSION_PROFILE", "").lower() in ("1", "true", "yes")
 CUDA_GRAPH = os.environ.get("TRT_EXTENSION_CUDA_GRAPH", "1").lower() not in ("0", "false", "no")
 ASYNC_REFIT = os.environ.get("TRT_EXTENSION_ASYNC_REFIT", "1").lower() not in ("0", "false", "no")
+DMA_REFIT = os.environ.get("TRT_EXTENSION_DMA_REFIT", "1").lower() not in ("0", "false", "no")
 _layer_times = {}
 
 _TRT_INT8 = getattr(trt.DataType, "INT8", None)
@@ -478,7 +479,7 @@ class Engine:
             fast_map, gpu_buf_size, pin_size = {}, 0, 0
             if can_pipe:
                 stage_dt = torch.float16 if any(dt == torch.float16 for _, dt in getattr(self, "_outputs", ())) else None
-                gpu_stage_sizes, pin_stage_sizes = [], []
+                gpu_stage_sizes, pin_stage_sizes, dma_pin_sizes = [], [], []
                 for n in names:
                     if quant.is_any_scale_weight(n):
                         continue
@@ -494,12 +495,20 @@ class Engine:
                                 gpu_stage_sizes.append(packed[1])
                                 if packed[2] > 0:
                                     pin_stage_sizes.append(packed[2])
+                    elif DMA_REFIT and use_device and dev.type == "cuda":
+                        base = source.base(n)
+                        if isinstance(base, torch.Tensor) and not base.is_cuda:
+                            nb = base.numel() * base.element_size()
+                            if (1 << 20) <= nb <= compat._PIN_POOL_CAP:
+                                dma_pin_sizes.append(nb)
                 if len(gpu_stage_sizes) >= 2:
                     vram_cap = max(0, free_b - (256 << 20)) // (6 if quant_bases else 8)
                     max_cap = 160 << 20 if quant_bases else (128 << 20)
                     if vram_cap >= (4 << 20):
                         gpu_buf_size = min(max_cap, max(gpu_stage_sizes), vram_cap)
                         pin_size = min(gpu_buf_size, max(pin_stage_sizes)) if pin_stage_sizes else 0
+                if len(dma_pin_sizes) >= 2:
+                    pin_size = max(pin_size, min(compat._PIN_POOL_CAP, max(dma_pin_sizes)))
 
             stager = compat.WeightStager(dev, gpu_buf_size, pin_size, dual_gpu=True)
             done, pos = set(), 0
@@ -710,8 +719,9 @@ class Engine:
 
                             LOGGER.clear()
                             seen_in_chunk = set()
-                            host_items, gpu_items = [], []
+                            host_items, dma_items, gpu_items = [], [], []
                             est_device = 0
+                            dma_budget = min(device_budget, 4 << 30)
 
                             def _take_device(nb: int) -> bool:
                                 nonlocal est_device
@@ -760,10 +770,22 @@ class Engine:
                                     pos += 1
                                     continue
                                 dt = torch_dtype(proto.dtype)
+                                nb = proto.size * dt.itemsize
                                 if can_pipe and source.needs_gpu(name, dt):
-                                    if not _take_device(proto.size * dt.itemsize):
+                                    if not _take_device(nb):
                                         break
                                     gpu_items.append((name, proto, dt, None, None))
+                                elif (
+                                    DMA_REFIT
+                                    and use_device
+                                    and can_pipe
+                                    and stager.pin_nb >= nb >= (1 << 20)
+                                    and nb <= dma_budget
+                                ):
+                                    if est_device > 0 and est_device + nb > dma_budget:
+                                        break
+                                    est_device += nb
+                                    dma_items.append((name, proto, dt))
                                 else:
                                     host_items.append((name, proto, dt))
                                 seen_in_chunk.add(name)
@@ -771,6 +793,18 @@ class Engine:
 
                             for name, proto, dt in host_items:
                                 put(name, proto, dt)
+                            has_dma = False
+                            for name, proto, dt in dma_items:
+                                raw = source.tensor(name, None, dt)
+                                if raw.dtype != dt:
+                                    raw = raw.to(dtype=dt)
+                                if not raw.is_cuda:
+                                    g = stager.copy_to_gpu(raw)
+                                    if g is not None:
+                                        bind(name, proto, g, trt.TensorLocation.DEVICE)
+                                        has_dma = True
+                                        continue
+                                bind_tensor(name, proto, raw.contiguous())
                             if gpu_items:
                                 stage = lambda n: (None, None, None) if quant.is_any_scale_weight(n) else stager.stage(source.base(n), fast_map.get(n))
                                 staged = stage(gpu_items[0][0])
@@ -829,6 +863,8 @@ class Engine:
                             use_async = ASYNC_REFIT and dev.type == "cuda" and callable(getattr(refitter, "refit_cuda_engine_async", None))
                             if use_async:
                                 try:
+                                    if has_dma and stager.copy_stream is not None:
+                                        torch.cuda.current_stream(dev).wait_stream(stager.copy_stream)
                                     with _non_default_stream(dev, 0) as run_stream:
                                         try:
                                             ok = refitter.refit_cuda_engine_async(run_stream)

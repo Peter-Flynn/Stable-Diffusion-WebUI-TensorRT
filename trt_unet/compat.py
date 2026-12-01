@@ -851,13 +851,15 @@ class WeightStager:
         self.slot_used = [False, False]
         self.slot = 0
         self._keep_pinned = []
-        if self.dev.type != "cuda" or gpu_size < (256 << 10):
+        if self.dev.type != "cuda" or (gpu_size < (256 << 10) and pin_size < (1 << 20)):
             return
-        pin_nb = min(gpu_size, max(0, pin_size))
+        use_gpu = gpu_size >= (256 << 10)
+        pin_nb = min(_PIN_POOL_CAP, max(0, pin_size))
         acquired_pins = None
         try:
             with torch.cuda.device(self.dev):
-                self.gpu_bufs = [torch.empty(gpu_size, dtype=torch.uint8, device=self.dev) for _ in range(2 if self.dual else 1)]
+                if use_gpu:
+                    self.gpu_bufs = [torch.empty(gpu_size, dtype=torch.uint8, device=self.dev) for _ in range(2 if self.dual else 1)]
                 if pin_nb > 0:
                     acquired_pins = _acquire_pins(pin_nb)
                     self._pin_backing = acquired_pins
@@ -871,12 +873,39 @@ class WeightStager:
                     # Order stream-ordered gpu_bufs allocations on compute_stream ahead of copy_stream writes.
                     self.ev_use[0].record(self.compute_stream)
                     self.copy_stream.wait_event(self.ev_use[0])
-            self.buf_nb, self.pin_nb = gpu_size, pin_nb
+            self.buf_nb, self.pin_nb = (gpu_size if use_gpu else 0), pin_nb
         except RuntimeError:
             if acquired_pins is not None:
                 _release_pins(acquired_pins)
             self.pins = self._pin_backing = self.gpu_bufs = self.copy_stream = self.compute_stream = self.ev_copy = self.ev_use = None
             self.buf_nb = self.pin_nb = 0
+
+    def copy_to_gpu(self, raw: torch.Tensor):
+        """Double-buffered pinned H2D DMA into a fresh GPU tensor; returns None if ineligible or on OOM."""
+        if self.pins is None or self.copy_stream is None or not self.dual or raw.is_cuda:
+            return None
+        nb = raw.numel() * raw.element_size()
+        if nb < (1 << 20) or nb > self.pin_nb:
+            return None
+        raw_c = raw.contiguous()
+        slot = self.slot
+        try:
+            g = torch.empty(raw_c.shape, dtype=raw_c.dtype, device=self.dev)
+        except (torch.cuda.OutOfMemoryError, RuntimeError):
+            return None
+        self.slot = slot ^ 1
+        self.ev_use[slot].record(self.compute_stream)
+        if self.slot_used[slot]:
+            self.ev_copy[slot].synchronize()
+        pv = self.pins[slot][:nb]
+        pv.copy_(raw_c.reshape(-1).view(torch.uint8))
+        with torch.cuda.stream(self.copy_stream):
+            self.copy_stream.wait_event(self.ev_use[slot])
+            g.reshape(-1).view(torch.uint8).copy_(pv, non_blocking=True)
+            self.ev_copy[slot].record(self.copy_stream)
+            g.record_stream(self.copy_stream)
+        self.slot_used[slot] = True
+        return g
 
     def stage(self, base, lora_items=None):
         """Returns `(slot, gpu_base, gpu_lora)` when `dual_gpu=True`, or `gpu_base` when `dual_gpu=False`."""

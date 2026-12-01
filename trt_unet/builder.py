@@ -255,6 +255,12 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
         opt_level = int(os.environ["TRT_EXTENSION_OPT_LEVEL"])
     if opt_level is not None:
         config.builder_optimization_level = int(opt_level)
+    if job.get("no_jit_conv") or os.environ.get("TRT_EXTENSION_NO_JIT_CONV", "").lower() in ("1", "true", "yes"):
+        with contextlib.suppress(Exception):
+            config.set_tactic_sources(config.get_tactic_sources() & ~(1 << int(trt.TacticSource.JIT_CONVOLUTIONS)))
+    if job.get("distributive") or os.environ.get("TRT_EXTENSION_DISTRIBUTIVE", "").lower() in ("1", "true", "yes"):
+        with contextlib.suppress(Exception):
+            config.set_flag(trt.BuilderFlag.DISTRIBUTIVE_INDEPENDENCE)
     free_b = _free_vram_bytes()
     if free_b > (512 << 20):
         with contextlib.suppress(Exception):
