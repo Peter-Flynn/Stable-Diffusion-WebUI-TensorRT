@@ -203,7 +203,15 @@ class Record:
     def stale_graph(self) -> bool:
         want = DIT_GRAPH_VERSION if self.arch.is_dit else GRAPH_VERSION
         g = self.meta.get("graph", 0)
-        return not common.is_int(g) or g != want
+        if not common.is_int(g) or g != want:
+            return True
+        if self.arch.is_dit:
+            from . import dit_specs
+
+            spec = dit_specs.spec_for(self.arch.kind)
+            if spec is not None and spec.skip_blocks and not all("skip" in s for s in self.profile_shapes):
+                return True
+        return False
 
     @property
     def stale_speed_hacks(self) -> bool:  # built with another fresh.SIGNATURE: a different shallow graph

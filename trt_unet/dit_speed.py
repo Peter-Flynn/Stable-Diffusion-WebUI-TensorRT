@@ -44,7 +44,7 @@ def _same_storage(a: torch.Tensor, b: torch.Tensor, b_ver) -> bool:
 class _BranchState:
     __slots__ = (
         "us", "ys", "prompt", "prompt_norm", "prompt_ver", "last_full_index", "last_seen_index", "last_full_u",
-        "last_err", "last_err_du", "consec_skips", "accum_err",
+        "last_err", "last_err_du", "consec_skips", "accum_err", "last_skip",
         "kf_primary", "kf_primary_var", "kf_vde", "kf_vde_var",
         "vde_us", "vde_alphas", "vde_betas", "vde_dir", "wiener_x", "wiener_w", "wiener_shape", "wiener_norm",
     )
@@ -65,6 +65,7 @@ class _BranchState:
         self.last_full_index = -1
         self.consec_skips = 0
         self.accum_err = 0.0
+        self.last_skip = None
         self.kf_primary = self.kf_vde = None
         self.kf_primary_var = self.kf_vde_var = 0.25
         self.vde_dir = self.wiener_x = self.wiener_w = self.wiener_shape = self.wiener_norm = None
@@ -550,7 +551,7 @@ class DiTSchedule:
         self._readback.send(("move", bkey, st.last_full_index), torch.dist(prompt_tensor.float(), st.prompt.float()) / st.prompt_norm)
         return True
 
-    def plan_call(self, x: torch.Tensor, sigma: torch.Tensor, context: torch.Tensor, cond_or_uncond, prompt_ids: tuple) -> dict:
+    def plan_call(self, x: torch.Tensor, sigma: torch.Tensor, context: torch.Tensor, cond_or_uncond, prompt_ids: tuple, skip_blocks: tuple = ()) -> dict:
         if self.index is None:
             return {"mode": "full", "groups": [], "u": 0.0, "skey": None, "batched_1to1": False}
         self._ensure_decided()
@@ -571,6 +572,7 @@ class DiTSchedule:
 
         raw_groups, occs = [], []
         upward_jump = self._is_upward_jump(u_now)
+        skip_changed = False
         for gi, tag in enumerate(tags):
             start, end = gi * chunk, (gi + 1) * chunk
             itag = int(tag)
@@ -583,7 +585,11 @@ class DiTSchedule:
             st = self.branches.get(bkey)
             if st is not None:
                 st.last_seen_index = self.index
-                if self._is_upward_jump(u_now, st):
+                if st.last_skip is not None and st.last_skip != skip_blocks:
+                    st.reset()
+                    self._cfg.clear_skey(_skey_of(bkey))
+                    skip_changed = True
+                elif self._is_upward_jump(u_now, st):
                     upward_jump = True
             raw_groups.append((slice(start, end), bkey, itag == 1))
 
@@ -609,9 +615,18 @@ class DiTSchedule:
             can_skip = False if self.done else self._branch_can_skip(bkey, u_now, x_slice=x_slc)
             groups.append((slc, bkey, is_u, can_skip))
 
+        # Never drop UNCOND = COND while SLG is skipping layers on this call or an active sibling (dropping erases SLG guidance).
+        slg_active = bool(skip_blocks) or skip_changed or (
+            skey is not None
+            and any(
+                st.last_skip
+                for k, st in self.branches.items()
+                if _skey_of(k) == skey and self.index - st.last_seen_index <= speed.STALE
+            )
+        )
         pair_cfg_ok = occ_match and (n_groups == 1 or batched_1to1)
-        tail_drop = pair_cfg_ok and not upward_jump and (self._can_tail_drop_uncond(skey) or self._can_adaptive_drop_uncond(skey))
-        fc_ok = pair_cfg_ok and not upward_jump and self._can_fastercache_uncond(skey)
+        tail_drop = pair_cfg_ok and not upward_jump and not slg_active and (self._can_tail_drop_uncond(skey) or self._can_adaptive_drop_uncond(skey))
+        fc_ok = pair_cfg_ok and not upward_jump and not skip_changed and self._can_fastercache_uncond(skey)
 
         for gi, (slc, bkey, is_u, can_skip) in enumerate(groups):
             st = self.branches.get(bkey)
@@ -726,6 +741,7 @@ class DiTSchedule:
         *,
         same_latent: bool = False,
         wiener_x_ref: torch.Tensor = None,
+        skip_blocks: tuple = (),
     ):
         if self.index is None or bkey in self.volatile:
             return
@@ -740,6 +756,9 @@ class DiTSchedule:
         st = self.branches.get(bkey)
         if st is None:
             st = self.branches[bkey] = _BranchState()
+        if st.last_skip is not None and st.last_skip != skip_blocks:
+            st.reset()
+            self._cfg.clear_skey(skey)
         if self._is_upward_jump(u_now, st):
             for lst in (st.us, st.ys, st.vde_us, st.vde_alphas, st.vde_betas):
                 lst.clear()
@@ -779,6 +798,7 @@ class DiTSchedule:
         st.last_full_index = st.last_seen_index = self.index
         st.last_full_u = u_now
         st.consec_skips, st.accum_err = 0, 0.0
+        st.last_skip = skip_blocks
 
     def note_counts(self, mode: str):
         if mode == "skip_all":

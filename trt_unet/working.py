@@ -3,6 +3,9 @@
 # is the same at every size, batch and prompt length, so one figure per architecture (per_pixel) serves for all. It
 # peaks in the first up-path transformer's feed-forward at the highest-resolution attention level: FP16 SDXL 157.5
 # bytes/pixel, SD 1.5 260. Attention counts as one op with no score matrix, as TensorRT fuses it.
+import json
+import math
+import os
 import threading
 import weakref
 
@@ -17,7 +20,12 @@ CALL_FACTOR = 1.40
 FALLBACK = 260  # bytes/pixel if measuring fails: the highest measured (SD 1.5), so errors lean towards PyTorch
 PROBE = 64
 
+# Bump when measure() or measure_dit() count differently so older cached figures are re-measured.
+VERSION = 1
+
 _figures = {}
+_saved = None
+_saved_path_cached = None
 _lock = threading.Lock()
 
 
@@ -100,28 +108,117 @@ def measure_dit(arch, config: dict, dtype=torch.bfloat16, fp32_residual: bool = 
     return alive.most / (512 * 512)
 
 
+def _valid_figure(val) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val) and val > 0.0
+
+
+def _saved_path():
+    try:
+        from . import store
+
+        return os.path.join(store.root(), "working.json")
+    except Exception:
+        return None
+
+
+def _disk_key(arch, dt=None, fp32_residual: bool = False):
+    try:
+        from . import compat, dit_specs, store
+
+        host = "neo" if compat.is_neo() else "reforge"
+        if getattr(arch, "is_dit", False):
+            spec = dit_specs.spec_for(arch.kind)
+            sk = int(bool(spec is not None and spec.skip_blocks))
+            return f"{arch.id}|{dt}|{int(bool(fp32_residual))}|g{store.DIT_GRAPH_VERSION}|s{sk}|{host}|torch {torch.__version__}"
+        return f"{arch.id}|g{store.GRAPH_VERSION}|{host}|torch {torch.__version__}"
+    except Exception:
+        return None
+
+
+def _parse_saved(path: str) -> dict:
+    from . import common
+
+    out = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not common.is_int(data.get("version")) or data["version"] != VERSION:
+            return out
+        figs = data.get("figures")
+        if isinstance(figs, dict):
+            for k, v in figs.items():
+                if isinstance(k, str) and _valid_figure(v):
+                    out[k] = float(v)
+    except Exception:
+        pass
+    return out
+
+
+def _read_saved() -> dict:
+    global _saved, _saved_path_cached
+    path = _saved_path()
+    if path is None:
+        return {}
+    if _saved is None or _saved_path_cached != path:
+        _saved = _parse_saved(path)
+        _saved_path_cached = path
+    return _saved
+
+
+def _save(disk_key: str, figure: float):
+    global _saved, _saved_path_cached
+    if not disk_key or not _valid_figure(figure):
+        return
+    path = _saved_path()
+    if path is None:
+        return
+    try:
+        from . import common
+
+        merged = _parse_saved(path)
+        merged[disk_key] = float(figure)
+        common.write_json(path, {"version": VERSION, "figures": merged})
+        _saved = merged
+        _saved_path_cached = path
+    except Exception as e:
+        logger.debug(f"Couldn't save the working VRAM figures: {e}")
+
+
 def per_pixel(arch, patcher, precision: str = None) -> float:
     from . import quant
 
-    key = (arch.id, precision) if getattr(arch, "is_dit", False) else arch.id
+    is_dit = bool(getattr(arch, "is_dit", False))
+    prec = (precision or quant.BF16) if is_dit else None
+    dt = quant.compute_dtype(prec) if is_dit else None
+    fp32_res = quant.uses_fp32_residual(prec) if is_dit else False
+    key = (arch.id, str(dt), fp32_res) if is_dit else arch.id
     with _lock:
         if key not in _figures:
             from .arch import unet_config
 
+            disk_key = _disk_key(arch, dt, fp32_res)
+            cached = _read_saved().get(disk_key) if disk_key else None
+            if cached is not None:
+                _figures[key] = cached
+                logger.debug(f"A {arch.name} call takes {cached:.1f} bytes of VRAM per pixel of each image (cached).")
+                return cached
             try:
-                if getattr(arch, "is_dit", False):
-                    prec = precision or quant.BF16
-                    dt = quant.compute_dtype(prec)
-                    _figures[key] = measure_dit(arch, unet_config(patcher), dtype=dt, fp32_residual=quant.uses_fp32_residual(prec))
+                if is_dit:
+                    fig = measure_dit(arch, unet_config(patcher), dtype=dt, fp32_residual=fp32_res)
                 else:
-                    _figures[key] = measure(unet_config(patcher), arch.in_channels, arch.context_dim, arch.adm_channels)
-                logger.debug(f"A {arch.name} call takes {_figures[key]:.1f} bytes of VRAM per pixel of each image.")
+                    fig = measure(unet_config(patcher), arch.in_channels, arch.context_dim, arch.adm_channels)
+                if not _valid_figure(fig):
+                    raise ValueError(f"Invalid working VRAM measurement: {fig!r}")
+                _figures[key] = float(fig)
+                logger.debug(f"A {arch.name} call takes {fig:.1f} bytes of VRAM per pixel of each image.")
             except Exception as e:
                 _figures[key] = FALLBACK
                 logger.warning(
                     f"Couldn't work out how much VRAM a {arch.name} call takes ({type(e).__name__}: {e}), so it's assumed to be "
                     f"{FALLBACK} bytes per pixel, the most of any known architecture. Some passes that would fit may run on PyTorch."
                 )
+            else:
+                _save(disk_key, _figures[key])
         return _figures[key]
 
 

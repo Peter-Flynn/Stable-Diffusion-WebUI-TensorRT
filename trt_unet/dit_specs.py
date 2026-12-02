@@ -30,6 +30,7 @@ class DitSpec:
     calib_shape: tuple = (8, 8, 32, 1.0)  # (h_lat, w_lat, seq_len, ctx_scale)
     extra_input_ranks: dict = field(default_factory=dict)
     no_batch_repeat: frozenset = frozenset()
+    skip_blocks: tuple = ()  # (patches_replace_group, block_kind), e.g. ("dit", "single_block")
     detect: Callable = None
     head_dim: Callable = None
     input_names: Callable = None
@@ -170,11 +171,18 @@ def _head_dim_moss(module) -> int:
     return 128
 
 
+def _moss_layers(module) -> int:
+    layers = getattr(module, "layers", None) if module is not None else None
+    return len(layers) if layers else 42
+
+
 def _moss_engine_extra(arch, profile, module, batch) -> dict:
     rh = _head_dim_moss(module) // 2
+    n_layers = _moss_layers(module)
     return {
         "rope_img": [[1, h // 16, w // 16, 1, rh, 2] for h, w in zip(profile.height, profile.width)],
         "rope_txt": [[1, t, 1, rh, 2] for t in profile.tokens],
+        "skip": [[n_layers] for _ in range(3)],
     }
 
 
@@ -184,29 +192,36 @@ def _moss_call_extra(s, h, w, ctx_opt, module) -> dict:
         out["rope_img"] = (1, h, w, 1, s["rope_img"][0][4], 2)
     if "rope_txt" in s:
         out["rope_txt"] = (1, ctx_opt, 1, s["rope_txt"][0][3], 2)
+    if "skip" in s:
+        out["skip"] = tuple(s["skip"][0])
     return out
 
 
 def _moss_trace_inputs(arch, module, act_dtype, dev, side=None):
     rh = _head_dim_moss(module) // 2
+    n_layers = _moss_layers(module)
     b = 1 if side is not None else 2
     h_lat = side if side is not None else 4
     s_txt = 256 if side is not None else 6
-    mk = torch.empty if torch.device(dev).type == "meta" else torch.randn
-    mk_t = torch.empty if torch.device(dev).type == "meta" else torch.rand
+    is_meta = torch.device(dev).type == "meta"
+    mk = torch.empty if is_meta else torch.randn
+    mk_t = torch.empty if is_meta else torch.rand
+    skip = torch.empty(n_layers, dtype=torch.bool, device=dev) if is_meta else torch.zeros(n_layers, dtype=torch.bool, device=dev)
     inputs = (
         mk(b, arch.in_channels, h_lat, h_lat, dtype=act_dtype, device=dev),
         mk_t(b, device=dev, dtype=torch.float32),
         mk(b, s_txt, arch.context_dim, dtype=act_dtype, device=dev),
         mk(1, h_lat, h_lat, 1, rh, 2, dtype=torch.float32, device=dev),
         mk(1, s_txt, 1, rh, 2, dtype=torch.float32, device=dev),
+        skip,
     )
     axes = {**_base_axes(arch), "rope_img": {1: "height", 2: "width"}, "rope_txt": {1: "context"}}
-    return ["sample", "timesteps", "encoder_hidden_states", "rope_img", "rope_txt"], inputs, axes
+    return ["sample", "timesteps", "encoder_hidden_states", "rope_img", "rope_txt", "skip"], inputs, axes
 
 
 def _moss_runtime_feed(arch, module, feed, h, w, rope_cache, device):
     feed["rope_img"], feed["rope_txt"] = dit.moss_rope(module, h, w, feed["encoder_hidden_states"].shape[1], device, rope_cache)
+    feed["skip"] = dit.no_skip(_moss_layers(module), device, rope_cache)
 
 
 def _moss_extract_call(module, arch, x, timestep, context, transformer_options={}, **kwargs):
@@ -768,11 +783,12 @@ SPECS = {
             fp4_fp8_fallback_suffixes=(".proj.v.weight",),
             sibling_groups=(("proj", ("q", "k", "v")), ("*", ("ffn_up", "ffn_gate"))),
             calib_shape=(8, 8, 32, 2.0),
-            extra_input_ranks={"rope_img": 6, "rope_txt": 5},
-            no_batch_repeat=frozenset({"rope_img", "rope_txt"}),
+            extra_input_ranks={"rope_img": 6, "rope_txt": 5, "skip": 1},
+            no_batch_repeat=frozenset({"rope_img", "rope_txt", "skip"}),
+            skip_blocks=("dit", "single_block"),
             detect=_detect_moss,
             head_dim=_head_dim_moss,
-            input_names=lambda a: ["sample", "timesteps", "encoder_hidden_states", "rope_img", "rope_txt"],
+            input_names=lambda a: ["sample", "timesteps", "encoder_hidden_states", "rope_img", "rope_txt", "skip"],
             engine_extra_shapes=_moss_engine_extra,
             call_extra_shapes=_moss_call_extra,
             trace_inputs=_moss_trace_inputs,

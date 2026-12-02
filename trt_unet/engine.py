@@ -4,6 +4,7 @@ import ctypes
 import math
 import mmap
 import os
+import sys
 import time
 import weakref
 from collections import deque
@@ -25,6 +26,12 @@ CUDA_GRAPH = os.environ.get("TRT_EXTENSION_CUDA_GRAPH", "1").lower() not in ("0"
 ASYNC_REFIT = os.environ.get("TRT_EXTENSION_ASYNC_REFIT", "1").lower() not in ("0", "false", "no")
 DMA_REFIT = os.environ.get("TRT_EXTENSION_DMA_REFIT", "1").lower() not in ("0", "false", "no")
 _layer_times = {}
+
+
+def _bg_cuda_busy() -> bool:
+    vr = sys.modules.get(__package__ + ".vae_run") if __package__ else None
+    fn = getattr(vr, "is_warming", None)
+    return bool(fn()) if fn is not None else False
 
 _TRT_INT8 = getattr(trt.DataType, "INT8", None)
 _TRT_FP8 = getattr(trt.DataType, "FP8", None)
@@ -1078,7 +1085,7 @@ class Engine:
         if self._graph is not None and (self._graph_key != skey or self._graph_arena_version != self.arena.version):
             self._drop_graph()
 
-        if can_graph and self.ran and self._graph is None and self._graph_warmup_key == skey:
+        if can_graph and self.ran and self._graph is None and self._graph_warmup_key == skey and not _bg_cuda_busy():
             captured = self._try_capture_graph(feed, shapes, skey, stream, into, dev)
             if captured is not None:
                 return captured

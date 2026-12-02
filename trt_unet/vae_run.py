@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 import sys
+import threading
 import time
 import traceback
 
@@ -432,6 +433,7 @@ def _unload(model: VaeModel):
 
 
 def release_all():
+    _await_prewarm()
     for model in list(_models.values()):
         _unload(model)
     _models.clear()
@@ -928,52 +930,135 @@ def _whole_failed(model: VaeModel, encoding: bool, h: int, w: int, what: str, er
 
 
 _triton_softmax = None  # None: untested, False: unavailable/failed, (triton, k1, k2): ready
+_triton_lock = threading.Lock()
+_warming = None
+_warmed_dtypes = set()
 
 
 def _get_triton_softmax():
     global _triton_softmax
     if _triton_softmax is not None:
         return _triton_softmax if _triton_softmax is not False else None
+    with _triton_lock:
+        if _triton_softmax is not None:
+            return _triton_softmax if _triton_softmax is not False else None
+        try:
+            import triton
+            import triton.language as tl
+
+            @triton.jit
+            def _softmax_1pass(X, stride_b, stride_row, N, scale, BLOCK_N: tl.constexpr):
+                row, batch = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+                base = X + batch * stride_b + row * stride_row
+                cols = tl.arange(0, BLOCK_N)
+                mask = cols < N
+                x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale
+                m = tl.max(x, 0)
+                p = tl.where(mask, tl.math.exp2((x - m) * 1.4426950408889634), 0.0)
+                tl.store(base + cols, p / tl.sum(p, 0), mask=mask)
+
+            @triton.jit
+            def _softmax_2pass(X, stride_b, stride_row, N, scale, BLOCK_N: tl.constexpr):
+                row, batch = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
+                base = X + batch * stride_b + row * stride_row
+                m, l = -float("inf"), 0.0
+                for off in range(0, N, BLOCK_N):
+                    cols = off + tl.arange(0, BLOCK_N)
+                    mask = cols < N
+                    x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale
+                    m_new = tl.maximum(m, tl.max(x, 0))
+                    prev = tl.where(m > -float("inf"), l * tl.math.exp2((m - m_new) * 1.4426950408889634), 0.0)
+                    l = prev + tl.sum(tl.where(mask, tl.math.exp2((x - m_new) * 1.4426950408889634), 0.0), 0)
+                    m = m_new
+                inv_l = 1.0 / l
+                for off in range(0, N, BLOCK_N):
+                    cols = off + tl.arange(0, BLOCK_N)
+                    mask = cols < N
+                    x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale
+                    tl.store(base + cols, tl.math.exp2((x - m) * 1.4426950408889634) * inv_l, mask=mask)
+
+            _triton_softmax = (triton, _softmax_1pass, _softmax_2pass)
+            return _triton_softmax
+        except Exception:
+            _triton_softmax = False
+            return None
+
+
+def is_warming() -> bool:
+    t = _warming
+    return t is not None and t.is_alive()
+
+
+def prewarm(dtype=None):
+    # Hide Triton's one-time package hash (~1.15s) and compilation of our two BLOCK_N=4096 softmax kernels behind
+    # UNet sampling, ONLY when a compatible >256-channel TRT VAE engine is actually built on disk.
+    global _warming
+    if not torch.cuda.is_available():
+        return
     try:
-        import triton
-        import triton.language as tl
-
-        @triton.jit
-        def _softmax_1pass(X, stride_b, stride_row, N, scale, BLOCK_N: tl.constexpr):
-            row, batch = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-            base = X + batch * stride_b + row * stride_row
-            cols = tl.arange(0, BLOCK_N)
-            mask = cols < N
-            x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale
-            m = tl.max(x, 0)
-            p = tl.where(mask, tl.math.exp2((x - m) * 1.4426950408889634), 0.0)
-            tl.store(base + cols, p / tl.sum(p, 0), mask=mask)
-
-        @triton.jit
-        def _softmax_2pass(X, stride_b, stride_row, N, scale, BLOCK_N: tl.constexpr):
-            row, batch = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-            base = X + batch * stride_b + row * stride_row
-            m, l = -float("inf"), 0.0
-            for off in range(0, N, BLOCK_N):
-                cols = off + tl.arange(0, BLOCK_N)
-                mask = cols < N
-                x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale
-                m_new = tl.maximum(m, tl.max(x, 0))
-                prev = tl.where(m > -float("inf"), l * tl.math.exp2((m - m_new) * 1.4426950408889634), 0.0)
-                l = prev + tl.sum(tl.where(mask, tl.math.exp2((x - m_new) * 1.4426950408889634), 0.0), 0)
-                m = m_new
-            inv_l = 1.0 / l
-            for off in range(0, N, BLOCK_N):
-                cols = off + tl.arange(0, BLOCK_N)
-                mask = cols < N
-                x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale
-                tl.store(base + cols, tl.math.exp2((x - m) * 1.4426950408889634) * inv_l, mask=mask)
-
-        _triton_softmax = (triton, _softmax_1pass, _softmax_2pass)
-        return _triton_softmax
+        dev = common.device()
     except Exception:
-        _triton_softmax = False
-        return None
+        return
+    if dev.type != "cuda":
+        return
+    if dtype is None:
+        try:
+            from . import arch as arch_mod
+            from .vae import loaded_vae
+
+            vae = loaded_vae()
+            if vae is None:
+                return
+            patcher = arch_mod.unet_patcher()
+            arch = arch_mod.detect(patcher) if patcher is not None else None
+            if arch is None:
+                return
+            rec = record_for(arch.id, vae, ignore_circular=True)
+            if rec is None:
+                return
+            if int(rec.meta.get("config", {}).get("mid_channels", 0)) <= 256:
+                return
+            dtype = rec.dtype
+        except Exception:
+            return
+    if dtype not in (torch.bfloat16, torch.float16):
+        return
+    key = (str(dev), dtype)
+    with _triton_lock:
+        if _triton_softmax is False or key in _warmed_dtypes:
+            return
+        if _warming is not None and _warming.is_alive():
+            return
+        t = threading.Thread(target=_prewarm, args=(dev, dtype, key), name="TensorRT VAE attention warmup", daemon=True)
+        _warming = t
+        t.start()
+
+
+def _prewarm(device, dtype, key):
+    global _warming
+    try:
+        kernels = _get_triton_softmax()
+        if kernels is None:
+            return
+        _, one_pass, two_pass = kernels
+        with common.on_device(device):
+            scores = torch.empty(16, device=device, dtype=dtype)
+            # Warm only the two BLOCK_N=4096 configs _bmm_attention actually launches (2-pass for >4096px, 1-pass for <=4096px).
+            for kernel, block, warps in ((two_pass, 4096, 8), (one_pass, 4096, 8)):
+                kernel.warmup(scores, 1024 * block, block, block, 1.0, BLOCK_N=block, num_warps=warps, grid=(1, 1))
+    except Exception as e:
+        logger.debug(f"Couldn't warm up the VAE attention's Triton kernels: {e}")
+    finally:
+        with _triton_lock:
+            _warmed_dtypes.add(key)
+            if _warming is threading.current_thread():
+                _warming = None
+
+
+def _await_prewarm():
+    t = _warming
+    if t is not None and t is not threading.current_thread():
+        t.join()
 
 
 def _bmm_attention(q, k, v):
@@ -1017,6 +1102,7 @@ def _bmm_attention(q, k, v):
                 return None
 
     q_prescaled = False
+    _await_prewarm()
     kernels = _get_triton_softmax()
     if kernels is not None:
         triton_mod, k1, k2 = kernels

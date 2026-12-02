@@ -7,12 +7,14 @@
 # in VRAM at all; if not, the pass runs on PyTorch. During a pass the PyTorch UNet stays patched but unloaded, in RAM.
 import collections
 import contextlib
+import dis
 import inspect
 import math
 import os
 import sys
 import threading
 import time
+import types
 import weakref
 
 import torch
@@ -717,7 +719,95 @@ def _current_steps():
     return int(steps) if isinstance(steps, int) and steps > 0 else None
 
 
-def _unsupported(patcher, arch=None) -> str:
+def _skip_count(records) -> int:
+    if not records:
+        return 0
+    n = None
+    for r in records:
+        for s in r.profile_shapes:
+            bounds = s.get("skip")
+            if not bounds or not bounds[0]:
+                return 0
+            count = int(bounds[0][0])
+            if count <= 0 or (n is not None and n != count):
+                return 0
+            n = count
+    return n or 0
+
+
+def _is_slg_cond_batch(fn) -> bool:
+    return (
+        callable(fn)
+        and getattr(fn, "__module__", None) in ("slg.py", "modules.processing_scripts.slg")
+        and getattr(fn, "__name__", None) == "calc_batch_function"
+    )
+
+
+_RETURN_ARG0_OPS = frozenset({"LOAD_FAST", "LOAD_FAST_BORROW"})
+_DISALLOWED_CODE_FLAGS = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+
+
+def _skips_block(fn) -> bool:
+    # Static bytecode check matching Forge Neo's slg.py `def skip(args, extra_args): return args`
+    # without executing arbitrary third-party callbacks.
+    if not isinstance(fn, types.FunctionType) or fn.__closure__:
+        return False
+    code = fn.__code__
+    if (
+        code.co_argcount != 2
+        or code.co_kwonlyargcount != 0
+        or (code.co_flags & _DISALLOWED_CODE_FLAGS)
+        or code.co_freevars
+        or code.co_cellvars
+        or code.co_names
+    ):
+        return False
+    try:
+        ops = [
+            (ins.opname, ins.arg)
+            for ins in dis.get_instructions(code)
+            if ins.opname not in ("RESUME", "CACHE", "NOP", "COPY_FREE_VARS")
+        ]
+    except Exception:
+        return False
+    return len(ops) == 2 and ops[0][0] in _RETURN_ARG0_OPS and ops[0][1] == 0 and ops[1][0] == "RETURN_VALUE"
+
+
+def _skipped_blocks(p: "Pass", transformer_options: dict):
+    # Returns a sorted tuple of block indices to skip when every patch in transformer_options is a
+    # supported Skip Layer Guidance bypass for this engine, or None if any unsupported patch is present.
+    spec = p._dit_spec
+    if spec is None or not spec.skip_blocks or p.skip_count <= 0:
+        return None
+    if any(transformer_options.get(k) for k in _EXTRA_TRANSFORMER_OPTIONS) or _is_nonempty_dm_wrappers(transformer_options.get("wrappers")):
+        return None
+    patches = transformer_options.get("patches")
+    if patches:
+        if not isinstance(patches, dict) or any(patches.values()):
+            return None
+    pr = transformer_options.get("patches_replace")
+    if not pr:
+        return ()
+    if not isinstance(pr, dict):
+        return None
+    group, block_kind = spec.skip_blocks
+    skipped = []
+    for k, v in pr.items():
+        if not v:
+            continue
+        if k != group or not isinstance(v, dict):
+            return None
+        for bkey, fn in v.items():
+            if not (isinstance(bkey, tuple) and len(bkey) == 2 and bkey[0] == block_kind and common.is_int(bkey[1], 0)):
+                return None
+            idx = int(bkey[1])
+            if idx >= p.skip_count or not _skips_block(fn):
+                return None
+            skipped.append(idx)
+    return tuple(sorted(set(skipped)))
+
+
+def _unsupported(patcher, arch=None, records=()) -> str:
     if getattr(patcher, "controlnet_linked_list", None) is not None:
         return "ControlNet"
     if getattr(patcher, "extra_concat_condition", None) is not None:
@@ -725,8 +815,13 @@ def _unsupported(patcher, arch=None) -> str:
     kmodel = getattr(patcher, "model", None)
     if getattr(kmodel, "_torch_compile_config", None) or getattr(getattr(kmodel, "apply_model", None), "_torch_compile_wrapper", False):
         return "torch.compile"
-    if patcher.model_options.get("sampler_calc_cond_batch_function") is not None:
-        return "custom sampler conditioning (e.g. Skip Layer Guidance)"
+    calc_fn = patcher.model_options.get("sampler_calc_cond_batch_function")
+    if calc_fn is not None:
+        spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
+        if not (spec is not None and spec.skip_blocks and _is_slg_cond_batch(calc_fn) and _skip_count(records) > 0):
+            if spec is not None and spec.skip_blocks and _is_slg_cond_batch(calc_fn) and records:
+                return "Skip Layer Guidance with older engines (build them again in the TensorRT tab to enable it)"
+            return "custom sampler conditioning (e.g. Skip Layer Guidance)"
     if arch is not None and arch.is_dit and _has_ref_latents():
         return "reference images (Edit mode)"
     module = getattr(kmodel, "diffusion_model", None)
@@ -925,6 +1020,8 @@ class Pass:
         self.shapes, self.takes_y = [r.profile_shapes[j] for r, j in self.slots], bool(arch.adm_channels)
         self.takes_guidance = bool(getattr(arch, "has_guidance", False))
         self._dit_spec = dit_specs.spec_for(arch.kind) if arch.is_dit else None
+        self.skip_count = _skip_count(records) if (self._dit_spec is not None and self._dit_spec.skip_blocks) else 0
+        self._skip_masks = {}
         self.channels, self.context_dim = arch.in_channels, arch.context_dim
         self._x_shape = tuple(x.shape)
         self.shape = (x.shape[0] * 2, *x.shape[1:])
@@ -1755,6 +1852,7 @@ class Pass:
         self._torch_partial = self._torch_fast_loaded = self._no_coexist = self._torch_mode = False
         self._torch_snap = self._torch_joint_key = self._apply_sigma = None
         self._rope_cache.clear()
+        self._skip_masks.clear()
         self._select_cache.clear()
         self._ctx_rep_cache = None
         if self.model is not None and self.model.loaded:
@@ -1844,7 +1942,7 @@ class Pass:
         sig = dit_speed.sigma_from_timesteps(self.dit_speed.predictor, timesteps).reshape(-1)
         return sig[:b] if sig.numel() >= b else (sig.expand(b) if sig.numel() == 1 else sig[-1:].expand(b))
 
-    def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int, extra_conds=None) -> dict:
+    def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int, extra_conds=None, skip_blocks: tuple = ()) -> dict:
         t = timesteps.reshape(-1)
         if repeats > 1:
             cver = common.tensor_version(context)
@@ -1869,6 +1967,17 @@ class Pass:
         spec = self._dit_spec
         if spec is not None and spec.runtime_extra_feed is not None:
             spec.runtime_extra_feed(self.arch, self.module, feed, h, w, self._rope_cache, self.model.load_device)
+        if skip_blocks and self.skip_count > 0:
+            dev = self.model.load_device
+            mkey = (skip_blocks, str(dev))
+            mask = self._skip_masks.get(mkey)
+            if mask is None:
+                if len(self._skip_masks) >= 16:
+                    self._skip_masks.clear()
+                mask = torch.zeros((self.skip_count,), device=dev, dtype=torch.bool)
+                mask[list(skip_blocks)] = True
+                self._skip_masks[mkey] = mask
+            feed["skip"] = mask
         if padded > b:
             no_rep = spec.no_batch_repeat if spec is not None else frozenset()
             feed = {
@@ -1883,7 +1992,7 @@ class Pass:
         else:
             self._evicts_anchor.add(record.key)
 
-    def run(self, x, timesteps, context, y, cond_or_uncond=None, extra_conds=None):
+    def run(self, x, timesteps, context, y, cond_or_uncond=None, extra_conds=None, skip_blocks: tuple = ()):
         if self._sched_lora_handles:
             cur_strengths = tuple(float(e[0]) for e in self._sched_lora_handles)
             if cur_strengths != self._sched_lora_strengths:
@@ -2060,7 +2169,7 @@ class Pass:
             else:
                 with self._speed_hacks():
                     dit_sigma = self._dit_sigma_for(timesteps, b)
-                    dit_plan = self.dit_speed.plan_call(x, dit_sigma, context, cond_or_uncond, tuple(_prompts))
+                    dit_plan = self.dit_speed.plan_call(x, dit_sigma, context, cond_or_uncond, tuple(_prompts), skip_blocks=skip_blocks)
                     mode = dit_plan["mode"]
                     if mode == "skip_all":
                         res = _try_dit_out(self.dit_speed.forecast_step(dit_plan, x, dit_sigma), "skip_all")
@@ -2104,7 +2213,7 @@ class Pass:
                                         ef = ev.reshape(-1) if ev.ndim <= 1 else ev
                                         ef = ef if ef.shape[0] == b else ef.expand(b, *ef.shape[1:])
                                         extra_sub[ek] = take(ef)
-                                feed_sub = self._build_feed(x_sub, t_sub, ctx_sub, y_sub, b_sub, h, w, sub_padded, sub_repeats, extra_sub)
+                                feed_sub = self._build_feed(x_sub, t_sub, ctx_sub, y_sub, b_sub, h, w, sub_padded, sub_repeats, extra_sub, skip_blocks=skip_blocks)
                                 batched_cfg = (mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub)
                 if batched_cfg is not None and self.dit_speed is not None:
                     mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub = batched_cfg
@@ -2118,7 +2227,7 @@ class Pass:
                             off += n_rows
                             assembled[gi] = o_slc.to(x.dtype)
                             cond_out = o_slc
-                            self.dit_speed.record_full(bkey, x[slc], dit_sigma[slc], o_slc, context[slc], dit_plan["u"])
+                            self.dit_speed.record_full(bkey, x[slc], dit_sigma[slc], o_slc, context[slc], dit_plan["u"], skip_blocks=skip_blocks)
                         if mode == "batched_fastercache" and not self.dit_speed.has_cfg_delta(dit_plan["skey"]):
                             dit_plan = None
                         else:
@@ -2129,7 +2238,7 @@ class Pass:
                                 return res
                             dit_plan = None
 
-        feed = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds)
+        feed = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds, skip_blocks=skip_blocks)
         hack = None
         if self.schedule is not None and not self.schedule.idle and self.model.shallow_loaded:
             if self.schedule.done:
@@ -2179,7 +2288,7 @@ class Pass:
                 w_ref = x[dit_plan["groups"][0][0]] if (b1to1 and dit_plan["groups"]) else None
                 for slc, bkey, _, _ in dit_plan["groups"]:
                     self.dit_speed.record_full(
-                        bkey, x[slc], dit_sigma[slc], out[slc], context[slc], dit_plan["u"], same_latent=b1to1, wiener_x_ref=w_ref
+                        bkey, x[slc], dit_sigma[slc], out[slc], context[slc], dit_plan["u"], same_latent=b1to1, wiener_x_ref=w_ref, skip_blocks=skip_blocks
                     )
                 self.dit_speed.note_counts("full")
         _touch_anchor(engine_key)
@@ -2304,7 +2413,7 @@ def _engine_records(patcher, x):
         elif chosen == SPEED_HACKS or prec_note:
             notify(f"There are no {arch.name}{prec_note} engines yet, so it runs on PyTorch. Build them in the TensorRT tab.")
         return None, False
-    reason = _unsupported(patcher, arch)
+    reason = _unsupported(patcher, arch, records)
     if reason:
         notify(f"TensorRT engines can't apply {reason}, so this pass runs on PyTorch.")
         return None, False
@@ -2495,13 +2604,20 @@ def _note_torch_call(p: Pass, x, out, cond_or_uncond):
             p.dit_speed.note_side_call()
 
 
-def _check_transformer_options(p: Pass, transformer_options: dict, kind: str = "model"):
-    if any(v for g in ("patches", "patches_replace") for v in transformer_options.get(g, {}).values()) or any(
-        transformer_options.get(k) for k in _EXTRA_TRANSFORMER_OPTIONS
-    ):
+def _check_transformer_options(p: Pass, transformer_options: dict, kind: str = "model") -> tuple:
+    if p.skip_count > 0:
+        skipped = _skipped_blocks(p, transformer_options)
+        if skipped is not None:
+            return skipped
+    patches = transformer_options.get("patches")
+    pr = transformer_options.get("patches_replace")
+    has_patches = (isinstance(patches, dict) and any(patches.values())) or (bool(patches) and not isinstance(patches, dict))
+    has_pr = (isinstance(pr, dict) and any(pr.values())) or (bool(pr) and not isinstance(pr, dict))
+    if has_patches or has_pr or any(transformer_options.get(k) for k in _EXTRA_TRANSFORMER_OPTIONS):
         p.fall_back(f"TensorRT engines can't apply {kind} patches")
     if _is_nonempty_dm_wrappers(transformer_options.get("wrappers")):
         p.fall_back(f"TensorRT engines can't apply {kind} wrappers")
+    return ()
 
 
 def _run_torch_side_call(p: Pass, call, x, cond_or_uncond):
@@ -2531,8 +2647,8 @@ def _dispatch_forward(module, x, transformer_options, run_args, orig_call, check
     if p is not None and p.fallback is None and module is p.module:
         opts = transformer_options or {}
         try:
-            check_fn(p, opts)
-            return p.run(*run_args, opts.get("cond_or_uncond"), extra_conds=extra_conds)
+            skip_blocks = check_fn(p, opts) or ()
+            return p.run(*run_args, opts.get("cond_or_uncond"), extra_conds=extra_conds, skip_blocks=skip_blocks)
         except _CallTorch:
             res = _run_torch_side_call(p, orig_call, x, opts.get("cond_or_uncond"))
             if res is not None:
@@ -2547,7 +2663,7 @@ def _wrap_forward(original):
         def _check(p, opts):
             if control is not None:
                 p.fall_back("TensorRT engines can't apply ControlNet")
-            _check_transformer_options(p, opts, "UNet")
+            return _check_transformer_options(p, opts, "UNet")
 
         return _dispatch_forward(
             self, x, transformer_options, (x, timesteps, context, y),
@@ -2883,13 +2999,14 @@ def _wrap_cast_bias_weight(original):
     return cast_bias_weight
 
 
-def _wrap_calc_cond_uncond_batch(original):
+def _wrap_calc_cond_uncond_batch(original, *, allow_slg: bool = False):
     # Forge Neo reverses [COND, UNCOND] when 2*B splits by memory_required, starving unbatched CFG shortcuts.
     # Only reorder when Forge Neo would split into two calls anyway.
     def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options):
         p = _pass
         split_cond_first = False
         opts = model_options or {}
+        calc_fn = opts.get("sampler_calc_cond_batch_function")
         if (
             p is not None
             and p.fallback is None
@@ -2904,7 +3021,7 @@ def _wrap_calc_cond_uncond_batch(original):
             and isinstance(cond[0], dict)
             and isinstance(uncond[0], dict)
             and not opts.get("model_function_wrapper")
-            and not opts.get("sampler_calc_cond_batch_function")
+            and (calc_fn is None or (allow_slg and _is_slg_cond_batch(calc_fn)))
             and not any(
                 item.get(k) is not None
                 for item in (cond[0], uncond[0])
@@ -2962,6 +3079,15 @@ def install_hooks():
 
             if callable(getattr(neo_sf, "calc_cond_uncond_batch", None)):
                 _hook(neo_sf, "calc_cond_uncond_batch", _wrap_calc_cond_uncond_batch, rebind=True)
+            for slg_name in ("slg.py", "modules.processing_scripts.slg"):
+                slg_mod = sys.modules.get(slg_name)
+                cur = getattr(slg_mod, "_calc_cond_uncond_batch", None) if slg_mod is not None else None
+                if callable(cur) and not getattr(cur, "_trt_slg_cond_first", False):
+                    base = getattr(cur, "_trt_original", cur)
+                    wrapped = _wrap_calc_cond_uncond_batch(base, allow_slg=True)
+                    wrapped._trt_original = base
+                    wrapped._trt_slg_cond_first = True
+                    slg_mod._calc_cond_uncond_batch = wrapped
         except Exception as e:
             logger.debug(f"Couldn't hook Forge Neo's calc_cond_uncond_batch for COND-first split ordering: {e}")
     else:
@@ -3048,6 +3174,7 @@ def new_generation(p=None):
         refits.trim()
         strips.trim_pinned()
         compat.trim_pin_pool()
+        vae_run.prewarm()
     try:
         install_hooks()
     except Exception as e:

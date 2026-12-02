@@ -260,6 +260,7 @@ def moss_traceable_forward(
     context: torch.Tensor,
     rope_img: torch.Tensor,
     rope_txt: torch.Tensor,
+    skip: torch.Tensor = None,
     *,
     fp32_residual: bool = False,
     attn_fn=None,
@@ -286,8 +287,10 @@ def moss_traceable_forward(
     vid = module.video_embedder(x.reshape(b, c, -1).transpose(1, 2))
     x_res = torch.cat([vid.to(res_dtype), txt_res], dim=1)
     rope_all = _rope_pair(torch.cat([rope_img.reshape(1, -1, 1, rope_img.shape[-2], 2), rope_txt], dim=1))
-    for block in module.layers:
-        x_res = _moss_block(block, x_res, mod_f, rope_all, head_dim, compute_dtype, attn_fn=attn_fn)
+    for i, block in enumerate(module.layers):
+        out = _moss_block(block, x_res, mod_f, rope_all, head_dim, compute_dtype, attn_fn=attn_fn)
+        # skip[i]: Forge Neo's Skip Layer Guidance bypasses block i on uncond calls.
+        x_res = out if skip is None else torch.where(skip[i], x_res, out)
 
     hf = _modulated_rms_norm_fp32(x_res[:, : h * w], module.final_norm_video.weight, head_scale, head_shift, _norm_eps(module.final_norm_video, 1e-6), compute_dtype)
     return module.final_linear_video(hf).transpose(1, 2).reshape(b, module.latent_channels, h, w)
@@ -896,6 +899,13 @@ def _rope_cache_put(cache, key, val):
             cache.clear()
         cache[key] = val
     return val
+
+
+def no_skip(n: int, device, cache: dict = None) -> torch.Tensor:
+    key = ("no_skip", int(n), str(device))
+    if cache is not None and key in cache:
+        return cache[key]
+    return _rope_cache_put(cache, key, torch.zeros((int(n),), device=device, dtype=torch.bool))
 
 
 def _embed_nd_cs(pe_embedder, ids: torch.Tensor) -> torch.Tensor:

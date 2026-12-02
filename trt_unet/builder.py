@@ -278,13 +278,16 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
     if cache is not None:
         config.set_timing_cache(cache, ignore_mismatch=True)
 
-    present = {network.get_input(i).name for i in range(network.num_inputs)}  # SDXL's shallow UNet has no prompt input
-    for shapes in job["profiles"]:
-        profile = builder.create_optimization_profile()
-        for name, (lo, opt, hi) in shapes.items():
-            if name in present:
-                profile.set_shape(name, min=lo, opt=opt, max=hi)
-        config.add_optimization_profile(profile)
+    # SDXL's shallow UNet has no prompt input. Inputs without dynamic dims (e.g. MOSS-Image's "skip") take no profile shape.
+    inputs = [network.get_input(i) for i in range(network.num_inputs)]
+    dynamic = {t.name for t in inputs if any(d < 0 for d in t.shape)}
+    if dynamic:
+        for shapes in job["profiles"]:
+            profile = builder.create_optimization_profile()
+            for name, (lo, opt, hi) in shapes.items():
+                if name in dynamic:
+                    profile.set_shape(name, min=lo, opt=opt, max=hi)
+            config.add_optimization_profile(profile)
 
     try:
         plan = builder.build_serialized_network(network, config)
