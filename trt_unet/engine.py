@@ -477,10 +477,11 @@ class Engine:
             weight_set = set(self.weight_names)
             names_set = set(names)
             quant_bases = {quant.weight_name_of_scale(n) for n in self.weight_names if quant.is_weight_scale_weight(n)}
-            fast_map, gpu_buf_size, pin_size = {}, 0, 0
+            fast_map, gpu_buf_size, pin_size, use_dma = {}, 0, 0, False
             if can_pipe:
                 stage_dt = torch.float16 if any(dt == torch.float16 for _, dt in getattr(self, "_outputs", ())) else None
                 gpu_stage_sizes, pin_stage_sizes, dma_pin_sizes = [], [], []
+                conv4d_count = 0
                 for n in names:
                     if quant.is_any_scale_weight(n):
                         continue
@@ -500,6 +501,14 @@ class Engine:
                         base = source.base(n)
                         if isinstance(base, torch.Tensor) and not base.is_cuda:
                             nb = base.numel() * base.element_size()
+                            if base.ndim == 4 and nb >= (1 << 20):
+                                conv4d_count += 1
+                            if (1 << 20) <= nb <= compat._PIN_POOL_CAP:
+                                dma_pin_sizes.append(nb)
+                        elif isinstance(base, compat.FusedBase) and all(
+                            isinstance(p, torch.Tensor) and not p.is_cuda for p in base.parts
+                        ):
+                            nb = sum(p.numel() * p.element_size() for p in base.parts)
                             if (1 << 20) <= nb <= compat._PIN_POOL_CAP:
                                 dma_pin_sizes.append(nb)
                 if len(gpu_stage_sizes) >= 2:
@@ -508,7 +517,10 @@ class Engine:
                     if vram_cap >= (4 << 20):
                         gpu_buf_size = min(max_cap, max(gpu_stage_sizes), vram_cap)
                         pin_size = min(gpu_buf_size, max(pin_stage_sizes)) if pin_stage_sizes else 0
-                if len(dma_pin_sizes) >= 2:
+                # Conv2d UNets (SDXL/SD1.5) reformat 4D kernels on CPU in TensorRT, where single-pass HOST_async refit
+                # beats DEVICE refit; GEMM-dominated DiTs (Anima/MOSS/Flux) gain 1.4-1.6x from pinned-DMA DEVICE refit.
+                use_dma = DMA_REFIT and use_device and dev.type == "cuda" and conv4d_count < 4 and len(dma_pin_sizes) >= 2
+                if use_dma:
                     pin_size = max(pin_size, min(compat._PIN_POOL_CAP, max(dma_pin_sizes)))
 
             stager = compat.WeightStager(dev, gpu_buf_size, pin_size, dual_gpu=True)
@@ -777,8 +789,7 @@ class Engine:
                                         break
                                     gpu_items.append((name, proto, dt, None, None))
                                 elif (
-                                    DMA_REFIT
-                                    and use_device
+                                    use_dma
                                     and can_pipe
                                     and stager.pin_nb >= nb >= (1 << 20)
                                     and nb <= dma_budget

@@ -971,13 +971,18 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
                     step = lambda f, t, n=n, title=title, share=share: progress((n + share * f) / total, f"{title}: {t}")
                     shallow_step = lambda f, t, n=n, title=title: progress((n + 1 - SHALLOW_SHARE + SHALLOW_SHARE * f) / total, f"{title}, Speed Hacks part: {t}")
                 unet_shapes = [p.engine_shapes(arch, module) for _, p in group]
+                unet_opt = optimization_level
+                if unet_opt is None and not arch.is_dit and not os.environ.get("TRT_EXTENSION_OPT_LEVEL", "").strip():
+                    unet_opt = 2
+                unet_dist = True if not arch.is_dit and not os.environ.get("TRT_EXTENSION_DISTRIBUTIVE", "").strip() else None
                 job = {
                     "onnx": os.path.join(folder, "unet.onnx"),
                     "plan": os.path.join(folder, "engine.plan"),
                     "weights": sorted(shapes),
                     "profiles": unet_shapes,
                     "timing_cache": store.timing_cache_path(),
-                    "optimization_level": optimization_level,
+                    "optimization_level": unet_opt,
+                    "distributive": unet_dist,
                 }
                 if merged:
                     logger.info(f"Building the {what} for {len(group)} profiles: " + "; ".join(p.describe() for _, p in group))
@@ -1001,6 +1006,7 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
                             "weights": sorted(graphs["shallow"]),
                             "profiles": shallow_profiles,
                             "optimization_level": shallow_opt,
+                            "distributive": False,
                             "exact_fp32": True,
                         }
                         logger.info(f"Building the {what}'s Speed Hacks part.")
