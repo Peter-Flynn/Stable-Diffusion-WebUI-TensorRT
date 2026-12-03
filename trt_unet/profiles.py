@@ -57,7 +57,15 @@ class Profile:
         if arch is None:
             return self.validated(64)
         if getattr(arch, "is_dit", False):
-            return self.validated(arch.multiple, token_step=1, token_lowest=1)
+            from . import dit_specs
+
+            p = self.validated(arch.multiple, token_step=1, token_lowest=1)
+            spec = dit_specs.spec_for(getattr(arch, "kind", ""))
+            if spec is not None and spec.max_tokens > 0:
+                cap = spec.max_tokens
+                lo, opt, hi = (min(v, cap) for v in p.tokens)
+                p = Profile(p.width, p.height, p.batch, (min(lo, opt), opt, max(hi, opt)))
+            return p
         return self.validated(arch.multiple)
 
     @property
@@ -87,10 +95,12 @@ class Profile:
         batch = (lo, opt_mult * opt, 2 * hi)
         down = getattr(arch, "downscale", 8)
         ctx_extra = list(getattr(arch, "context_extra", ()))
+        tok_cap = (int(getattr(module, "txt_max_length", 0) or 0) or spec.max_tokens) if (spec is not None and spec.max_tokens > 0) else 0
+        toks = tuple(min(t, tok_cap) for t in self.tokens) if (is_dit and tok_cap > 0) else self.tokens
         shapes = {
             "sample": [list(arch.latent_shape(b, h // down, w // down)) for b, h, w in zip(batch, self.height, self.width)],
             "timesteps": [[b] for b in batch],
-            "encoder_hidden_states": [[b, t if is_dit else context_length(t), *ctx_extra, arch.context_dim] for b, t in zip(batch, self.tokens)],
+            "encoder_hidden_states": [[b, t if is_dit else context_length(t), *ctx_extra, arch.context_dim] for b, t in zip(batch, toks)],
         }
         if not is_dit:
             if arch.adm_channels:
@@ -102,16 +112,48 @@ class Profile:
         return shapes
 
 
-def fit(shapes: dict, batch: int, height: int, width: int, context, *, allow_context_repeat: bool = True):
+def fit(
+    shapes: dict,
+    batch: int,
+    height: int,
+    width: int,
+    context,
+    *,
+    allow_context_repeat: bool = True,
+    img_tokens: int = None,
+    ref_tokens: int = 0,
+):
     # A batch below the profile's minimum is padded by repeating it (the caller slices the output back). A context
     # shorter than the minimum is tiled k times when allow_context_repeat is True (safe for unpositioned cross-attn,
     # disabled for RoPE-positioned text tokens like MOSS-Image). When context is None (pre-call sizing / memory query),
     # skip context bounds and assume repeats=1.
     s_lo, s_opt, s_hi = shapes["sample"]
-    b_lo, h_lo, w_lo = s_lo[0], s_lo[-2], s_lo[-1]
-    b_opt, h_opt, w_opt = s_opt[0], s_opt[-2], s_opt[-1]
-    b_hi, h_hi, w_hi = s_hi[0], s_hi[-2], s_hi[-1]
-    if not (h_lo <= height <= h_hi and w_lo <= width <= w_hi and batch <= b_hi):
+    b_lo, b_opt, b_hi = s_lo[0], s_opt[0], s_hi[0]
+    if batch > b_hi:
+        return None
+    if len(s_lo) == 3:
+        n_lo, n_opt, n_hi = s_lo[1], s_opt[1], s_hi[1]
+        n = img_tokens if img_tokens is not None else height * width
+        if not (n_lo <= n <= n_hi):
+            return None
+        spatial_err = abs(math.log(n / n_opt))
+        spatial_spread = math.log(n_hi / n_lo)
+    else:
+        h_lo, w_lo = s_lo[-2], s_lo[-1]
+        h_opt, w_opt = s_opt[-2], s_opt[-1]
+        h_hi, w_hi = s_hi[-2], s_hi[-1]
+        if not (h_lo <= height <= h_hi and w_lo <= width <= w_hi):
+            return None
+        spatial_err = abs(math.log(height / h_opt)) + abs(math.log(width / w_opt))
+        spatial_spread = math.log(h_hi * w_hi / (h_lo * w_lo))
+    if "ref_tokens" in shapes:
+        nr = max(1, int(ref_tokens))
+        if not (shapes["ref_tokens"][0][1] <= nr <= shapes["ref_tokens"][2][1]):
+            return None
+    elif "ref_kv" in shapes:
+        if not (shapes["ref_kv"][0][3] <= int(ref_tokens) <= shapes["ref_kv"][2][3]):
+            return None
+    elif int(ref_tokens) > 0 and len(s_lo) >= 4:
         return None
     c_lo, c_hi = shapes["encoder_hidden_states"][0][1], shapes["encoder_hidden_states"][2][1]
     if context is None:
@@ -124,14 +166,38 @@ def fit(shapes: dict, batch: int, height: int, width: int, context, *, allow_con
         if not (c_lo <= context <= c_hi):
             return None
         repeats = 1
+    if "prefix_gather" in shapes and context is not None:
+        l_pref = context * repeats + int(ref_tokens)
+        if not (shapes["prefix_gather"][0][0] <= l_pref <= shapes["prefix_gather"][2][0]):
+            return None
     padded = max(batch, b_lo)
-    spread = math.log(h_hi * w_hi / (h_lo * w_lo)) + math.log(b_hi / b_lo) + math.log(c_hi / c_lo)
-    score = (padded / batch, repeats, abs(math.log(height / h_opt)) + abs(math.log(width / w_opt)), abs(math.log(padded / b_opt)), spread)
+    spread = spatial_spread + math.log(b_hi / b_lo) + math.log(c_hi / c_lo)
+    score = (padded / batch, repeats, spatial_err, abs(math.log(padded / b_opt)), spread)
     return score, padded, repeats
 
 
-def select(profile_shapes: list, batch: int, height: int, width: int, context, prefer=(), *, allow_context_repeat: bool = True):
-    fits = [(f, i) for i, s in enumerate(profile_shapes) if (f := fit(s, batch, height, width, context, allow_context_repeat=allow_context_repeat))]
+def select(
+    profile_shapes: list,
+    batch: int,
+    height: int,
+    width: int,
+    context,
+    prefer=(),
+    *,
+    allow_context_repeat: bool = True,
+    img_tokens: int = None,
+    ref_tokens: int = 0,
+):
+    fits = [
+        (f, i)
+        for i, s in enumerate(profile_shapes)
+        if (
+            f := fit(
+                s, batch, height, width, context,
+                allow_context_repeat=allow_context_repeat, img_tokens=img_tokens, ref_tokens=ref_tokens,
+            )
+        )
+    ]
     if not fits:
         return None
     best = min(fits)
@@ -144,9 +210,17 @@ def select(profile_shapes: list, batch: int, height: int, width: int, context, p
     return index, padded, repeats
 
 
-def covers_size(profile_shapes: list, height: int, width: int, batch: int = 1) -> bool:
+def covers_size(
+    profile_shapes: list,
+    height: int,
+    width: int,
+    batch: int = 1,
+    *,
+    img_tokens: int = None,
+    ref_tokens: int = 0,
+) -> bool:
     return any(
-        s["sample"][0][-2] <= height <= s["sample"][2][-2] and s["sample"][0][-1] <= width <= s["sample"][2][-1] and batch <= s["sample"][2][0]
+        fit(s, batch, height, width, None, img_tokens=img_tokens, ref_tokens=ref_tokens) is not None
         for s in profile_shapes
     )
 

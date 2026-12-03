@@ -573,6 +573,11 @@ def trim_pinned():
             release_pinned()
 
 
+def pinned_bytes() -> int:
+    t = _pinned["tensor"]
+    return int(t.numel() * t.element_size()) if t is not None else 0
+
+
 atexit.register(release_pinned)
 
 

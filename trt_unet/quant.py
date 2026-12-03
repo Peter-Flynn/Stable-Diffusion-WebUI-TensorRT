@@ -4,6 +4,7 @@
 from dataclasses import dataclass, field
 import functools
 import math
+import types
 
 import torch
 import torch.nn.functional as F
@@ -48,7 +49,10 @@ AUTO_HEADROOM = int(3.2 * 2**30)
 MIN_QUANT_DIM = 512
 
 # Role-based fallback activation scales (used only when live calibration is unavailable).
-_FP8_SMALL_PATTERNS = ("cross_attn.k_proj", "cross_attn.v_proj", "cross_attn.output_proj", "text_embedder.")
+_FP8_SMALL_PATTERNS = (
+    "cross_attn.k_proj", "cross_attn.v_proj", "cross_attn.output_proj", "text_embedder.",
+    "attn2.to_out.0",
+)
 _INT8_ROLE_FALLBACKS = (
     ("cross_attn.output_proj", 0.01),
     ("cross_attn.k_proj", 0.02),
@@ -189,6 +193,19 @@ def supported_precisions(sm: tuple = None) -> tuple:
         return (BF16, INT8, INT4, FP16)
     if sm >= (7, 5):  # Turing
         return (FP16, INT8, INT4)
+    return (FP16,)
+
+
+def supported_precisions_for(arch, sm: tuple = None) -> tuple:
+    sm = sm if sm is not None else gpu_sm()
+    if arch is None or getattr(arch, "is_dit", False):
+        return supported_precisions(sm)
+    if not getattr(arch, "supports_precision", False):
+        return (FP16,)
+    if sm >= (10, 0):
+        return (FP16, MXFP8, FP8) if _mxfp8_available() else (FP16, FP8)
+    if sm >= (8, 9):
+        return (FP16, FP8)
     return (FP16,)
 
 
@@ -362,15 +379,23 @@ def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
 
 
 def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, ckpt_info: CheckpointQuantInfo = None) -> str:
-    if not getattr(arch, "is_dit", False):
-        return FP16
     sm = sm if sm is not None else gpu_sm()
-    allowed = supported_precisions(sm)
+    allowed = supported_precisions_for(arch, sm)
     vram = gpu_vram() if total_vram is None else int(total_vram)
-    full_16 = BF16 if BF16 in allowed else FP16
     fits = lambda p: vram <= 0 or params <= 0 or estimated_weight_bytes(params, p) + AUTO_HEADROOM <= vram
-    # Match native NVFP4/MXFP8/FP8 checkpoints on supported GPUs when they fit; otherwise upcast cleanly.
     native = ckpt_info.native_precision if ckpt_info is not None else None
+    if not getattr(arch, "is_dit", False):
+        # UNets: lossless native pass-through for FP8/MXFP8 checkpoints; otherwise FP16 unless tight VRAM requires FP8.
+        if native in (MXFP8, FP8) and native in allowed and fits(native):
+            return native
+        if fits(FP16):
+            return FP16
+        for q8 in (MXFP8, FP8):
+            if q8 in allowed and fits(q8):
+                return q8
+        return FP16
+    full_16 = BF16 if BF16 in allowed else FP16
+    # Match native NVFP4/MXFP8/FP8 checkpoints on supported GPUs when they fit; otherwise upcast cleanly.
     if native in (FP4, MXFP8, FP8) and native in allowed and fits(native):
         return native
     if fits(full_16):
@@ -382,14 +407,14 @@ def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, 
 
 
 def resolve_precision(arch, patcher=None, requested: str = None, sm: tuple = None, total_vram: int = None) -> str:
-    if not getattr(arch, "is_dit", False):
+    if not getattr(arch, "supports_precision", False):
         return FP16
     sm = sm if sm is not None else gpu_sm()
-    allowed = supported_precisions(sm)
+    allowed = supported_precisions_for(arch, sm)
     if requested and requested != AUTO:
         if requested in allowed:
             return requested
-        common.logger.warning(f"Precision {requested!r} isn't supported on sm{sm[0]}{sm[1]}; selecting automatically.")
+        common.logger.warning(f"Precision {requested!r} isn't supported for {getattr(arch, 'name', 'this model')} on sm{sm[0]}{sm[1]}; selecting automatically.")
     module = getattr(getattr(patcher, "model", None), "diffusion_model", None) if patcher is not None else None
     ckpt_info = checkpoint_quant_info(patcher, arch=arch) if patcher is not None else None
     return auto_precision(arch, param_count(module), sm=sm, total_vram=total_vram, ckpt_info=ckpt_info)
@@ -430,6 +455,11 @@ def _eligible_weight(name: str, dims: list, precision: str, arch=None) -> bool:
     low = name.lower()
     if not prefixes or not name.startswith(prefixes) or "adaln" in low or "norm" in low:
         return False
+    if arch is not None and not getattr(arch, "is_dit", True):
+        if precision not in (FP8, MXFP8):
+            return False
+        if ".emb_layers." in name or not (".transformer_blocks." in name or ".proj_in." in name or ".proj_out." in name):
+            return False
     int8_skips = _arch_opt(arch, "int8_skip_substrings")
     if precision == INT8 and int8_skips and any(s in name for s in int8_skips):
         return False
@@ -969,6 +999,11 @@ class _CalibProxy:
         memo.append((x, ptr, shape, mx))
         return mx
 
+    _UNBOUND_MOD_METHODS = frozenset({
+        "parameters", "named_parameters", "buffers", "named_buffers", "modules", "named_modules",
+        "children", "named_children", "state_dict", "to", "type", "float", "half", "bfloat16", "cpu", "cuda",
+    })
+
     def __getattr__(self, attr: str):
         val = getattr(self._mod, attr)
         if isinstance(val, torch.nn.Module):
@@ -980,6 +1015,8 @@ class _CalibProxy:
                 if source.has(p_name):
                     return self._load(p_name, torch.float32, cast_plain=False)
             return val.to(dev) if val.device != dev else val
+        if isinstance(val, types.MethodType) and val.__self__ is self._mod and attr not in self._UNBOUND_MOD_METHODS:
+            return types.MethodType(val.__func__, self)
         return val
 
     def __getitem__(self, key):
@@ -1021,6 +1058,52 @@ class _CalibProxy:
                 return out
             w = self._load(w_name, dtype, use_staging=True)
             return F.linear(x.to(w.dtype), w, b)
+        if isinstance(mod, torch.nn.Conv2d) or (type(mod).__name__ == "Conv2d" and hasattr(mod, "weight") and hasattr(mod, "stride")):
+            x = args[0]
+            source, _, dtype, _, _, _, _ = self._ctx
+            w_name = f"{self._prefix}.weight"
+            b_name = f"{self._prefix}.bias"
+            w = self._load(w_name, dtype, use_staging=True)
+            b = self._load(b_name, dtype) if mod.bias is not None and source.has(b_name) else None
+            x_in = x.to(w.dtype)
+            if getattr(mod, "padding_mode", "zeros") != "zeros":
+                pad = mod.padding if isinstance(mod.padding, tuple) else (mod.padding, mod.padding)
+                x_in = F.pad(x_in, (pad[1], pad[1], pad[0], pad[0]), mode=mod.padding_mode)
+                return F.conv2d(x_in, w, b, mod.stride, (0, 0), mod.dilation, mod.groups)
+            return F.conv2d(x_in, w, b, mod.stride, mod.padding, mod.dilation, mod.groups)
+        if isinstance(mod, torch.nn.GroupNorm) or (type(mod).__name__ == "GroupNorm" and hasattr(mod, "num_groups")):
+            x = args[0]
+            source, _, dtype, _, _, _, _ = self._ctx
+            w_name, b_name = f"{self._prefix}.weight", f"{self._prefix}.bias"
+            affine = getattr(mod, "affine", True)
+            w = self._load(w_name, dtype) if affine and getattr(mod, "weight", None) is not None and source.has(w_name) else None
+            b = self._load(b_name, dtype) if affine and getattr(mod, "bias", None) is not None and source.has(b_name) else None
+            return F.group_norm(x.to(dtype), mod.num_groups, w, b, mod.eps)
+        if isinstance(mod, torch.nn.LayerNorm) or (type(mod).__name__ == "LayerNorm" and hasattr(mod, "normalized_shape")):
+            x = args[0]
+            source, _, dtype, _, _, _, _ = self._ctx
+            w_name, b_name = f"{self._prefix}.weight", f"{self._prefix}.bias"
+            affine = getattr(mod, "elementwise_affine", True)
+            w = self._load(w_name, dtype) if affine and getattr(mod, "weight", None) is not None and source.has(w_name) else None
+            b = self._load(b_name, dtype) if affine and getattr(mod, "bias", None) is not None and source.has(b_name) else None
+            return F.layer_norm(x.to(dtype), mod.normalized_shape, w, b, mod.eps)
+        if type(mod).__name__ == "TimestepEmbedSequential":
+            h = args[0]
+            emb = args[1] if len(args) > 1 else kwargs.get("emb")
+            ctx = args[2] if len(args) > 2 else kwargs.get("context")
+            opts = args[3] if len(args) > 3 else kwargs.get("transformer_options", {})
+            out_shape = args[4] if len(args) > 4 else kwargs.get("output_shape")
+            for child in self:
+                mro = {c.__name__ for c in type(child._mod).__mro__}
+                if "TimestepBlock" in mro:
+                    h = child(h, emb)
+                elif "SpatialTransformer" in mro:
+                    h = child(h, ctx, opts)
+                elif "Upsample" in mro and out_shape is not None:
+                    h = child(h, output_shape=out_shape)
+                else:
+                    h = child(h)
+            return h
         if isinstance(mod, torch.nn.Sequential):
             out = args[0]
             for child in self:
@@ -1075,14 +1158,15 @@ def _save_disk_calib(arch_id: str, key: str, amaxes: dict):
 
 def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
     """Measures per-Linear activation max(|x|) via one batched B=3 128x128 streaming pass (<150 MB VRAM)."""
-    from . import dit_specs
+    from . import dit_specs, speed
 
-    if arch is None or not getattr(arch, "is_dit", False) or source is None:
+    if arch is None or not getattr(arch, "supports_precision", False) or source is None:
         return {}
-    spec = dit_specs.spec_for(arch.kind)
-    if spec is None:
+    is_dit = bool(getattr(arch, "is_dit", False))
+    spec = dit_specs.spec_for(arch.kind) if is_dit else None
+    if is_dit and spec is None:
         return {}
-    dtype, fp32_res = compute_dtype(kind), uses_fp32_residual(kind)
+    dtype, fp32_res = compute_dtype(kind), (uses_fp32_residual(kind) if is_dit else False)
     patch_sig = source.all_patches_signature() if callable(getattr(source, "all_patches_signature", None)) else ()
     bv = getattr(source, "base_version", None)
     fp = bv[1] if isinstance(bv, tuple) and len(bv) >= 2 and isinstance(bv[1], str) else bv
@@ -1091,7 +1175,7 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
         if k == cache_key:
             _act_amax_cache.append(_act_amax_cache.pop(i))
             return val
-    disk_key = f"{fp}:{dtype}:{int(fp32_res)}" if (not patch_sig and isinstance(fp, str) and fp) else None
+    disk_key = f"{fp}:{dtype}:{int(fp32_res)}" + ("" if is_dit else ":u2") if (not patch_sig and isinstance(fp, str) and fp) else None
     if disk_key is not None:
         cached_disk = _load_disk_calib(arch.id, disk_key)
         if cached_disk:
@@ -1110,19 +1194,29 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
         gen = torch.Generator(device=dev).manual_seed(0)
         try:
             with torch.inference_mode():
-                t = torch.tensor(sigmas, device=dev, dtype=torch.float32)
-                h, w, seq, ctx_scale = spec.calib_shape
-                shape = arch.latent_shape(1, h, w, arch.in_channels)
-                x = torch.cat([torch.randn(shape, generator=gen, device=dev, dtype=dtype) * s for s in x_stds], dim=0)
-                ctx = torch.randn((len(sigmas), seq, *arch.context_extra, arch.context_dim), generator=gen, device=dev, dtype=dtype) * ctx_scale
-                feed = {"sample": x, "timesteps": t, "encoder_hidden_states": ctx}
-                if arch.adm_channels:
-                    feed["y"] = torch.randn((len(sigmas), arch.adm_channels), generator=gen, device=dev, dtype=dtype)
-                if arch.has_guidance:
-                    feed["guidance"] = torch.full((len(sigmas),), 3.5, device=dev, dtype=torch.float32)
-                spec.runtime_extra_feed(arch, dm, feed, h, w, None, dev)
-                ordered = [feed[n] for n in spec.input_names(arch)]
-                spec.trace_forward(proxy, *ordered, fp32_residual=fp32_res)
+                if is_dit:
+                    t = torch.tensor(sigmas, device=dev, dtype=torch.float32)
+                    h, w, seq, ctx_scale = spec.calib_shape
+                    shape = arch.latent_shape(1, h, w, arch.in_channels)
+                    x = torch.cat([torch.randn(shape, generator=gen, device=dev, dtype=dtype) * s for s in x_stds], dim=0)
+                    ctx = torch.randn((len(sigmas), seq, *arch.context_extra, arch.context_dim), generator=gen, device=dev, dtype=dtype) * ctx_scale
+                    feed = {"sample": x, "timesteps": t, "encoder_hidden_states": ctx}
+                    if arch.adm_channels:
+                        feed["y"] = torch.randn((len(sigmas), arch.adm_channels), generator=gen, device=dev, dtype=dtype)
+                    if arch.has_guidance:
+                        feed["guidance"] = torch.full((len(sigmas),), 3.5, device=dev, dtype=torch.float32)
+                    spec.runtime_extra_feed(arch, dm, feed, h, w, None, dev)
+                    ordered = [feed[n] for n in spec.input_names(arch)]
+                    spec.trace_forward(proxy, *ordered, fp32_residual=fp32_res)
+                else:
+                    t = torch.tensor((950.0, 500.0, 80.0), device=dev, dtype=torch.float32)
+                    side = 16
+                    x = torch.cat([torch.randn((1, arch.in_channels, side, side), generator=gen, device=dev, dtype=dtype) * s for s in x_stds], dim=0)
+                    # CLIP-L / OpenCLIP-G embeddings have std ~3 and BOS massive activations (~850); 30.0 * 48x headroom = 1440 avoids clipping.
+                    ctx = torch.randn((3, 77, arch.context_dim), generator=gen, device=dev, dtype=dtype) * 3.0
+                    ctx[:, 0, 0] = 30.0
+                    y = torch.randn((3, arch.adm_channels), generator=gen, device=dev, dtype=dtype) if arch.adm_channels else None
+                    speed.full_forward(proxy, x, t, ctx, y)
                 keys = list(stats)
                 vals = torch.stack([stats[k] for k in keys]).cpu().tolist() if keys else []
         except Exception as e:

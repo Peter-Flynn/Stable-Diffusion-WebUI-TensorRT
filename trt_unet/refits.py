@@ -739,6 +739,26 @@ def resident() -> int:
     return sum(m.resident() for m in blobs)
 
 
+def snapshot() -> dict:
+    with _lock:
+        items = [(k, entry.label, entry.nbytes, list(entry.blobs.values())) for k, entry in _kept.items()]
+        pending = len(_pending_fills)
+    entries = []
+    logical_total = resident_total = 0
+    for k, lbl, nb, blobs in items:
+        res = sum(m.resident() for m in blobs)
+        logical_total += nb
+        resident_total += res
+        entries.append({"key": k, "label": lbl, "logical_bytes": nb, "resident_bytes": res})
+    return {
+        "count": len(entries),
+        "logical_bytes": logical_total,
+        "resident_bytes": resident_total,
+        "pending_fills": pending,
+        "entries": entries,
+    }
+
+
 def used(key: str):
     global _count
     with _lock:

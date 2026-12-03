@@ -242,6 +242,8 @@ def timestep_embedding(timesteps, dim, repeat_only: bool = False):
 
 
 def forward_block(module, h, emb, context, options, output_shape=None):
+    if not isinstance(module, torch.nn.Module):
+        return module(h, emb, context, options, output_shape)
     fn = _import_attr(("ldm_patched.ldm.modules.diffusionmodules.openaimodel", "forward_timestep_embed"), default=None)
     return fn(module, h, emb, context, options, output_shape) if fn is not None else module(h, emb, context, options, output_shape)
 
@@ -579,6 +581,35 @@ def has_scheduled_lora(patcher=None) -> bool:
     return bool(scheduled_lora_matches(patcher))
 
 
+def scheduled_lora_cost(patcher) -> tuple:
+    """Returns (n_patched_tensors, total_patched_bytes) touched by scheduled LoRAs on diffusion_model."""
+    matches = scheduled_lora_matches(patcher)
+    if not matches:
+        return 0, 0
+    dm = getattr(getattr(patcher, "model", None), "diffusion_model", None)
+    params = module_params(dm) if dm is not None else {}
+    backup = getattr(patcher, "backup", None) or {}
+    plen = len("diffusion_model.")
+    n_tensors = total_bytes = 0
+    for k, ws in (getattr(patcher, "weight_wrapper_patches", None) or {}).items():
+        if not k.startswith("diffusion_model.") or not ws:
+            continue
+        if not any(is_online_lora_patch(w) and getattr(w, "name", None) in matches for w in ws):
+            continue
+        bn = k[plen:]
+        b_entry = backup.get(k)
+        src = getattr(b_entry, "weight", b_entry) if b_entry is not None else params.get(bn)
+        n_tensors += 1
+        if src is not None:
+            shape = logical_shape(src)
+            n_el = 1
+            for d in shape:
+                n_el *= int(d)
+            esize = int(src.element_size()) if type(src) in (torch.Tensor, torch.nn.Parameter) else 2
+            total_bytes += n_el * max(1, esize)
+    return n_tensors, total_bytes
+
+
 _FP8_E4M3 = getattr(torch, "float8_e4m3fn", None)
 _FP8_E5M2 = getattr(torch, "float8_e5m2", None)
 _E8M0 = getattr(torch, "float8_e8m0fnu", None)
@@ -838,6 +869,11 @@ def trim_pin_pool(force: bool = False):
         if force or _PIN_POOL_IDLE >= 2:
             _PIN_POOL.clear()
             _PIN_POOL_IDLE = 0
+
+
+def pin_pool_bytes() -> int:
+    with _pin_lock():
+        return int(sum(s.numel() * s.element_size() for s in _PIN_POOL))
 
 
 class WeightStager:

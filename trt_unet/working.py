@@ -130,7 +130,8 @@ def _disk_key(arch, dt=None, fp32_residual: bool = False):
             spec = dit_specs.spec_for(arch.kind)
             sk = int(bool(spec is not None and spec.skip_blocks))
             return f"{arch.id}|{dt}|{int(bool(fp32_residual))}|g{store.DIT_GRAPH_VERSION}|s{sk}|{host}|torch {torch.__version__}"
-        return f"{arch.id}|g{store.GRAPH_VERSION}|{host}|torch {torch.__version__}"
+        dt_part = f"|{dt}" if dt is not None and dt != torch.float16 else ""
+        return f"{arch.id}{dt_part}|g{store.GRAPH_VERSION}|{host}|torch {torch.__version__}"
     except Exception:
         return None
 
@@ -188,10 +189,10 @@ def per_pixel(arch, patcher, precision: str = None) -> float:
     from . import quant
 
     is_dit = bool(getattr(arch, "is_dit", False))
-    prec = (precision or quant.BF16) if is_dit else None
-    dt = quant.compute_dtype(prec) if is_dit else None
+    prec = (precision or quant.BF16) if is_dit else (precision or quant.FP16)
+    dt = quant.compute_dtype(prec)
     fp32_res = quant.uses_fp32_residual(prec) if is_dit else False
-    key = (arch.id, str(dt), fp32_res) if is_dit else arch.id
+    key = (arch.id, str(dt), fp32_res) if is_dit else (arch.id if dt == torch.float16 else (arch.id, str(dt)))
     with _lock:
         if key not in _figures:
             from .arch import unet_config
@@ -206,7 +207,7 @@ def per_pixel(arch, patcher, precision: str = None) -> float:
                 if is_dit:
                     fig = measure_dit(arch, unet_config(patcher), dtype=dt, fp32_residual=fp32_res)
                 else:
-                    fig = measure(unet_config(patcher), arch.in_channels, arch.context_dim, arch.adm_channels)
+                    fig = measure(unet_config(patcher), arch.in_channels, arch.context_dim, arch.adm_channels, dtype=dt)
                 if not _valid_figure(fig):
                     raise ValueError(f"Invalid working VRAM measurement: {fig!r}")
                 _figures[key] = float(fig)

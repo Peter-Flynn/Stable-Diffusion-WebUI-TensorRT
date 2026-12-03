@@ -19,8 +19,8 @@ from .profiles import Profile
 PER_PROFILE, MERGED = "per_profile", "merged"
 SHALLOW = ".shallow.plan"
 MODES = (PER_PROFILE, MERGED)
-GRAPH_VERSION = 4  # 3: decomposed FP32 GroupNorm; 4: horizontal sibling Linear fusion (QKV/KV)
-DIT_GRAPH_VERSION = 3  # 2: FP32-fused Q/K RMSNorm->RoPE; 3: horizontal sibling Linear fusion + hoisted RoPE/modulation
+GRAPH_VERSION = 4  # 3: FP32 GroupNorm; 4: horizontal Linear fusion (Q/K/V and sibling projections)
+DIT_GRAPH_VERSION = 4  # 2: FP32-fused Q/K RMSNorm->RoPE; 3: sibling fusion; 4: single-engine DiT Edit Mode
 
 
 def root() -> str:
@@ -33,6 +33,26 @@ def root() -> str:
 
 def timing_cache_path() -> str:
     return os.path.join(root(), f"timing-{common.gpu_tag()}-{common.trt_tag()}.cache")
+
+
+def timing_cache_bytes() -> int:
+    try:
+        return os.path.getsize(timing_cache_path())
+    except OSError:
+        return 0
+
+
+def clear_timing_cache() -> int:
+    freed = 0
+    base = timing_cache_path()
+    for path in (base, base + ".tmp"):
+        try:
+            sz = os.path.getsize(path)
+            os.remove(path)
+            freed += sz
+        except OSError:
+            pass
+    return freed
 
 
 def work_dir(arch: Arch) -> str:
@@ -110,16 +130,18 @@ def set_precision(arch_id: str, precision: str):
 
 
 def active_precision(arch: Arch, patcher=None, requested: str = None) -> str:
-    if arch is None or not arch.is_dit:
+    if arch is None:
         return quant.FP16
+    if not arch.supports_precision:
+        return quant.BF16 if arch.is_dit else quant.FP16
     req = requested if requested is not None else saved_precision(arch.id)
     return quant.resolve_precision(arch, patcher, requested=req)
 
 
-def resolve_runtime_engines(arch: Arch, patcher=None, *, sm: tuple = None, total_vram: int = None) -> tuple:
+def resolve_runtime_engines(arch: Arch, patcher=None, *, sm: tuple = None, total_vram: int = None, precision_override: str = None) -> tuple:
     # Shared by runtime and UI banner so both always resolve the exact same effective precision.
-    saved = saved_precision(arch.id)
-    supported = quant.supported_precisions(sm)
+    saved = precision_override if precision_override in quant.ALL_PRECISIONS else saved_precision(arch.id)
+    supported = quant.supported_precisions_for(arch, sm)
     effective_saved = saved if (saved == quant.AUTO or saved in supported) else quant.AUTO
     target = quant.resolve_precision(arch, patcher, requested=effective_saved, sm=sm, total_vram=total_vram)
     by_prec = {}
@@ -181,7 +203,7 @@ class Record:
     @property
     def engine_key(self) -> str:
         base = merged_key(self.profiles) if self.merged else profile_key(self.profiles[0])
-        return f"{self.precision}-{base}" if self.arch.is_dit else base
+        return f"{self.precision}-{base}" if self.arch.supports_precision else base
 
     @property
     def shallow_plan(self):
@@ -226,7 +248,7 @@ class Record:
     @property
     def label(self) -> str:
         n = len(self.indexes)
-        prec = f" [{quant.LABELS.get(self.precision, self.precision)}]" if self.arch.is_dit else ""
+        prec = f" [{quant.LABELS.get(self.precision, self.precision)}]" if self.arch.supports_precision else ""
         return (
             f"merged engine ({n} profile{'' if n == 1 else 's'}){prec}"
             if self.merged
@@ -247,12 +269,20 @@ class Record:
     @property
     def group(self) -> tuple:
         base = (self.meta["arch"]["id"], self.meta["gpu"], common.trt_tag(self.meta["trt"]))
-        return (*base, self.precision) if self.arch.is_dit else base
+        return (*base, self.precision) if self.arch.supports_precision else base
 
     @property
     def loadable(self) -> bool:
         try:
-            return self.meta["gpu"] == common.gpu_tag() and common.trt_tag(self.meta["trt"]) == common.trt_tag()
+            if self.meta["gpu"] != common.gpu_tag() or common.trt_tag(self.meta["trt"]) != common.trt_tag():
+                return False
+            if self.arch.is_dit:
+                from . import dit_specs
+
+                spec = dit_specs.spec_for(self.arch.kind)
+                if spec is not None and spec.edit_mode == "flat_tokens" and any(len(s["sample"][0]) != 3 for s in self.profile_shapes):
+                    return False
+            return True
         except Exception:
             return False
 
@@ -269,26 +299,46 @@ def _safe_tag(s) -> bool:
     return common.plain_name(s) and not any(c in s for c in "*?[")
 
 
-def _valid_shapes(shapes, arch: Arch = None) -> bool:
+def _valid_shapes(shapes, arch: Arch = None, *, graph_version=None) -> bool:
     if not isinstance(shapes, dict):
         return False
     from . import dit_specs
 
     spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
     ctx_ndim = spec.context_ndim if spec is not None else 3
-    checks = [("sample", arch.latent_ndim if arch is not None else 4), ("encoder_hidden_states", ctx_ndim)]
-    extra_ranks = spec.extra_input_ranks if spec is not None else {"y": 2, "rope": 6, "rope_img": 6, "rope_txt": 5}
+    legacy_flat = (
+        spec is not None
+        and spec.edit_mode == "flat_tokens"
+        and graph_version is not None
+        and common.is_int(graph_version)
+        and int(graph_version) < DIT_GRAPH_VERSION
+    )
+    if legacy_flat:
+        sample_dims = (3, arch.latent_ndim)
+    elif spec is not None and spec.edit_mode == "flat_tokens":
+        sample_dims = 3
+    else:
+        sample_dims = arch.latent_ndim if arch is not None else 4
+    checks = [("sample", sample_dims), ("encoder_hidden_states", ctx_ndim)]
+    extra_ranks = spec.extra_input_ranks if spec is not None else {"y": 2, "rope": (5, 6), "rope_img": (5, 6), "rope_txt": 5}
     for opt_name, opt_dims in extra_ranks.items():
         if opt_name in shapes:
+            if legacy_flat and opt_name == "rope_img":
+                opt_dims = (5, 6)
             checks.append((opt_name, opt_dims))
     for name, dims in checks:
         bounds = shapes.get(name)
         if not isinstance(bounds, list) or len(bounds) != 3:
             return False
-        if any(not isinstance(s, list) or len(s) != dims or any(not common.is_int(v, 1) for v in s) for s in bounds):
+        allowed_dims = dims if isinstance(dims, tuple) else (dims,)
+        if any(not isinstance(s, list) or len(s) not in allowed_dims for s in bounds):
             return False
-        if not all(lo <= opt <= hi for lo, opt, hi in zip(*bounds)):
+        if len({len(s) for s in bounds}) != 1:
             return False
+        for dim_i, (lo, opt, hi) in enumerate(zip(*bounds)):
+            min_v = 0 if (name == "ref_kv" and dim_i == 3) else 1
+            if not (common.is_int(lo, min_v) and common.is_int(opt, min_v) and common.is_int(hi, min_v) and lo <= opt <= hi):
+                return False
     return True
 
 
@@ -321,7 +371,7 @@ def _read(meta_path: str):
         profs, shapes, indexes = record.profiles, record.profile_shapes, record.indexes
         if not isinstance(shapes, list) or not profs or len(indexes) != len(profs) or len(shapes) != len(profs):
             raise ValueError("mismatched profiles, indexes, or shapes")
-        if not all(_valid_shapes(s, arch) for s in shapes):
+        if not all(_valid_shapes(s, arch, graph_version=record.meta.get("graph", 0)) for s in shapes):
             raise ValueError("invalid profile shapes")
         if record.speed_hacks is not None:
             if record.shallow_plan is None:
@@ -390,15 +440,26 @@ def keep_only(arch_id: str, profiles: list, mode_: str, *, precision: str = None
             continue
         base = path[: -len(".plan")]
         key = base[len(prefix) + 1 :]
-        if key in wanted:
-            record = _read(base + ".json")
+        record = _read(base + ".json")
+        keep_legacy = (
+            record is not None
+            and record.engine_key in wanted
+            and record.engine_key != key
+            and not os.path.isfile(f"{prefix}-{record.engine_key}.plan")
+        )
+        if key in wanted or keep_legacy:
             if record is not None:
                 indexes = [position[profile_key(p)] for p in record.profiles]
                 if indexes != record.indexes:
                     common.write_json(base + ".json", record.renumbered(indexes))
             continue
         if prec_prefix is not None and keep_others and not key.startswith(prec_prefix):
-            continue
+            other_prec = (
+                (record is not None and record.precision != precision)
+                or (record is None and any(key.startswith(f"{p}-") for p in quant.EXPLICIT_PRECISIONS if p != precision))
+            )
+            if other_prec:
+                continue
         _remove_engine(base)
         deleted += 1
     return deleted

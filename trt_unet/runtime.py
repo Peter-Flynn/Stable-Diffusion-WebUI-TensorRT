@@ -7,10 +7,13 @@
 # in VRAM at all; if not, the pass runs on PyTorch. During a pass the PyTorch UNet stays patched but unloaded, in RAM.
 import collections
 import contextlib
+import copy
 import dis
+import gc
 import inspect
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -22,7 +25,7 @@ import torch
 from modules import sd_unet
 
 from . import arch as arch_mod
-from . import common, compat, dit_specs, dit_speed, fresh, gpu, profiles, quant, refits, speed, store, strips, working
+from . import common, compat, dit, dit_specs, dit_speed, fresh, gpu, profiles, quant, refits, speed, store, strips, working
 from . import vae_run
 from .common import inference_mode, logger, notify
 from .weights import EffectiveWeights
@@ -87,19 +90,24 @@ def _took_key(model, x, unet_batch: int = None) -> tuple:
     shape = x.shape if hasattr(x, "shape") else x
     b, _, h, w = arch.spatial(shape)
     h, w = _padded_hw(arch, h, w)
-    found = _call_shapes(model, shape, unet_batch=unet_batch)
+    refs = _get_edit_context()[0] if arch.is_dit else ()
+    found = _call_shapes(model, shape, unet_batch=unet_batch, refs=refs)
     batch = found[1]["sample"][0] if found is not None else (unet_batch if unet_batch is not None else 2 * b)
+    if refs:
+        return (batch, h, w, sum(int(r.shape[-2]) * int(r.shape[-1]) for r in refs))
     return (batch, h, w)
 
 
 def _call_bytes_for(arch, patcher, batch: int, h: int, w: int, precision=None) -> int:
-    kw = {"precision": precision} if (arch.is_dit and precision is not None) else {}
+    kw = {"precision": precision} if (precision is not None and (arch.is_dit or (arch.supports_precision and precision != quant.FP16))) else {}
     return working.call_bytes(arch, patcher, batch, w * arch.downscale, h * arch.downscale, **kw)
 
 
 def _call_vram(model, patcher, x, unet_batch: int = None, *, with_took: bool = True) -> int:
     key = _took_key(model, x, unet_batch=unet_batch)
-    cb = _call_bytes_for(model.record.arch, patcher, *key, model.record.precision)
+    cb = _call_bytes_for(model.record.arch, patcher, *key[:3], model.record.precision)
+    if len(key) > 3 and key[1] * key[2] > 0:
+        cb = int(cb * (key[1] * key[2] + key[3]) / (key[1] * key[2]))
     return max(cb, model.took.get(key, 0)) if with_took else cb
 
 
@@ -217,7 +225,7 @@ class TrtModel:
         return self.current_loaded_device()
 
     def model_dtype(self):
-        return quant.compute_dtype(self.record.precision) if self.record.arch.is_dit else torch.float16
+        return quant.compute_dtype(self.record.precision) if self.record.arch.supports_precision else torch.float16
 
     def model_patches_to(self, *args):
         pass
@@ -448,7 +456,7 @@ class TrtModel:
         except Exception:
             return False
 
-    def load_shallow(self):
+    def load_shallow(self, *, keep_act_scales: bool = False):
         if not self.loaded or self.shallow is None or self.shallow.loaded:
             return
         kept = self._kept()
@@ -459,7 +467,7 @@ class TrtModel:
         try:
             with gpu.loading(self.owner) as load:
                 self._load("shallow", self.shallow, kept)
-                self.sync(quiet=True, drop_shallow=False)
+                self.sync(quiet=True, drop_shallow=False, keep_act_scales=keep_act_scales)
         except Exception:
             self._drop_shallow(grew=load.get("grew", 0))
             raise
@@ -600,7 +608,7 @@ def end_pass():
         p.end()
 
 
-def release_all():
+def release_all(clear_ram_cache: bool = True):
     end_pass()
     for model in list(_models.values()):
         _unload(model, keep=False)
@@ -610,8 +618,62 @@ def release_all():
     _last_used.clear()
     _use_order.clear()
     vae_run.release_all()
-    refits.clear()
+    if clear_ram_cache:
+        refits.clear()
+    gpu.promote_pool(flush=True)
+    compat.trim_pin_pool(force=True)
+    gc.collect()
     common.mm().soft_empty_cache(force=True)
+
+
+def memory_snapshot() -> dict:
+    unet_engines = []
+    for m in list(_models.values()):
+        if not m.loaded:
+            continue
+        rec = m.record
+        unet_engines.append({
+            "label": m.name,
+            "arch_id": rec.arch.id,
+            "precision": rec.precision,
+            "bytes": int(m.loaded_size()),
+            "arena_bytes": int(_arena_bytes(m)),
+        })
+    vae_engines = []
+    vae_vram = 0
+    vae_arena = 0
+    for item in vae_run.loaded_summary():
+        v_bytes = int(item.get("vram_bytes") or 0)
+        a_bytes = int(item.get("arena_bytes") or 0)
+        vae_vram += v_bytes
+        vae_arena += a_bytes
+        prec = item.get("precision") or ""
+        lbl = f"VAE ({prec})" if prec else "VAE"
+        vae_engines.append({
+            "label": lbl,
+            "arch_id": item.get("arch_id", ""),
+            "precision": prec,
+            "bytes": v_bytes,
+            "arena_bytes": a_bytes,
+            "decoder_parts": list(item.get("decoder_parts") or ()),
+            "encoder_parts": list(item.get("encoder_parts") or ()),
+        })
+    unet_vram = sum(e["bytes"] for e in unet_engines)
+    unet_arena = sum(int(mem.numel()) for a in list(_unet_arenas.values()) if (mem := a.memory) is not None)
+    vram_free = vram_total = 0
+    with contextlib.suppress(Exception):
+        if torch.cuda.is_available():
+            vram_free, vram_total = (int(v) for v in torch.cuda.mem_get_info(common.device()))
+    return {
+        "unet_engines": unet_engines,
+        "vae_engines": vae_engines,
+        "vram_engines_bytes": unet_vram + vae_vram,
+        "vram_arena_bytes": unet_arena + vae_arena,
+        "vram_free_bytes": vram_free,
+        "vram_total_bytes": vram_total,
+        "ram_cache": refits.snapshot(),
+        "pinned_host_bytes": int(strips.pinned_bytes() + compat.pin_pool_bytes()),
+    }
 
 
 def model_for(record: store.Record) -> TrtModel:
@@ -639,6 +701,154 @@ def setting() -> str:
 FULL_START, FULL_END, QUALITY = "trt_speed_hacks_full_start", "trt_speed_hacks_full_end", "trt_speed_hacks_quality"
 # Their names in infotext: written for a generation that ran Speed Hacks, and read back by reForge's paste as overrides
 INFOTEXT = {FULL_START: "Speed Hacks full start", FULL_END: "Speed Hacks full end", QUALITY: "Speed Hacks quality"}
+TRT_INFOTEXT_KEYS = (
+    "TensorRT",
+    "TensorRT precision",
+    "TensorRT VAE",
+    "TensorRT fallback",
+    INFOTEXT[FULL_START],
+    INFOTEXT[FULL_END],
+    INFOTEXT[QUALITY],
+)
+
+_diag_lock = threading.Lock()
+_gen_counter = 0
+_pass_index = 0
+_last_run = {"generation_id": 0, "passes": [], "vae": {}}
+
+
+def _sanitize_infotext(text: str) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r'[,:"\r\n]+', " ", str(text))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:120]
+
+
+def _precision_override():
+    proc = _generation() if _generation is not None else None
+    if proc is None:
+        return None
+    ov = getattr(proc, "_trt_precision_override", None)
+    return ov if ov in quant.ALL_PRECISIONS else None
+
+
+def _pass_label(index: int) -> str:
+    proc = _generation() if _generation is not None else None
+    if proc is not None and getattr(proc, "is_hr_pass", False):
+        return "Hires. fix"
+    if index <= 0:
+        return "Base"
+    return "Refiner" if index == 1 else f"Pass {index + 1}"
+
+
+def _reset_diagnostics():
+    global _gen_counter, _pass_index, _last_run
+    with _diag_lock:
+        _gen_counter += 1
+        _pass_index = 0
+        _last_run = {"generation_id": _gen_counter, "passes": [], "vae": {}}
+
+
+def _new_pass_diag(arch, x, *, backend: str = "tensorrt", engine: str = "", precision: str = "", speed_hacks: str = "off", fallback_stage: str = "", fallback_category: str = "", fallback_reason: str = "") -> dict:
+    global _pass_index
+    res = ""
+    batch = 1
+    if x is not None and hasattr(x, "shape"):
+        try:
+            if arch is not None:
+                b, _, h, w = arch.spatial(x.shape)
+                ds = arch.downscale
+                batch = int(b)
+                res = f"{w * ds}x{h * ds}"
+            elif len(x.shape) >= 4:
+                batch = int(x.shape[0])
+                res = f"{int(x.shape[-1]) * 8}x{int(x.shape[-2]) * 8}"
+        except Exception:
+            pass
+    with _diag_lock:
+        name = _pass_label(_pass_index)
+        _pass_index += 1
+        entry = {
+            "pass_name": name,
+            "arch": arch.name if arch is not None else "",
+            "resolution": res,
+            "batch": batch,
+            "backend": backend,
+            "engine": engine,
+            "precision": precision,
+            "speed_hacks": speed_hacks,
+            "calls_trt": 0,
+            "calls_torch": 0,
+            "fallback_stage": fallback_stage,
+            "fallback_category": fallback_category,
+            "fallback_reason": fallback_reason,
+        }
+        _last_run["passes"].append(entry)
+    return entry
+
+
+def _update_pass_diag(entry: dict, **fields):
+    if entry is None:
+        return
+    with _diag_lock:
+        entry.update(fields)
+
+
+def _write_infotext_pass(*, mode: str = None, precision: str = None, fallback: str = None):
+    if _generation_thread is None or threading.get_ident() != _generation_thread:
+        return
+    proc = _generation() if _generation is not None else None
+    params = getattr(proc, "extra_generation_params", None) if proc is not None else None
+    if not isinstance(params, dict):
+        return
+    if mode is not None:
+        cur = params.get("TensorRT")
+        # Preserve Speed Hacks / Automatic once any pass ran on TRT instead of overwriting with PyTorch fallback.
+        if not (mode == "PyTorch fallback" and cur in (AUTOMATIC, SPEED_HACKS)):
+            params["TensorRT"] = _sanitize_infotext(mode)
+    if precision:
+        params["TensorRT precision"] = _sanitize_infotext(quant.LABELS.get(precision, precision))
+    if fallback:
+        params["TensorRT fallback"] = _sanitize_infotext(fallback)
+
+
+def record_vae_event(
+    op: str,
+    mode: str,
+    *,
+    precision: str = None,
+    evicted_unet: bool = False,
+    seconds: float = None,
+    reason: str = None,
+    size: str = None,
+):
+    if _generation_thread is None or threading.get_ident() != _generation_thread:
+        return
+    entry = {
+        "mode": str(mode),
+        "precision": str(precision or ""),
+        "evicted_unet": bool(evicted_unet),
+        "seconds": round(float(seconds), 3) if seconds is not None else None,
+        "fallback_reason": str(reason or ""),
+        "size": str(size or ""),
+    }
+    with _diag_lock:
+        _last_run["vae"][str(op)] = entry
+    proc = _generation() if _generation is not None else None
+    params = getattr(proc, "extra_generation_params", None) if proc is not None else None
+    if isinstance(params, dict) and (op == "decode" or "TensorRT VAE" not in params):
+        if mode in ("whole", "strips"):
+            prec = _sanitize_infotext(precision or "")
+            params["TensorRT VAE"] = f"{mode} ({prec})" if prec else str(mode)
+        else:
+            why = _sanitize_infotext(reason or "")
+            params["TensorRT VAE"] = f"PyTorch ({why})" if why else "PyTorch"
+
+
+def last_run_snapshot() -> dict:
+    with _diag_lock:
+        return copy.deepcopy(_last_run)
 
 
 def speed_settings() -> tuple:
@@ -807,26 +1017,108 @@ def _skipped_blocks(p: "Pass", transformer_options: dict):
     return tuple(sorted(set(skipped)))
 
 
-def _unsupported(patcher, arch=None, records=()) -> str:
+def _get_edit_context() -> tuple:
+    if not compat.is_neo():
+        return (), None, None
+    try:
+        from backend.args import dynamic_args
+
+        refs = list(getattr(dynamic_args, "ref_latents", None) or ())
+        slots = list(getattr(dynamic_args, "image_slots", None) or ()) or None
+        moss_method = getattr(dynamic_args, "moss_reference_method", None)
+        return refs, slots, moss_method
+    except Exception:
+        return (), None, None
+
+
+def _edit_dims_for(arch, h: int, w: int, refs=()) -> dict:
+    if arch is None or not arch.is_dit:
+        return {}
+    return dit_specs.edit_dims(dit_specs.spec_for(arch.kind), h, w, refs)
+
+
+def _edit_supported(arch, records, refs, moss_method=None) -> tuple:
+    if not refs:
+        return True, ""
+    spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
+    if spec is None or not spec.edit_mode:
+        return False, "reference images (Edit mode)"
+    if spec.edit_mode == "ref_kv" and moss_method in ("index", "index_timestep_zero", None):
+        return False, f"MOSS non-isolated reference mode ({moss_method!r})"
+    for r in refs:
+        if not isinstance(r, torch.Tensor) or r.ndim not in (4, 5) or r.shape[1] != arch.in_channels:
+            return False, "incompatible reference latents"
+    if not records:
+        return False, "reference images (Edit mode)"
+    all_shapes = [s for r in records for s in r.profile_shapes]
+    if spec.edit_mode == "flat_tokens":
+        has_edit = bool(all_shapes) and all(len(s["sample"][0]) == 3 for s in all_shapes)
+    elif spec.edit_mode == "prefix_gather":
+        has_edit = bool(all_shapes) and all("ref_tokens" in s and "prefix_gather" in s and "prefix_mask" in s for s in all_shapes)
+    elif spec.edit_mode == "ref_kv":
+        has_edit = bool(all_shapes) and all("ref_kv" in s for s in all_shapes)
+    else:
+        has_edit = False
+    if not has_edit:
+        return False, "reference images with older engines (build them again in the TensorRT tab to enable Edit mode)"
+    return True, ""
+
+
+def _moss_ref_kv_bytes(arch, module, refs, dtype=torch.bfloat16) -> int:
+    if arch is None or arch.kind != "moss_image" or not refs:
+        return 0
+    n_ref = sum(int(r.shape[-2]) * int(r.shape[-1]) for r in refs)
+    if n_ref <= 0:
+        return 0
+    b_ref = max(int(r.shape[0]) for r in refs)
+    n_layers = dit_specs._moss_layers(module)
+    hidden_dim = dit_specs._moss_hidden_dim(module)
+    return b_ref * n_layers * 2 * n_ref * hidden_dim * dtype.itemsize
+
+
+def _unsupported(patcher, arch=None, records=(), *, x=None) -> str:
     if getattr(patcher, "controlnet_linked_list", None) is not None:
         return "ControlNet"
-    if getattr(patcher, "extra_concat_condition", None) is not None:
-        return "extra input channels (inpainting add-ons)"
+    extra_cc = getattr(patcher, "extra_concat_condition", None)
+    if extra_cc is not None:
+        kmodel_mc = compat.model_config(patcher)
+        dm = getattr(getattr(patcher, "model", None), "diffusion_model", None)
+        if arch is not None and not arch.is_dit:
+            out_ch = arch.out_channels or 4
+            arch_inpaint = (arch.in_channels > arch.out_channels) if arch.out_channels > 0 else (arch.in_channels > 4 and arch.family != "Mugen")
+        elif arch is not None:
+            out_ch = dit_specs.out_channels(dm, arch) if dm is not None else (arch.out_channels or arch.in_channels)
+            arch_inpaint = arch.in_channels > out_ch > 0
+        else:
+            out_ch, arch_inpaint = 4, False
+        is_inpaint = bool(getattr(kmodel_mc, "inpaint", False)) or arch_inpaint
+        if not (compat.is_neo() and not is_inpaint):
+            want_ndim = arch.latent_ndim if arch is not None else 4
+            if arch is None or not isinstance(extra_cc, torch.Tensor) or extra_cc.ndim != want_ndim:
+                return "extra input channels (inpainting add-ons)"
+            base_ch = int(x.shape[1]) if (x is not None and hasattr(x, "shape") and len(x.shape) >= 2) else out_ch
+            if (base_ch + int(extra_cc.shape[1])) != arch.in_channels and not (is_inpaint and base_ch == arch.in_channels):
+                return f"extra input channels ({base_ch}+{int(extra_cc.shape[1])} != {arch.in_channels})"
     kmodel = getattr(patcher, "model", None)
     if getattr(kmodel, "_torch_compile_config", None) or getattr(getattr(kmodel, "apply_model", None), "_torch_compile_wrapper", False):
         return "torch.compile"
+    spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
     calc_fn = patcher.model_options.get("sampler_calc_cond_batch_function")
     if calc_fn is not None:
-        spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
         if not (spec is not None and spec.skip_blocks and _is_slg_cond_batch(calc_fn) and _skip_count(records) > 0):
             if spec is not None and spec.skip_blocks and _is_slg_cond_batch(calc_fn) and records:
                 return "Skip Layer Guidance with older engines (build them again in the TensorRT tab to enable it)"
             return "custom sampler conditioning (e.g. Skip Layer Guidance)"
-    if arch is not None and arch.is_dit and _has_ref_latents():
-        return "reference images (Edit mode)"
+    if arch is not None and arch.is_dit:
+        refs, _, moss_method = _get_edit_context()
+        if refs:
+            ok, why = _edit_supported(arch, records, refs, moss_method)
+            if not ok:
+                return why
     module = getattr(kmodel, "diffusion_model", None)
     if module is not None:
-        paddings = {m.padding_mode for m in module.modules() if isinstance(m, torch.nn.Conv2d) and m.padding_mode != "zeros"}
+        allowed_pad = {"zeros", "replicate"} if (spec is not None and spec.allow_replicate_conv) else {"zeros"}
+        paddings = {m.padding_mode for m in module.modules() if isinstance(m, torch.nn.Conv2d) and m.padding_mode not in allowed_pad}
         if paddings:
             return "tiling (circular padding)" if paddings == {"circular"} else f"non-zero conv padding ({', '.join(sorted(paddings))})"
     options = patcher.model_options.get("transformer_options", {})
@@ -848,7 +1140,9 @@ def _unsupported(patcher, arch=None, records=()) -> str:
         else:
             has_sched, n_trans = compat.scheduled_lora_transitions(patcher, _current_steps())
             if has_sched and n_trans > 4:
-                kinds.append("scheduled LoRAs (continuous ramp)")
+                n_patched, patched_bytes = compat.scheduled_lora_cost(patcher)
+                if n_patched > 32 or patched_bytes > (32 << 20):
+                    kinds.append("scheduled LoRAs (continuous ramp)")
     if getattr(patcher, "hook_patches", None):
         kinds.append("scheduled weights")
     return f"UNet patches ({', '.join(kinds)})" if kinds else ""
@@ -974,9 +1268,26 @@ def _load_torch_unet(patcher, shape):
 _MISSING = object()
 
 
-def _wraps_unet(patcher) -> bool:
+def _uses_context_windows(x=None) -> bool:
+    if not compat.is_neo():
+        return False
+    try:
+        from backend.args import dynamic_args
+
+        ch = getattr(dynamic_args, "context_handler", None)
+        if ch is None:
+            return False
+        fn = getattr(ch, "should_use_context", None)
+        if callable(fn) and x is not None:
+            return bool(fn(x))
+        return True
+    except Exception:
+        return False
+
+
+def _wraps_unet(patcher, x=None) -> bool:
     options = getattr(patcher, "model_options", None) or {}
-    return bool(options.get("model_function_wrapper") or options.get("tiled_diffusion"))
+    return bool(options.get("model_function_wrapper") or options.get("tiled_diffusion") or _uses_context_windows(x))
 
 
 class Pass:
@@ -993,6 +1304,9 @@ class Pass:
         self._apply_sigma = None
         if hacks and _is_spectrum_wrapper(patcher):
             logger.debug("Disabled TensorRT Speed Hacks while Spectrum wrapper is active.")
+            hacks = False
+        if hacks and arch.is_dit and _uses_context_windows(x):
+            logger.debug("Disabled TensorRT Speed Hacks while context windows are active.")
             hacks = False
         if hacks:
             try:
@@ -1030,7 +1344,7 @@ class Pass:
         self.shallow_checked = set()
         self._keep = None
         options = getattr(patcher, "model_options", None) or {}
-        self._deferred = _wraps_unet(patcher)
+        self._deferred = _wraps_unet(patcher, x)
         self._deferred_seen = False
         self._eval_id = 0
         self._remaining_steps = None
@@ -1053,6 +1367,10 @@ class Pass:
         self._torch_stable_evals = 0
         self._torch_resumes = 0
         self._torch_logged = False
+        self._calls_trt = 0
+        self._calls_torch = 0
+        self._diag_entry = None
+        self._infotext_noted = False
         if not options.get("tiled_diffusion"):
             self._hint_batching()
         self.started = self.dit_speed if arch.is_dit else self.schedule  # for end()'s report once Speed Hacks turn off mid-pass
@@ -1400,7 +1718,7 @@ class Pass:
             and not _loaded_entries(self.patcher)
         )
         if not force and (ext_unloaded or (not fast_loaded and self.patcher.loaded_size() <= base_loaded)):
-            self.weights.refresh()
+            self.weights.refresh(keep_act_scales=self._lora_transitioned)
             return
         restored = False
         if snap is not None and (force or fast_loaded or bool(_loaded_entries(self.patcher))):
@@ -1421,7 +1739,7 @@ class Pass:
                     self.patcher.partially_unload(self.patcher.offload_device, sys.maxsize)
             except Exception as e:
                 logger.debug(f"Couldn't offload temporary PyTorch UNet weights: {e}")
-        self.weights.refresh()
+        self.weights.refresh(keep_act_scales=self._lora_transitioned)
         common.mm().soft_empty_cache(force=True)
 
     def _rollback_torch_load(self):
@@ -1435,18 +1753,26 @@ class Pass:
             else:
                 self.patcher.partially_unload(self.patcher.offload_device, sys.maxsize)
         with contextlib.suppress(Exception):
-            self.weights.refresh()
+            self.weights.refresh(keep_act_scales=self._lora_transitioned)
         with contextlib.suppress(Exception):
             common.mm().soft_empty_cache(force=True)
 
-    def _select(self, b: int, h: int, w: int, context: int):
+    def _edit_dims(self, h: int, w: int, refs=None) -> dict:
+        if self._dit_spec is None or not self._dit_spec.edit_mode:
+            return {}
+        r = _get_edit_context()[0] if refs is None else refs
+        return dit_specs.edit_dims(self._dit_spec, h, w, r)
+
+    def _select(self, b: int, h: int, w: int, context: int, edit_kw: dict = None):
         cur_key = self.model.record.key if (self.model is not None and self.model.loaded) else None
-        ckey = (b, h, w, context, cur_key)
+        ekw = edit_kw if edit_kw is not None else self._edit_dims(h, w)
+        ekey = tuple(sorted(ekw.items())) if ekw else ()
+        ckey = (b, h, w, context, cur_key, ekey)
         hit = self._select_cache.get(ckey)
         if hit is not None:
             return hit
         allow = self.arch.allow_context_repeat
-        choice = profiles.select(self.shapes, b, h, w, context, prefer=self.preferred(), allow_context_repeat=allow)
+        choice = profiles.select(self.shapes, b, h, w, context, prefer=self.preferred(), allow_context_repeat=allow, **ekw)
         if choice is None or cur_key is None or self.slots[choice[0]][0].key == cur_key:
             if choice is not None and cur_key is not None and len(self._select_cache) < 32:
                 self._select_cache[ckey] = choice
@@ -1454,7 +1780,7 @@ class Pass:
         # Prefer another engine already resident in VRAM over loading an unloaded one from RAM or disk.
         loaded = {i for i, (r, _) in enumerate(self.slots) if (m := _models.get(r.key)) is not None and m.loaded}
         if loaded:
-            alt = profiles.select(self.shapes, b, h, w, context, prefer=loaded, allow_context_repeat=allow)
+            alt = profiles.select(self.shapes, b, h, w, context, prefer=loaded, allow_context_repeat=allow, **ekw)
             if alt is not None and alt[0] in loaded:
                 return alt
         return choice
@@ -1463,23 +1789,28 @@ class Pass:
         if not shapes:
             return None
         allow = self.arch.allow_context_repeat
+        refs = _get_edit_context()[0] if (self._dit_spec is not None and self._dit_spec.edit_mode) else ()
         valid = sorted(
             i for i, (r, _) in enumerate(self.slots)
-            if all(any(profiles.fit(s, b, h, w, ctx, allow_context_repeat=allow) is not None for s in r.profile_shapes) for b, h, w, ctx in shapes)
+            if all(
+                any(profiles.fit(s, b, h, w, ctx, allow_context_repeat=allow, **self._edit_dims(h, w, refs)) is not None for s in r.profile_shapes)
+                for b, h, w, ctx in shapes
+            )
         )
         if not valid:
             return None
         hb, hh, hw, hctx = max(shapes, key=lambda t: t[0] * t[1] * t[2])
         subset = [self.shapes[i] for i in valid]
         pref = {k for k, i in enumerate(valid) if (m := _models.get(self.slots[i][0].key)) is not None and m.loaded}
-        choice = profiles.select(subset, hb, hh, hw, hctx, prefer=pref, allow_context_repeat=allow)
+        choice = profiles.select(subset, hb, hh, hw, hctx, prefer=pref, allow_context_repeat=allow, **self._edit_dims(hh, hw, refs))
         return self.slots[valid[choice[0]]][0] if choice is not None else None
 
     def _covers_anchor(self, record) -> bool:
         if self._anchor is None:
             return False
         ab, ah, aw, actx, _ = self._anchor
-        return any(profiles.fit(s, ab, ah, aw, actx, allow_context_repeat=self.arch.allow_context_repeat) is not None for s in record.profile_shapes)
+        ekw = self._edit_dims(ah, aw)
+        return any(profiles.fit(s, ab, ah, aw, actx, allow_context_repeat=self.arch.allow_context_repeat, **ekw) is not None for s in record.profile_shapes)
 
     def _anchor_act_bytes(self) -> int:
         if self.model is None:
@@ -1624,7 +1955,7 @@ class Pass:
             _make_room_for_activations(model, self.patcher, x, unet_batch=padded)
         return model
 
-    def _maybe_resume_torch_mode(self, x, b: int, h: int, w: int, ctx_len: int, cur_shape: tuple):
+    def _maybe_resume_torch_mode(self, x, b: int, h: int, w: int, ctx_len: int, cur_shape: tuple, edit_kw: dict = None):
         if self._eval_id == self._cur_eval_id:
             if cur_shape not in self._cur_eval_shapes:
                 self._cur_eval_shapes.append(cur_shape)
@@ -1649,7 +1980,8 @@ class Pass:
         else:
             enough_left = self._remaining_steps * self._evals_per_step >= 16
         if self._torch_resumes < 2 and enough_left and (multi or self._torch_stable_evals >= 2):
-            fit_cur = profiles.select(joint.profile_shapes, b, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat)
+            ekw = edit_kw if edit_kw is not None else self._edit_dims(h, w)
+            fit_cur = profiles.select(joint.profile_shapes, b, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat, **ekw)
             if fit_cur is not None:
                 self._resume_from_torch_mode(joint, x, fit_cur[1])
                 slot_idx = next(i for i, (r, j) in enumerate(self.slots) if r.key == joint.key and j == fit_cur[0])
@@ -1745,7 +2077,7 @@ class Pass:
             model.want_shallow = True
             try:
                 with torch.inference_mode():
-                    model.load_shallow()
+                    model.load_shallow(keep_act_scales=self._lora_transitioned)
             except Exception as e:
                 notify(f"Couldn't load the Speed Hacks part of the {model.name}, so it runs without Speed Hacks: {e}")
             else:
@@ -1855,6 +2187,7 @@ class Pass:
         self._skip_masks.clear()
         self._select_cache.clear()
         self._ctx_rep_cache = None
+        self._moss_ref_kv_cache = None
         if self.model is not None and self.model.loaded:
             self.model.engine.release_activations()
         else:
@@ -1888,7 +2221,8 @@ class Pass:
                 context = lengths[0] if lengths else None
             else:
                 context = math.lcm(*lengths) if lengths else None
-            if profiles.select(shapes, b, h, w, context, allow_context_repeat=arch.allow_context_repeat) is None:
+            ekw = self._edit_dims(h, w)
+            if profiles.select(shapes, b, h, w, context, allow_context_repeat=arch.allow_context_repeat, **ekw) is None:
                 return float("inf")
             if self._torch_mode and callable(base_fn):
                 return base_fn(model, input_shape, cond_shapes) if base_takes_cond else base_fn(model, input_shape)
@@ -1904,8 +2238,10 @@ class Pass:
 
         profile_report("sampling pass")
         hacks = self.started
+        hacks_used = False
         if isinstance(hacks, dit_speed.DiTSchedule):
             if hacks.shallow_calls or hacks.tier1_calls:
+                hacks_used = True
                 total = hacks.shallow_calls + hacks.full_calls + hacks.cfg_unbatched_calls
                 parts = [
                     msg for flag, msg in (
@@ -1915,11 +2251,21 @@ class Pass:
                     ) if flag
                 ]
                 logger.info(f"Speed Hacks {', '.join(parts)} of {total} {self.arch.name} calls.")
-            else:
-                return
         elif hacks is not None and hacks.shallow_calls:
+            hacks_used = True
             logger.info(f"Speed Hacks ran {hacks.shallow_calls} of {hacks.shallow_calls + hacks.full_calls} UNet calls on the shallow engine.")
-        else:
+        if self._diag_entry is not None:
+            backend = "pytorch" if (self.fallback and self._calls_trt == 0) else ("mixed" if (self._calls_torch > 0 or self.fallback) else "tensorrt")
+            _update_pass_diag(
+                self._diag_entry,
+                backend=backend,
+                calls_trt=self._calls_trt,
+                calls_torch=self._calls_torch,
+                speed_hacks="active" if hacks_used else "off",
+                precision=(self.model.record.precision if self.model is not None else self._diag_entry.get("precision", "")),
+                engine=(self.model.name if self.model is not None else self._diag_entry.get("engine", "")),
+            )
+        if not hacks_used:
             return
         if hacks.checks:
             logger.debug("Speed Hacks checks (call, age, error): " + ", ".join(f"{i} {a} {e:.4f}" for i, a, e in hacks.checks))
@@ -1927,6 +2273,17 @@ class Pass:
 
     def fall_back(self, reason: str, error: Exception = None):
         self.fallback = reason
+        if self._diag_entry is not None:
+            _update_pass_diag(
+                self._diag_entry,
+                backend="mixed" if self._calls_trt > 0 else "pytorch",
+                calls_trt=self._calls_trt,
+                calls_torch=self._calls_torch,
+                fallback_stage="runtime",
+                fallback_category="oom" if "vram" in reason.lower() else "runtime",
+                fallback_reason=reason,
+            )
+        _write_infotext_pass(mode="PyTorch fallback", fallback=reason)
         notify(f"{reason}, so the rest of this pass runs on PyTorch.", error)
         if self._torch_fast_loaded:
             self._unload_torch_weights()
@@ -1941,6 +2298,43 @@ class Pass:
                 return st.expand(b)
         sig = dit_speed.sigma_from_timesteps(self.dit_speed.predictor, timesteps).reshape(-1)
         return sig[:b] if sig.numel() >= b else (sig.expand(b) if sig.numel() == 1 else sig[-1:].expand(b))
+
+    def _prepare_moss_ref_kv(self, extra_conds):
+        if self.arch.kind != "moss_image" or not extra_conds or not extra_conds.get("ref_latents"):
+            return extra_conds
+        if extra_conds.get("ref_kv") is not None:
+            return extra_conds
+        dev = self.model.load_device
+        dtype = self.model.model_dtype()
+        refs = extra_conds["ref_latents"]
+        rkv = None
+        if compat.is_neo() and not self._lora_transitioned:
+            with contextlib.suppress(Exception):
+                from backend.args import dynamic_args as dyn
+
+                cand = getattr(dyn, "moss_ref_kv", None)
+                if isinstance(cand, torch.Tensor) and cand.ndim == 5:
+                    n_ref = sum(int(r.shape[-2]) * int(r.shape[-1]) for r in refs)
+                    b_ref = max(int(r.shape[0]) for r in refs)
+                    if (
+                        cand.shape[0] in (1, b_ref)
+                        and cand.shape[1] == dit_specs._moss_layers(self.module)
+                        and cand.shape[2] == 2
+                        and cand.shape[3] == n_ref
+                        and cand.shape[4] == dit_specs._moss_hidden_dim(self.module)
+                    ):
+                        rkv = cand
+        if rkv is None:
+            ref_sig = tuple((tuple(r.shape), r.data_ptr(), common.tensor_version(r)) for r in refs)
+            cached = getattr(self, "_moss_ref_kv_cache", None)
+            if cached is not None and cached[0] == ref_sig:
+                rkv = cached[1]
+            else:
+                rkv = dit.moss_preprocess_refs_streaming(self.module, self.weights, refs, dtype, dev)
+                self._moss_ref_kv_cache = (ref_sig, rkv)
+        if rkv.device != dev or rkv.dtype != dtype or not rkv.is_contiguous():
+            rkv = rkv.to(device=dev, dtype=dtype).contiguous()
+        return {**extra_conds, "ref_kv": rkv}
 
     def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int, extra_conds=None, skip_blocks: tuple = ()) -> dict:
         t = timesteps.reshape(-1)
@@ -1966,7 +2360,7 @@ class Pass:
             feed["guidance"] = g if g.shape[0] == b else g.expand(b)
         spec = self._dit_spec
         if spec is not None and spec.runtime_extra_feed is not None:
-            spec.runtime_extra_feed(self.arch, self.module, feed, h, w, self._rope_cache, self.model.load_device)
+            spec.runtime_extra_feed(self.arch, self.module, feed, h, w, self._rope_cache, self.model.load_device, extra_conds=extra_conds)
         if skip_blocks and self.skip_count > 0:
             dev = self.model.load_device
             mkey = (skip_blocks, str(dev))
@@ -1981,7 +2375,9 @@ class Pass:
         if padded > b:
             no_rep = spec.no_batch_repeat if spec is not None else frozenset()
             feed = {
-                k: v if k in no_rep else v.repeat(-(-padded // b), *([1] * (v.dim() - 1)))[:padded]
+                k: v
+                if (k in no_rep or (k in ("ref_tokens", "ref_kv") and v.shape[0] == 1))
+                else v.repeat(-(-padded // b), *([1] * (v.dim() - 1)))[:padded]
                 for k, v in feed.items()
             }
         return feed
@@ -1998,6 +2394,7 @@ class Pass:
             if cur_strengths != self._sched_lora_strengths:
                 self._sched_lora_strengths = cur_strengths
                 self._lora_transitioned = True
+                self._moss_ref_kv_cache = None
                 self.weights.refresh(keep_act_scales=True)
                 self._synced.clear()
                 self._lora_synced.clear()
@@ -2026,6 +2423,8 @@ class Pass:
         if y is not None and self.takes_y and (y.ndim != 2 or y.shape[0] not in (1, b) or y.shape[1] != self.arch.adm_channels):
             self.fall_back(f"The model was given a conditioning vector of shape {tuple(y.shape)}, which doesn't match the engine's ({b}, {self.arch.adm_channels})")
         ctx_len = context.shape[1]
+        refs = (extra_conds or {}).get("ref_latents") or ()
+        edit_kw = self._edit_dims(h, w, refs)
         cur_shape = (b, h, w, ctx_len)
         if self._deferred:
             xb, _, xh, xw = self.arch.spatial(self._x_shape)
@@ -2035,18 +2434,19 @@ class Pass:
             if not self._deferred_seen or cb * ch * cw >= sb * sh * sw:
                 self.shape = cand
                 self._deferred_seen = True
-        resumed_choice = self._maybe_resume_torch_mode(x, b, h, w, ctx_len, cur_shape) if self._torch_mode else None
+        resumed_choice = self._maybe_resume_torch_mode(x, b, h, w, ctx_len, cur_shape, edit_kw) if self._torch_mode else None
         if self._eval_id != self._cur_eval_id:
             self._cur_eval_id, self._cur_eval_shapes = self._eval_id, []
         if cur_shape not in self._cur_eval_shapes:
             self._cur_eval_shapes.append(cur_shape)
-        choice = resumed_choice if resumed_choice is not None else self._select(b, h, w, ctx_len)
+        choice = resumed_choice if resumed_choice is not None else self._select(b, h, w, ctx_len, edit_kw)
         anchor_recent = self.model is not None and self.model.loaded and self._anchor is not None and (self._eval_id - self._last_anchor_eval) <= 2
         if choice is None:
             if anchor_recent and (h, w) != self._anchor[1:3]:
                 self._call_torch(f"no profile runs {w * ds}x{h * ds}", cur_shape)
             if self.arch.is_dit:
-                self.fall_back(f"No profile runs {w * ds}x{h * ds} with a batch of {b} and {ctx_len}-token prompts")
+                ref_note = f" and {len(refs)} reference image(s)" if refs else ""
+                self.fall_back(f"No profile runs {w * ds}x{h * ds} with a batch of {b}, {ctx_len}-token prompts{ref_note}")
             tokens = ctx_len // profiles.CONTEXT_PER_CHUNK * profiles.TOKENS_PER_CHUNK
             self.fall_back(
                 f"No profile runs {w * ds}x{h * ds} with a UNet batch of {b} and {tokens}-token prompts "
@@ -2068,7 +2468,7 @@ class Pass:
                 and self._would_evict_current(target, want_shallow, (padded, h, w))
             ):
                 stay = profiles.select(
-                    prev_model.record.profile_shapes, b, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat
+                    prev_model.record.profile_shapes, b, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat, **edit_kw
                 )
                 if stay is not None:
                     record = prev_model.record
@@ -2116,6 +2516,12 @@ class Pass:
             except Exception as e:
                 _drop_unloaded(self.model.record)
                 self.fall_back(f"Couldn't refit scheduled LoRA ({e})", _unexpected(e))
+
+        if self.arch.kind == "moss_image" and refs:
+            try:
+                extra_conds = self._prepare_moss_ref_kv(extra_conds)
+            except Exception as e:
+                self.fall_back(f"Couldn't encode MOSS reference images ({e})", _unexpected(e))
 
         def _finish(out_tensor):
             res = out_tensor[:b].to(x.dtype)
@@ -2167,13 +2573,27 @@ class Pass:
             if self.dit_speed.done and not self.dit_speed.tail_cfg_active():
                 self.dit_speed.full_calls += 1
             else:
+                ref_sig = ()
+                if refs or (extra_conds and (extra_conds.get("ref_kv") is not None or extra_conds.get("lq_latent") is not None)):
+                    rkv = (extra_conds or {}).get("ref_kv")
+                    lq = (extra_conds or {}).get("lq_latent")
+                    dsig = (extra_conds or {}).get("degrade_sigma")
+                    ref_sig = (
+                        tuple((tuple(r.shape), r.data_ptr(), common.tensor_version(r)) for r in refs),
+                        (extra_conds or {}).get("ref_latents_method"),
+                        tuple((extra_conds or {}).get("image_slots") or ()),
+                        (tuple(rkv.shape), rkv.data_ptr(), common.tensor_version(rkv)) if rkv is not None else None,
+                        (tuple(lq.shape), lq.data_ptr(), common.tensor_version(lq)) if isinstance(lq, torch.Tensor) else None,
+                        (tuple(dsig.shape), dsig.data_ptr(), common.tensor_version(dsig)) if isinstance(dsig, torch.Tensor) else (float(dsig) if isinstance(dsig, (int, float)) and not isinstance(dsig, bool) else None),
+                    )
                 with self._speed_hacks():
                     dit_sigma = self._dit_sigma_for(timesteps, b)
-                    dit_plan = self.dit_speed.plan_call(x, dit_sigma, context, cond_or_uncond, tuple(_prompts), skip_blocks=skip_blocks)
+                    dit_plan = self.dit_speed.plan_call(x, dit_sigma, context, cond_or_uncond, tuple(_prompts), skip_blocks=skip_blocks, ref_sig=ref_sig)
                     mode = dit_plan["mode"]
                     if mode == "skip_all":
                         res = _try_dit_out(self.dit_speed.forecast_step(dit_plan, x, dit_sigma), "skip_all")
                         if res is not None:
+                            self._note_trt_call()
                             return res
                         dit_plan = None
                     elif mode in ("unbatched_cfg_drop", "unbatched_fastercache"):
@@ -2181,6 +2601,7 @@ class Pass:
                         if cond_out is not None:
                             res = _try_dit_out(self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype), mode)
                             if res is not None:
+                                self._note_trt_call()
                                 return res
                             dit_plan = None
                     elif mode in ("batched_cfg_drop", "batched_fastercache"):
@@ -2191,7 +2612,7 @@ class Pass:
                             x_sub = take(x)
                             b_sub = x_sub.shape[0]
                             sub_choice = profiles.select(
-                                record.profile_shapes, b_sub, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat
+                                record.profile_shapes, b_sub, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat, **edit_kw
                             )
                             if sub_choice is not None and sub_choice[1] < padded:
                                 sub_profile, sub_padded, sub_repeats = sub_choice
@@ -2210,14 +2631,26 @@ class Pass:
                                     for ek, ev in extra_conds.items():
                                         if ev is None:
                                             continue
-                                        ef = ev.reshape(-1) if ev.ndim <= 1 else ev
-                                        ef = ef if ef.shape[0] == b else ef.expand(b, *ef.shape[1:])
-                                        extra_sub[ek] = take(ef)
+                                        if ek == "ref_latents":
+                                            extra_sub[ek] = [take(r) if (isinstance(r, torch.Tensor) and r.shape[0] == b) else r for r in ev]
+                                        elif ek == "ref_kv":
+                                            extra_sub[ek] = take(ev) if (isinstance(ev, torch.Tensor) and ev.shape[0] == b) else ev
+                                        elif isinstance(ev, torch.Tensor):
+                                            ef = ev.reshape(-1) if (ek == "degrade_sigma" or ev.ndim <= 1) else ev
+                                            if ef.shape[0] == 1 and b > 1:
+                                                ef = ef.expand(b, *ef.shape[1:])
+                                            elif ef.shape[0] != b and ef.shape[0] > 0 and b % ef.shape[0] == 0:
+                                                ef = ef.repeat(b // ef.shape[0], *([1] * (ef.ndim - 1)))
+                                            extra_sub[ek] = take(ef) if ef.shape[0] == b else ev
+                                        else:
+                                            extra_sub[ek] = ev
                                 feed_sub = self._build_feed(x_sub, t_sub, ctx_sub, y_sub, b_sub, h, w, sub_padded, sub_repeats, extra_sub, skip_blocks=skip_blocks)
                                 batched_cfg = (mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub)
                 if batched_cfg is not None and self.dit_speed is not None:
                     mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub = batched_cfg
                     out_sub = self._infer_with_room(feed_sub, sub_profile, stream, vol=b_sub * h * w)[:b_sub]
+                    if spec is not None and spec.unpack_output is not None and out_sub.ndim == 3:
+                        out_sub = spec.unpack_output(self.module, self.arch, out_sub, h, w)
                     _check_finite(out_sub)
                     with self._speed_hacks():
                         assembled, off, cond_out = [None] * len(dit_plan["groups"]), 0, None
@@ -2235,6 +2668,7 @@ class Pass:
                                 assembled[gi] = self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype)
                             res = _try_dit_out(torch.cat(assembled, dim=0), mode)
                             if res is not None:
+                                self._note_trt_call()
                                 return res
                             dit_plan = None
 
@@ -2246,8 +2680,10 @@ class Pass:
             else:
                 planned_shallow = False
                 with self._speed_hacks():
-                    prompt = (feed["encoder_hidden_states"], feed.get("y"))
-                    key = (tuple(feed["sample"].shape), tuple(cond_or_uncond or ()), tuple(prompt[0].shape), tuple(_prompts))
+                    prompt = self._deep_prompt(feed)
+                    ecc = getattr(self.patcher, "extra_concat_condition", None)
+                    ecc_sig = (id(ecc), tuple(ecc.shape), common.tensor_version(ecc)) if isinstance(ecc, torch.Tensor) else None
+                    key = (tuple(feed["sample"].shape), tuple(cond_or_uncond or ()), tuple(prompt[0].shape), tuple(_prompts), ecc_sig)
                     slot, deep, origin, stale, kind = self.schedule.call(key)
                     planned_shallow = deep is not None
                     entry = self.tracker.call(feed["sample"], b)
@@ -2272,6 +2708,8 @@ class Pass:
                     self.started.ran_full()
 
         out = self._infer_with_room(feed, profile, stream, hack, vol=vol)
+        if spec is not None and spec.unpack_output is not None and out.ndim == 3:
+            out = spec.unpack_output(self.module, self.arch, out[:b], h, w)
         shallow = bool(hack) and hack[2] is not None and self.schedule is not None
         if not shallow:
             _check_finite(out)
@@ -2282,6 +2720,8 @@ class Pass:
                     self.started.ran_full()
                 self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
                 out = self._infer_with_room(feed, profile, stream, vol=vol)
+                if spec is not None and spec.unpack_output is not None and out.ndim == 3:
+                    out = spec.unpack_output(self.module, self.arch, out[:b], h, w)
         if dit_plan is not None and self.dit_speed is not None:
             with self._speed_hacks():
                 b1to1 = bool(dit_plan.get("batched_1to1", False))
@@ -2292,7 +2732,31 @@ class Pass:
                     )
                 self.dit_speed.note_counts("full")
         _touch_anchor(engine_key)
+        self._note_trt_call()
         return _finish(out)
+
+    def _deep_prompt(self, feed: dict) -> tuple:
+        out_ch = self.arch.out_channels or 4
+        sample = feed["sample"]
+        extra_ch = sample[:, out_ch:] if (sample.ndim >= 4 and sample.shape[1] > out_ch) else None
+        if extra_ch is not None:
+            return (feed["encoder_hidden_states"], feed.get("y"), extra_ch)
+        return (feed["encoder_hidden_states"], feed.get("y"))
+
+    def _note_trt_call(self):
+        self._calls_trt += 1
+        prec = self.model.record.precision if self.model is not None else ""
+        if self._diag_entry is not None:
+            _update_pass_diag(
+                self._diag_entry,
+                calls_trt=self._calls_trt,
+                backend="mixed" if self._calls_torch > 0 else "tensorrt",
+                precision=prec or self._diag_entry.get("precision", ""),
+                engine=(self.model.name if self.model is not None else self._diag_entry.get("engine", "")),
+            )
+        if not self._infotext_noted:
+            self._infotext_noted = True
+            _write_infotext_pass(mode=SPEED_HACKS if self._sched is not None else AUTOMATIC, precision=prec)
 
     def _infer_with_room(self, feed, profile, stream, hack=None, vol: int = 0):
         try:
@@ -2362,7 +2826,7 @@ class Pass:
             out = outputs["latent"]
             if slot is not None and "deep" in outputs and self.schedule is not None:
                 with self._speed_hacks():
-                    self.schedule.keep(slot, key, outputs["deep"], (feed["encoder_hidden_states"], feed.get("y")))
+                    self.schedule.keep(slot, key, outputs["deep"], self._deep_prompt(feed))
                     if kind is not None and entry is not None:
                         inputs = {**feed, "deep": stale[0], **self.tracker.inputs(entry, stale[1], feed["sample"])}
                         shallow = self.model.shallow.infer(inputs, profile, stream)
@@ -2382,17 +2846,6 @@ class Pass:
             self.fall_back(f"The engine failed ({e})", _unexpected(e))
 
 
-def _has_ref_latents() -> bool:
-    if not compat.is_neo():
-        return False
-    try:
-        from backend.args import dynamic_args
-
-        return bool(getattr(dynamic_args, "ref_latents", None))
-    except Exception:
-        return False
-
-
 def _engine_records(patcher, x):
     chosen = setting()
     if chosen not in (AUTOMATIC, SPEED_HACKS):
@@ -2401,30 +2854,47 @@ def _engine_records(patcher, x):
     records = []
     prec_note = ""
     if arch is not None:
-        if arch.is_dit:
-            records, saved, prec, _ = store.resolve_runtime_engines(arch, patcher)
+        if arch.supports_precision:
+            records, saved, prec, _ = store.resolve_runtime_engines(arch, patcher, precision_override=_precision_override())
             if not records and saved != quant.AUTO:
                 prec_note = f" ({quant.LABELS.get(prec, prec)})"
         else:
             records = store.engines(arch.id)
     if not records:  # with "Automatic" that's normal (e.g. a refiner of another architecture), so no warning
-        if chosen == SPEED_HACKS and arch is None:
-            notify("TensorRT engines can't run this model, so it runs on PyTorch.")
-        elif chosen == SPEED_HACKS or prec_note:
-            notify(f"There are no {arch.name}{prec_note} engines yet, so it runs on PyTorch. Build them in the TensorRT tab.")
+        if arch is None:
+            why = "unsupported architecture"
+            if chosen == SPEED_HACKS:
+                notify("TensorRT engines can't run this model, so it runs on PyTorch.")
+        else:
+            why = f"no {arch.name}{prec_note} engines built"
+            if chosen == SPEED_HACKS or prec_note:
+                notify(f"There are no {arch.name}{prec_note} engines yet, so it runs on PyTorch. Build them in the TensorRT tab.")
+        _new_pass_diag(arch, x, backend="pytorch", fallback_stage="preflight", fallback_category="no_engine", fallback_reason=why)
+        _write_infotext_pass(mode="PyTorch fallback", fallback=why)
         return None, False
-    reason = _unsupported(patcher, arch, records)
+    reason = _unsupported(patcher, arch, records, x=x)
     if reason:
         notify(f"TensorRT engines can't apply {reason}, so this pass runs on PyTorch.")
+        _new_pass_diag(arch, x, backend="pytorch", fallback_stage="preflight", fallback_category="unsupported", fallback_reason=reason)
+        _write_infotext_pass(mode="PyTorch fallback", fallback=reason)
         return None, False
     if arch.is_dit and arch.latent_ndim == 5 and (x.ndim != 5 or x.shape[2] != 1):
+        why = f"multi-frame {arch.name} latents"
         notify(f"TensorRT engines only support single-frame {arch.name} latents, so this pass runs on PyTorch.")
+        _new_pass_diag(arch, x, backend="pytorch", fallback_stage="preflight", fallback_category="unsupported", fallback_reason=why)
+        _write_infotext_pass(mode="PyTorch fallback", fallback=why)
         return None, False
     b, _, h, w = arch.spatial(x.shape)
     ph, pw = _padded_hw(arch, h, w)
     ds = arch.downscale
-    if not _wraps_unet(patcher) and not profiles.covers_size([s for r in records for s in r.profile_shapes], ph, pw, b):
-        notify(f"No {arch.name} profile covers {w * ds}x{h * ds} at batch size {b}, so this pass runs on PyTorch. Add one in the TensorRT tab.")
+    refs = _get_edit_context()[0] if arch.is_dit else ()
+    edit_kw = _edit_dims_for(arch, ph, pw, refs)
+    if not _wraps_unet(patcher, x) and not profiles.covers_size([s for r in records for s in r.profile_shapes], ph, pw, b, **edit_kw):
+        ref_note = f" with {len(refs)} reference image(s)" if refs else ""
+        why = f"no profile covers {w * ds}x{h * ds} at batch {b}{ref_note}"
+        notify(f"No {arch.name} profile covers {w * ds}x{h * ds} at batch size {b}{ref_note}, so this pass runs on PyTorch. Add one in the TensorRT tab.")
+        _new_pass_diag(arch, x, backend="pytorch", fallback_stage="preflight", fallback_category="profile_miss", fallback_reason=why)
+        _write_infotext_pass(mode="PyTorch fallback", fallback=why)
         return None, False
     stale_graph = sum(r.stale_graph for r in records)
     if stale_graph:
@@ -2433,6 +2903,9 @@ def _engine_records(patcher, x):
     hacks = chosen == SPEED_HACKS and any(r.supports_speed_hacks for r in records)
     if hacks and _is_spectrum_wrapper(patcher):
         logger.debug("Disabled TensorRT Speed Hacks while Spectrum wrapper is active.")
+        hacks = False
+    if hacks and arch.is_dit and _uses_context_windows(x):
+        logger.debug("Disabled TensorRT Speed Hacks while context windows are active.")
         hacks = False
     stale = sum(r.stale_speed_hacks for r in records) if chosen == SPEED_HACKS else 0
     failed = sum(not r.supports_speed_hacks for r in records) - stale if chosen == SPEED_HACKS else 0
@@ -2462,6 +2935,13 @@ def _begin(records, hacks, patcher, x, prepare):
         start_t = float(_denoiser_state[3]) / float(_denoiser_state[2]) if (_denoiser_state is not None and _denoiser_state[2]) else 0.0
         compat.apply_scheduled_lora_step0(patcher, start_t)
         p = Pass(records, patcher, x, hacks)
+        p._diag_entry = _new_pass_diag(
+            p.arch,
+            x,
+            backend="tensorrt",
+            precision=(records[0].precision if records else ""),
+            speed_hacks="active" if p._sched is not None else "off",
+        )
         if p._deferred:
             # Wrappers such as MultiDiffusion rewrite x into smaller tiles before the UNet runs: wait for the first
             # actual UNet call so we load the tile engine directly instead of loading and immediately evicting the canvas one.
@@ -2475,18 +2955,30 @@ def _begin(records, hacks, patcher, x, prepare):
             ctx = None
             rep = arch.allow_context_repeat
             prefer = p.preferred()
+            edit_kw = p._edit_dims(h, w)
             # Load the engine for the likeliest first call: cond and uncond batched (or unbatched for MOSS-Image), any prompt length
             choice = (
-                profiles.select(p.shapes, 2 * b, h, w, ctx, prefer, allow_context_repeat=rep)
-                or profiles.select(p.shapes, b, h, w, ctx, prefer, allow_context_repeat=rep)
+                profiles.select(p.shapes, 2 * b, h, w, ctx, prefer, allow_context_repeat=rep, **edit_kw)
+                or profiles.select(p.shapes, b, h, w, ctx, prefer, allow_context_repeat=rep, **edit_kw)
             )
-            index = choice[0] if choice else next(i for i, s in enumerate(p.shapes) if profiles.covers_size([s], h, w, b))
+            index = choice[0] if choice else next(i for i, s in enumerate(p.shapes) if profiles.covers_size([s], h, w, b, **edit_kw))
             record = p.slots[index][0]
             p._activate(record, x)
+            _update_pass_diag(p._diag_entry, engine=p.model.name, precision=record.precision)
         except Exception as e:
             if record is not None:
                 _drop_unloaded(record)
+            why = str(e)
+            _update_pass_diag(
+                p._diag_entry,
+                backend="pytorch",
+                fallback_stage="load",
+                fallback_category="oom" if isinstance(e, DoesNotFit) or "vram" in why.lower() else "load_error",
+                fallback_reason=why,
+            )
+            _write_infotext_pass(mode="PyTorch fallback", fallback=why)
             notify(f"Couldn't run the engine ({e}), so this pass runs on PyTorch.", _unexpected(e))
+            p.fallback = why
             p.end()
             _load_torch_unet(patcher, (x.shape[0] * 2, *x.shape[1:]))
             return None
@@ -2505,7 +2997,9 @@ def _unexpected(error):  # the error, for its traceback, unless a RuntimeError: 
 
 def _fits(model: TrtModel, p: Pass, x, unet_batch: int = None):
     arch = model.record.arch
-    calls = _call_vram(model, p.patcher, x, unet_batch=unet_batch)
+    refs = _get_edit_context()[0] if arch.is_dit else ()
+    moss_kv = _moss_ref_kv_bytes(arch, p.module, refs, model.model_dtype()) if (refs and arch.kind == "moss_image") else 0
+    calls = _call_vram(model, p.patcher, x, unet_batch=unet_batch) + moss_kv
     held = model.loaded_size()
     load_need = _load_bytes(model, p._wants_shallow(model), p.weights)
     engine = held + load_need
@@ -2521,8 +3015,9 @@ def _fits(model: TrtModel, p: Pass, x, unet_batch: int = None):
 
 def _make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = None):
     arch = model.record.arch
+    refs = _get_edit_context()[0] if arch.is_dit else ()
     try:
-        takes = _call_bytes(model, x, unet_batch=unet_batch)
+        takes = _call_bytes(model, x, unet_batch=unet_batch, refs=refs)
     except Exception as e:
         logger.debug(f"Couldn't ask TensorRT what running the {model.name} takes: {e}")
         return
@@ -2532,25 +3027,31 @@ def _make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = No
     if takes > counted:
         most = " (the most for any size its profile takes: it gave no figure for this one)" if model.engine.size_is_most else ""
         logger.debug(f"TensorRT takes {common.gib(takes)} to run the {model.name} at {_sizes(x, arch)}{most}, more than the {common.gib(counted)} estimated.")
-    need = common.padded(max(takes, counted))
+    dm = getattr(getattr(patcher, "model", None), "diffusion_model", None)
+    moss_kv = _moss_ref_kv_bytes(arch, dm, refs, model.model_dtype()) if (refs and arch.kind == "moss_image") else 0
+    need = common.padded(max(takes, counted) + moss_kv)
     free = _make_room_evicting(need, model.load_device, _loaded_entries(model, patcher))
     if free < need:
         model.took[_took_key(model, x, unet_batch=unet_batch)] = takes  # so _fits rejects these sizes before loading next time
         raise RuntimeError(f"running it at {_sizes(x, arch)} needs {common.gib(need)} of VRAM besides the engine, and only {common.gib(free)} could be freed")
 
 
-def _call_shapes(model: TrtModel, x, unet_batch: int = None):
+def _call_shapes(model: TrtModel, x, unet_batch: int = None, *, refs=None):
     arch = model.record.arch
     b, _, h, w = arch.spatial(x.shape if hasattr(x, "shape") else x)
     h, w = _padded_hw(arch, h, w)
     held = model.record.profile_shapes
     rep = arch.allow_context_repeat
+    spec = dit_specs.spec_for(arch.kind) if arch.is_dit else None
+    if refs is None:
+        refs = _get_edit_context()[0] if arch.is_dit else ()
+    edit_kw = dit_specs.edit_dims(spec, h, w, refs) if (spec is not None and spec.edit_mode) else {}
     if unet_batch is not None:
-        choice = profiles.select(held, unet_batch, h, w, None, allow_context_repeat=rep)
+        choice = profiles.select(held, unet_batch, h, w, None, allow_context_repeat=rep, **edit_kw)
     else:
         choice = (
-            profiles.select(held, 2 * b, h, w, None, allow_context_repeat=rep)
-            or profiles.select(held, b, h, w, None, allow_context_repeat=rep)
+            profiles.select(held, 2 * b, h, w, None, allow_context_repeat=rep, **edit_kw)
+            or profiles.select(held, b, h, w, None, allow_context_repeat=rep, **edit_kw)
         )
     if choice is None:
         return None
@@ -2558,8 +3059,12 @@ def _call_shapes(model: TrtModel, x, unet_batch: int = None):
     s = held[profile]
     ctx_opt = s["encoder_hidden_states"][1][1]
     ctx_tail = tuple(s["encoder_hidden_states"][0][2:])
+    if len(s["sample"][0]) == 3 and "img_tokens" in edit_kw:
+        sample_shape = (padded, edit_kw["img_tokens"], s["sample"][0][2])
+    else:
+        sample_shape = arch.latent_shape(padded, h, w)
     shapes = {
-        "sample": arch.latent_shape(padded, h, w),
+        "sample": sample_shape,
         "timesteps": (padded,),
         "encoder_hidden_states": (padded, ctx_opt, *ctx_tail),
     }
@@ -2567,16 +3072,19 @@ def _call_shapes(model: TrtModel, x, unet_batch: int = None):
         shapes["y"] = (padded, s["y"][0][1])
     if "guidance" in s:
         shapes["guidance"] = (padded,)
-    if arch.is_dit:
-        spec = dit_specs.spec_for(arch.kind)
-        if spec is not None and spec.call_extra_shapes is not None:
-            dm = getattr(getattr(model, "weights", None), "module", None)
-            shapes.update(spec.call_extra_shapes(s, h, w, ctx_opt, dm))
+    if arch.is_dit and spec is not None and spec.call_extra_shapes is not None:
+        dm = getattr(getattr(model, "weights", None), "module", None)
+        extra = spec.call_extra_shapes(s, h, w, ctx_opt, dm, **edit_kw) if edit_kw else spec.call_extra_shapes(s, h, w, ctx_opt, dm)
+        if "lq_aligned" in extra:
+            extra["lq_aligned"] = (padded, *extra["lq_aligned"][1:])
+        if "degrade_sigma" in extra:
+            extra["degrade_sigma"] = (padded,)
+        shapes.update(extra)
     return profile, shapes
 
 
-def _call_bytes(model: TrtModel, x, unet_batch: int = None) -> int:
-    found = _call_shapes(model, x, unet_batch=unet_batch)
+def _call_bytes(model: TrtModel, x, unet_batch: int = None, *, refs=None) -> int:
+    found = _call_shapes(model, x, unet_batch=unet_batch, refs=refs)
     if found is None:
         return 0
     profile, shapes = found
@@ -2621,10 +3129,19 @@ def _check_transformer_options(p: Pass, transformer_options: dict, kind: str = "
 
 
 def _run_torch_side_call(p: Pass, call, x, cond_or_uncond):
-    try:
-        out = call()
+    def _done(out):
+        p._calls_torch += 1
+        if p._diag_entry is not None:
+            _update_pass_diag(
+                p._diag_entry,
+                calls_torch=p._calls_torch,
+                backend="mixed" if p._calls_trt > 0 else "pytorch",
+            )
         _note_torch_call(p, x, out, cond_or_uncond)
         return out
+
+    try:
+        return _done(call())
     except torch.cuda.OutOfMemoryError as e:
         common.clear_traceback(e)
         if p._torch_partial:
@@ -2632,9 +3149,7 @@ def _run_torch_side_call(p: Pass, call, x, cond_or_uncond):
                 p._no_coexist = True
             p._unload_torch_weights()
             try:
-                out = call()
-                _note_torch_call(p, x, out, cond_or_uncond)
-                return out
+                return _done(call())
             except torch.cuda.OutOfMemoryError as e2:
                 common.clear_traceback(e2)
         with contextlib.suppress(Fallback):
@@ -2678,16 +3193,28 @@ def _wrap_dit_forward(original):
         p = _pass
         if p is not None and p.fallback is None and self is p.module and p._dit_spec is not None:
             orig = lambda: original(self, *args, **kwargs)
-            if _has_ref_latents():
-                with contextlib.suppress(Fallback):
-                    p.fall_back("TensorRT engines can't apply reference latents")
-                return orig()
             parsed = p._dit_spec.extract_call(self, p.arch, *args, **kwargs)
             if parsed is None:
                 with contextlib.suppress(Fallback):
                     p.fall_back(f"TensorRT engines can't run this {p.arch.name} call")
                 return orig()
             x, timesteps, context, y, extra_conds, t_opts = parsed
+            dyn_refs, dyn_slots, moss_method = _get_edit_context()
+            refs = dyn_refs if dyn_refs else ((extra_conds or {}).get("ref_latents") or ())
+            if refs:
+                ok, why = _edit_supported(p.arch, [r for r, _ in p.slots], refs, moss_method)
+                if not ok:
+                    with contextlib.suppress(Fallback):
+                        p.fall_back(f"TensorRT engines can't apply {why}")
+                    return orig()
+                ec = dict(extra_conds) if extra_conds else {}
+                ec["ref_latents"] = list(refs)
+                if dyn_slots and "image_slots" not in ec:
+                    ec["image_slots"] = list(dyn_slots)
+                if p.arch.kind == "moss_image":
+                    ec["moss_reference_method"] = moss_method
+                    ec["f_offset"] = -context.shape[1] if moss_method != "index_timestep_zero_text_start" else 0
+                extra_conds = ec
             return _dispatch_forward(
                 self, x, t_opts, (x, timesteps, context, y), orig,
                 lambda p_, opts: _check_transformer_options(p_, opts, p_.arch.name),
@@ -3139,8 +3666,31 @@ def install_hooks():
         _hook_failed(f"Couldn't hook the WebUI's prompt schedules, so Speed Hacks see prompt edits a call late: {e}")
 
 
+def _detach_and_clear_infotext(p):
+    if p is None:
+        return
+    params = getattr(p, "extra_generation_params", None)
+    if isinstance(params, dict):
+        # Detach shallow copy (e.g. xyz_grid.py copy(p)) so Cell 1's TRT infotext never leaks into Cell 2.
+        params = dict(params)
+        for k in TRT_INFOTEXT_KEYS:
+            params.pop(k, None)
+        p.extra_generation_params = params
+
+
 def new_batch():  # each batch starts on the engine that fits it best, not the one the last batch ended on
+    global _pass_index
     _last_used.clear()
+    had_passes = False
+    with _diag_lock:
+        if _last_run["passes"]:
+            had_passes = True
+            _last_run["passes"].clear()
+            _last_run["vae"].pop("decode", None)
+            _pass_index = 0
+    if had_passes:
+        proc = _generation() if _generation is not None else None
+        _detach_and_clear_infotext(proc)
 
 
 _generation = None
@@ -3149,7 +3699,7 @@ _generation_thread = None
 
 def _note_speed_hacks(schedule):
     p = _generation() if _generation is not None else None
-    if p is not None:
+    if p is not None and isinstance(getattr(p, "extra_generation_params", None), dict):
         p.extra_generation_params["TensorRT"] = SPEED_HACKS
         p.extra_generation_params[INFOTEXT[FULL_START]] = round(schedule.warmup * 100)
         p.extra_generation_params[INFOTEXT[FULL_END]] = round(schedule.tail * 100)
@@ -3161,6 +3711,8 @@ def new_generation(p=None):
     end_pass()
     common.new_generation()
     _latest_sigmas = None
+    _reset_diagnostics()
+    _detach_and_clear_infotext(p)
     _generation = weakref.ref(p) if p is not None else None
     _generation_thread = threading.get_ident()
     if setting() not in (AUTOMATIC, SPEED_HACKS):

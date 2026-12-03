@@ -303,9 +303,18 @@ class Schedule:
         if kept is None:
             return
         moved = None
+        if len(prompt) != len(kept[2]):
+            self.deep.pop((slot, key), None)
+            return
         for t, reference in zip(prompt, kept[2]):
             r = reference[0]
+            if (t is None) != (r is None):
+                self.deep.pop((slot, key), None)
+                return
             if t is not None and r is not None:
+                if t.shape != r.shape or t.device != r.device:
+                    self.deep.pop((slot, key), None)
+                    return
                 t_ver = tensor_version(t)
                 if (
                     t_ver is not None

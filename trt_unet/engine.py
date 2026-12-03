@@ -266,7 +266,9 @@ class Engine:
         self._graph_warmup_key = None
         self._graph_streams = set()
         self._graph_failed = set()
+        self._graph_static_zeros = set()
         self._bound_ptrs = {}
+        self._zero_buf = None
         self._active_key = None
         self._reset_context_state()
         Engine.instances.add(self)
@@ -276,6 +278,7 @@ class Engine:
         self._graph_in = self._graph_out = None
         self._graph_warmup_key = None
         self._graph_streams.clear()
+        self._graph_static_zeros.clear()
         self._bound_ptrs.clear()
 
     def _drop_alt(self):
@@ -427,6 +430,7 @@ class Engine:
                 self.context = None  # before the engine it belongs to
                 self.engine = None
         self._reset_context_state()
+        self._zero_buf = None
         self.arena.release()
         if self.extra:
             gpu.unloaded(self.owner, self.extra)
@@ -959,8 +963,19 @@ class Engine:
                 t = outputs[name] = given
             else:
                 t = outputs[name] = torch.empty(shape, dtype=dtype, device=dev)
-            t.copy_(self._graph_out[name])
+            if t.numel():
+                t.copy_(self._graph_out[name])
         return outputs
+
+    def _tensor_ptr(self, t: torch.Tensor, dev) -> int:
+        # PyTorch returns data_ptr() == 0 for 0-element tensors, which TensorRT 11 rejects in set_tensor_address.
+        ptr = t.data_ptr()
+        if ptr:
+            return ptr
+        buf = self._zero_buf
+        if buf is None or buf.device != dev:
+            buf = self._zero_buf = torch.empty((16,), dtype=torch.uint8, device=dev)
+        return buf.data_ptr()
 
     def _try_capture_graph(self, feed: dict, shapes: dict, skey, stream: int, into, dev):
         ctx = self.context
@@ -982,12 +997,13 @@ class Engine:
             sin = {name: torch.empty(shapes[name], dtype=dtype, device=dev) for name, dtype in self._inputs}
             sout = {name: torch.empty(out_shapes[name], dtype=dtype, device=dev) for name, dtype in self._outputs}
             for name, _ in self._inputs:
-                sin[name].copy_(feed[name])
-                ptr = sin[name].data_ptr()
+                if sin[name].numel():
+                    sin[name].copy_(feed[name])
+                ptr = self._tensor_ptr(sin[name], dev)
                 ctx.set_tensor_address(name, ptr)
                 self._bound_ptrs[name] = ptr
             for name, _ in self._outputs:
-                ptr = sout[name].data_ptr()
+                ptr = self._tensor_ptr(sout[name], dev)
                 ctx.set_tensor_address(name, ptr)
                 self._bound_ptrs[name] = ptr
             LOGGER.clear()
@@ -1006,6 +1022,8 @@ class Engine:
                         for t in sout.values():
                             if t.is_cuda:
                                 t.record_stream(s_obj)
+                        if self._zero_buf is not None and self._zero_buf.is_cuda:
+                            self._zero_buf.record_stream(s_obj)
                         if self.arena.memory is not None and self.arena.memory.is_cuda:
                             self.arena.memory.record_stream(s_obj)
                 capturing = False
@@ -1024,6 +1042,7 @@ class Engine:
                 g.replay()
             self._graph, self._graph_key, self._graph_arena_version = g, skey, self.arena.version
             self._graph_in, self._graph_out = sin, sout
+            self._graph_static_zeros = {name for name, _ in self._inputs if getattr(feed[name], "_trt_static_zero", False)}
             return self._copy_graph_outputs(dev, into)
         except Exception as e:
             g = sin = sout = None
@@ -1035,10 +1054,12 @@ class Engine:
             return None
 
     def _infer_prepared(self, feed: dict, shapes: dict, skey, profile: int, stream: int, into, dev) -> dict:
+        has_ref_kv = "ref_kv" in shapes and len(shapes["ref_kv"]) >= 4 and shapes["ref_kv"][3] > 0
         can_graph = (
             self.use_cuda_graph
             and CUDA_GRAPH
             and not PROFILE
+            and not has_ref_kv
             and dev.type == "cuda"
             and skey not in self._graph_failed
             and (stream == 0 or torch.cuda.current_stream(dev).cuda_stream == stream)
@@ -1051,8 +1072,18 @@ class Engine:
             and self.arena.memory is not None
         ):
             caller_s = torch.cuda.current_stream(dev)
+            sz = self._graph_static_zeros
             for name, _ in self._inputs:
-                self._graph_in[name].copy_(feed[name])
+                t = feed[name]
+                if not t.numel():
+                    continue
+                if getattr(t, "_trt_static_zero", False):
+                    if name not in sz:
+                        self._graph_in[name].copy_(t)
+                        sz.add(name)
+                else:
+                    sz.discard(name)
+                    self._graph_in[name].copy_(t)
             with _non_default_stream(dev, stream):
                 exec_s = torch.cuda.current_stream(dev)
                 for s_obj in (caller_s, exec_s):
@@ -1065,6 +1096,8 @@ class Engine:
                         for t in self._graph_out.values():
                             if t.is_cuda:
                                 t.record_stream(s_obj)
+                        if self._zero_buf is not None and self._zero_buf.is_cuda:
+                            self._zero_buf.record_stream(s_obj)
                         if self.arena.memory is not None and self.arena.memory.is_cuda:
                             self.arena.memory.record_stream(s_obj)
                 self._graph.replay()
@@ -1093,7 +1126,7 @@ class Engine:
         ctx = self.context
         bound = self._bound_ptrs
         for name, _ in self._inputs:
-            ptr = feed[name].data_ptr()
+            ptr = self._tensor_ptr(feed[name], dev)
             if bound.get(name) != ptr:
                 ctx.set_tensor_address(name, ptr)
                 bound[name] = ptr
@@ -1108,7 +1141,7 @@ class Engine:
                 t = outputs[name] = given
             else:
                 t = outputs[name] = torch.empty(shape, dtype=dtype, device=dev)
-            ptr = t.data_ptr()
+            ptr = self._tensor_ptr(t, dev)
             if bound.get(name) != ptr:
                 ctx.set_tensor_address(name, ptr)
                 bound[name] = ptr

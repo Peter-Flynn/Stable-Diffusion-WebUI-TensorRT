@@ -441,22 +441,26 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
     if arch.is_dit:
         prec = precision or store.active_precision(arch, patcher)
         return _export_dit_onnx(arch, patcher, folder, device, prec)
+    prec = precision or (store.active_precision(arch, patcher) if arch.supports_precision else quant.FP16)
+    act_dtype = quant.compute_dtype(prec) if (arch.supports_precision and prec) else dtype
+    q_prec = prec if quant.is_quantized_precision(prec) else None
     try:
-        fresh_u = compat.fresh_unet(unet_config(patcher), device, dtype, shared=True)
+        fresh_u = compat.fresh_unet(unet_config(patcher), device, act_dtype, shared=True)
     except TypeError:
-        fresh_u = compat.fresh_unet(unet_config(patcher), device, dtype)
+        fresh_u = compat.fresh_unet(unet_config(patcher), device, act_dtype)
     unet = _randomize(fresh_u, device)
     names = [n for n in INPUTS if n != "y" or arch.adm_channels]
     inputs = [
-        torch.randn(2, arch.in_channels, 32, 40, dtype=dtype, device=device),
+        torch.randn(2, arch.in_channels, 32, 40, dtype=act_dtype, device=device),
         torch.rand(2, device=device) * 999,  # FP32: FP16 can't represent fractional timesteps near 1000
-        torch.randn(2, 77, arch.context_dim, dtype=dtype, device=device),
+        torch.randn(2, 77, arch.context_dim, dtype=act_dtype, device=device),
     ]
     if arch.adm_channels:
-        inputs.append(torch.randn(2, arch.adm_channels, dtype=dtype, device=device))
+        inputs.append(torch.randn(2, arch.adm_channels, dtype=act_dtype, device=device))
     paths = {"unet": os.path.join(folder, "unet.onnx"), "shallow": os.path.join(folder, "shallow.onnx")}
     axes = {k: v for k, v in DYNAMIC_AXES.items() if k in names or k == "latent"}
-    logger.info(f"Exporting the {arch.name} UNet to ONNX.")
+    prec_note = f" ({quant.LABELS.get(prec, prec)})" if (arch.supports_precision and prec) else ""
+    logger.info(f"Exporting the {arch.name} UNet to ONNX{prec_note}.")
     shallow = True
     unet_model = shallow_model = None
     with _traceable_attention(), fast_weightless_export(), quiet_warnings():
@@ -491,11 +495,25 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
     del unet, inputs, deep
     _release_export_memory()
     loaded = _loaded_shapes(patcher)
-    result = {"unet": _weightless_graph(paths["unet"], names, (exported, loaded), model=unet_model, fuse_linears=True), "shallow": None, "deep": info}
+    wb_unet = []
+    result = {
+        "unet": _weightless_graph(
+            paths["unet"], names, (exported, loaded),
+            quantize_precision=q_prec, act_dtype=act_dtype, weight_bytes_out=wb_unet, arch=arch, model=unet_model, fuse_linears=True,
+        ),
+        "shallow": None,
+        "deep": info,
+        "weight_bytes": wb_unet[0] if wb_unet else None,
+        "precision": prec,
+    }
     del unet_model
     if shallow and shallow_model is not None:
         try:
-            result["shallow"] = _weightless_graph(paths["shallow"], names + ["deep", *fresh.INPUTS], (exported, loaded), model=shallow_model, fuse_linears=True)
+            # Shallow has 0 eligible SpatialTransformer Linears and stays unquantized in act_dtype to match deep.
+            result["shallow"] = _weightless_graph(
+                paths["shallow"], names + ["deep", *fresh.INPUTS], (exported, loaded),
+                act_dtype=act_dtype, arch=arch, model=shallow_model, fuse_linears=True,
+            )
         except Exception as e:
             logger.warning(f"Couldn't prepare the UNet's Speed Hacks part, so these engines are built without it: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
     return result
@@ -925,7 +943,19 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
 SHALLOW_SHARE = 0.15
 
 
-def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=None, mode=store.PER_PROFILE, profiles=None, precision: str = None) -> dict:
+def build(
+    arch: Arch,
+    patcher,
+    todo: list,
+    optimization_level=None,
+    progress=None,
+    mode=store.PER_PROFILE,
+    profiles=None,
+    precision: str = None,
+    *,
+    force: bool = False,
+    vae_only: bool = False,
+) -> dict:
     from . import runtime
     from . import vae as vae_mod
     from . import vae_build
@@ -939,12 +969,12 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
     folder = store.work_dir(arch)
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder, exist_ok=True)
-    prec = (precision or store.active_precision(arch, patcher)) if arch.is_dit else None
+    prec = (precision or store.active_precision(arch, patcher)) if arch.supports_precision else None
     records, result, memory_warnings, hack_errors = [], {"ok": True}, 0, []
     before = {r.engine_key: r for r in store.engines(arch.id, precision=prec)}
-    vae_part = vae_mod.needs_build(arch, profiles) if profiles else ""
+    vae_part = vae_mod.needs_build(arch, profiles, force=bool(force)) if profiles else ""
     merged = mode == store.MERGED
-    groups = ([todo] if todo else []) if merged else [[item] for item in todo]
+    groups = [] if vae_only else (([todo] if todo else []) if merged else [[item] for item in todo])
     total = len(groups) + (1 if vae_part else 0)
     vae_record = vae_error = None
     module = getattr(getattr(patcher, "model", None), "diffusion_model", None)
@@ -962,7 +992,7 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
                     result = {"ok": False, "error": "cancelled"}
                     break
                 start = time.time()
-                prec_note = f" [{quant.LABELS.get(prec, prec)}]" if arch.is_dit else ""
+                prec_note = f" [{quant.LABELS.get(prec, prec)}]" if (arch.supports_precision and prec) else ""
                 what = f"merged {arch.name} engine{prec_note}" if merged else f"{arch.name} engine for profile {group[0][0] + 1}{prec_note}"
                 step = shallow_step = None
                 if progress:
@@ -974,7 +1004,7 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
                 unet_opt = optimization_level
                 if unet_opt is None and not arch.is_dit and not os.environ.get("TRT_EXTENSION_OPT_LEVEL", "").strip():
                     unet_opt = 2
-                unet_dist = True if not arch.is_dit and not os.environ.get("TRT_EXTENSION_DISTRIBUTIVE", "").strip() else None
+                unet_dist = True if not arch.is_dit and len(unet_shapes) <= 1 and not os.environ.get("TRT_EXTENSION_DISTRIBUTIVE", "").strip() else None
                 job = {
                     "onnx": os.path.join(folder, "unet.onnx"),
                     "plan": os.path.join(folder, "engine.plan"),
@@ -1036,7 +1066,7 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
                     meta = {"mode": store.MERGED, "profiles": [p.to_dict() for _, p in group], "indexes": [i for i, _ in group], "shapes": unet_shapes}
                 else:
                     meta = {"mode": store.PER_PROFILE, "profile": group[0][1].to_dict(), "index": group[0][0], "shapes": unet_shapes[0]}
-                weight_bytes = int(graphs["weight_bytes"]) if arch.is_dit else sum(math.prod(s) * 2 for s in shapes.values())
+                weight_bytes = int(graphs["weight_bytes"]) if graphs.get("weight_bytes") is not None else sum(math.prod(s) * 2 for s in shapes.values())
                 meta.update({
                     "weights": job["weights"],
                     "weight_bytes": weight_bytes,
@@ -1047,14 +1077,15 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
                     "gpu_name": torch.cuda.get_device_name(common.device()),
                     "created": time.strftime("%Y-%m-%d %H:%M"),
                 })
-                if arch.is_dit:
+                if arch.supports_precision and prec:
                     meta["precision"] = prec
                 if hacks:
                     meta["speed_hacks"] = hacks
                 elif expect_shallow:
                     meta["speed_hacks_error"] = hack_error
                     base_k = store.merged_key([p for _, p in group]) if merged else store.profile_key(group[0][1])
-                    replaced = before.get(base_k)
+                    lookup_k = f"{prec}-{base_k}" if (arch.supports_precision and prec) else base_k
+                    replaced = before.get(lookup_k)
                     meta["speed_hacks_retried"] = replaced is not None and "speed_hacks_error" in replaced.meta
                 records.append(store.save(arch, job["plan"], meta, shallow_plan))
                 logger.info(f"Built the {what} in {duration(time.time() - start)} ({gib(records[-1].disk_bytes)}).")
@@ -1065,7 +1096,7 @@ def build(arch: Arch, patcher, todo: list, optimization_level=None, progress=Non
                     start = time.time()
                     logger.info(f"Building the engines for {vae_part}.")
                     step = (lambda f, t: progress((len(groups) + f) / total, f"VAE: {t}")) if progress else None
-                    vae_record, vae_error, skipped = vae_build.build(arch, profiles, folder, optimization_level, step)
+                    vae_record, vae_error, skipped = vae_build.build(arch, profiles, folder, optimization_level, step, force=bool(force))
                     memory_warnings += skipped
                     if vae_record is not None:
                         logger.info(f"Built the VAE engines in {duration(time.time() - start)}.")

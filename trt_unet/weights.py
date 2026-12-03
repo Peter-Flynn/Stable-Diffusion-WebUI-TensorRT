@@ -111,6 +111,8 @@ class EffectiveWeights:
         self.base_version = (_Same(self.module), self._fingerprint())
         self._base_sig = (self.base_version, None)
         self._base_act_sig = (self.base_version, "act_scale", ())
+        self._last_act_scale_sig = None
+        self._act_scale_frozen_sig = None
 
     def refresh(self, *, keep_act_scales: bool = False):  # reForge/Neo replaces the module's parameters when it loads or unloads it
         self.params = compat.module_params(self.module)
@@ -119,8 +121,13 @@ class EffectiveWeights:
         self.wrappers = getattr(self.patcher, "weight_wrapper_patches", {}) or {}
         self._all_patches_sig = None
         self._sig_cache = {}
-        if not keep_act_scales:
+        if keep_act_scales:
+            if getattr(self, "_act_scale_frozen_sig", None) is None and hasattr(self, "base_version"):
+                self._act_scale_frozen_sig = getattr(self, "_last_act_scale_sig", None) or (self.base_version, "act_scale", self.all_patches_signature())
+        else:
             self._act_scales = {}
+            self._act_scale_frozen_sig = None
+            self._last_act_scale_sig = None
         self._native_act_cache = {}
 
     def _patches_for(self, name: str):
@@ -210,10 +217,14 @@ class EffectiveWeights:
         return bool(self._patches_for(name))
 
     def signature(self, name: str):
-        if not self.patches and not self.wrappers:
-            return self._base_act_sig if quant.is_act_scale_weight(name) else self._base_sig
         if quant.is_act_scale_weight(name):
-            return (self.base_version, "act_scale", self.all_patches_signature())
+            if self._act_scale_frozen_sig is not None:
+                return self._act_scale_frozen_sig
+            sig = self._base_act_sig if (not self.patches and not self.wrappers) else (self.base_version, "act_scale", self.all_patches_signature())
+            self._last_act_scale_sig = sig
+            return sig
+        if not self.patches and not self.wrappers:
+            return self._base_sig
         parts = quant.split_fused_weight_name(name)
         if parts is not None:
             if not any((PREFIX + p) in self.patches or (PREFIX + p) in self.wrappers for p in parts):

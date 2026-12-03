@@ -24,9 +24,11 @@ NAMES = {
     "SDXL": "SDXL",
     "SDXLRefiner": "SDXL Refiner",
     "SSD1B": "SSD-1B",
+    "Mugen": "Mugen",
     **{fam: lbl for s in dit_specs.all_specs() for fam, lbl in s.families.items()},
 }
 KINDS = ("unet",) + tuple(s.kind for s in dit_specs.all_specs())
+_UNET_QUANT_PREFIXES = ("input_blocks.", "middle_block.", "output_blocks.")
 _QUANT_PREFIXES = {s.kind: s.quant_prefixes for s in dit_specs.all_specs() if s.quant_prefixes}
 # Uniform INT8 activations clip severely after unbounded / extreme-dynamic-range FFN activations.
 _INT8_SKIP = {s.kind: s.int8_skip_substrings for s in dit_specs.all_specs() if s.int8_skip_substrings}
@@ -48,11 +50,16 @@ class Arch:
     latent_ndim: int = 4
     has_guidance: bool = False
     context_extra: tuple = ()
+    out_channels: int = 0
 
     @property
     def name(self) -> str:
         base = NAMES.get(self.family, self.family)
-        return f"{base} Inpaint" if not self.is_dit and self.in_channels > 4 else base
+        if not self.is_dit:
+            is_inpaint = (self.in_channels > self.out_channels) if self.out_channels > 0 else (self.in_channels > 4 and self.family != "Mugen")
+            if is_inpaint:
+                return f"{base} Inpaint"
+        return base
 
     @property
     def label(self) -> str:
@@ -63,6 +70,10 @@ class Arch:
         return self.kind != "unet"
 
     @property
+    def supports_precision(self) -> bool:
+        return self.is_dit or self.kind == "unet"
+
+    @property
     def allow_context_repeat(self) -> bool:
         spec = dit_specs.spec_for(self.kind)
         return True if spec is None else spec.allow_context_repeat
@@ -70,7 +81,9 @@ class Arch:
     @property
     def quant_prefixes(self) -> tuple:
         spec = dit_specs.spec_for(self.kind)
-        return spec.quant_prefixes if spec is not None else ()
+        if spec is not None:
+            return spec.quant_prefixes
+        return _UNET_QUANT_PREFIXES if self.kind == "unet" else ()
 
     @property
     def int8_skip_substrings(self) -> tuple:
@@ -101,6 +114,8 @@ class Arch:
             del d["context_extra"]
         else:
             d["context_extra"] = list(self.context_extra)
+        if not self.out_channels:
+            del d["out_channels"]
         # Keep legacy UNet metadata byte-identical to existing on-disk JSON files.
         if self.kind == "unet" and self.downscale == 8 and self.latent_ndim == 4:
             for k in ("kind", "downscale", "latent_ndim"):
@@ -135,6 +150,9 @@ class Arch:
         raw_ce = d.get("context_extra", ())
         if not isinstance(raw_ce, (list, tuple)) or any(not common.is_int(v, 1) for v in raw_ce):
             raise ValueError(f"invalid arch context_extra: {raw_ce!r}")
+        out_ch = d.get("out_channels", 0)
+        if not common.is_int(out_ch, 0):
+            raise ValueError(f"invalid arch out_channels: {out_ch!r}")
         return cls(
             id=id_,
             family=family,
@@ -143,6 +161,7 @@ class Arch:
             latent_ndim=latent_ndim,
             has_guidance=has_guidance,
             context_extra=tuple(int(v) for v in raw_ce),
+            out_channels=int(out_ch),
             **ints,
         )
 
@@ -182,7 +201,10 @@ def _supported(module, patcher):
         return None
     ratio = getattr(getattr(mc, "latent_format", None), "spacial_downscale_ratio", None)
     if mod_type is compat.unet_class() and not getattr(module, "predict_codebook_ids", False):
-        if ratio not in (None, 8):  # reject 16x UNets like Mugen
+        # Mugen uses an 8x 32-ch SDXL UNet paired with AutoencoderKLFlux2(mugen=True), even though
+        # huggingface_guess.latent.SDXL_Flux2 inherits spacial_downscale_ratio=16 from Flux2.
+        is_mugen = type(mc).__name__ == "Mugen" or type(getattr(mc, "latent_format", None)).__name__ == "SDXL_Flux2"
+        if ratio not in (None, 8) and not is_mugen:
             return None
         config = unet_config(patcher)
         in_ch, ctx = config.get("in_channels"), config.get("context_dim")
@@ -197,7 +219,11 @@ def _supported(module, patcher):
             return None
         adm = (config.get("adm_in_channels") or 0) if config.get("num_classes") == "sequential" else 0
         mult = 8 * 2 ** (len(config.get("channel_mult", (1, 2, 4, 4))) - 1)  # VAE 8x, then 2x per UNet downsampling
-        return config, dict(in_channels=int(in_ch), context_dim=int(ctx), adm_channels=int(adm), multiple=mult)
+        spec = dict(in_channels=int(in_ch), context_dim=int(ctx), adm_channels=int(adm), multiple=mult)
+        out_ch = config.get("out_channels")
+        if common.is_int(out_ch, 1) and int(out_ch) != 4:
+            spec["out_channels"] = int(out_ch)
+        return config, spec
 
     config = None
     for spec in dit_specs.all_specs():

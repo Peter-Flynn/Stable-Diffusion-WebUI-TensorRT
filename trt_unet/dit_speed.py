@@ -551,10 +551,20 @@ class DiTSchedule:
         self._readback.send(("move", bkey, st.last_full_index), torch.dist(prompt_tensor.float(), st.prompt.float()) / st.prompt_norm)
         return True
 
-    def plan_call(self, x: torch.Tensor, sigma: torch.Tensor, context: torch.Tensor, cond_or_uncond, prompt_ids: tuple, skip_blocks: tuple = ()) -> dict:
+    def plan_call(
+        self,
+        x: torch.Tensor,
+        sigma: torch.Tensor,
+        context: torch.Tensor,
+        cond_or_uncond,
+        prompt_ids: tuple,
+        skip_blocks: tuple = (),
+        ref_sig: tuple = (),
+    ) -> dict:
         if self.index is None:
             return {"mode": "full", "groups": [], "u": 0.0, "skey": None, "batched_1to1": False}
         self._ensure_decided()
+        cond_key = (prompt_ids, ref_sig) if ref_sig else prompt_ids
         b = x.shape[0]
         sver = tensor_version(sigma) if isinstance(sigma, torch.Tensor) else None
         if sver is not None and self._step_sigma is not None and sigma is self._step_sigma[0] and sver == self._step_sigma[1]:
@@ -581,7 +591,7 @@ class DiTSchedule:
             occ = self._tag_counts.get(itag, 0)
             self._tag_counts[itag] = occ + 1
             occs.append(occ)
-            bkey = (itag, occ, chunk, spatial, tuple(context.shape[1:]), prompt_ids)
+            bkey = (itag, occ, chunk, spatial, tuple(context.shape[1:]), cond_key)
             st = self.branches.get(bkey)
             if st is not None:
                 st.last_seen_index = self.index
@@ -594,7 +604,7 @@ class DiTSchedule:
             raw_groups.append((slice(start, end), bkey, itag == 1))
 
         occ_match = len(set(occs)) == 1
-        skey = (occs[0], chunk, spatial, prompt_ids) if occ_match else None
+        skey = (occs[0], chunk, spatial, cond_key) if occ_match else None
         if n_groups == 1 and raw_groups[0][2] and skey is not None:
             fc_chk = self._cfg.fresh_cond.get(skey)
             if fc_chk is not None and fc_chk[0] == self.index and not _same_latent(x[0:chunk], fc_chk[3]):

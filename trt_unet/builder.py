@@ -262,7 +262,7 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
     dist = job.get("distributive")
     if dist is None:
         dist = os.environ.get("TRT_EXTENSION_DISTRIBUTIVE", "").strip().lower() in ("1", "true", "yes")
-    if dist:
+    if dist and len(job["profiles"]) <= 1:
         with contextlib.suppress(Exception):
             config.set_flag(trt.BuilderFlag.DISTRIBUTIVE_INDEPENDENCE)
     free_b = _free_vram_bytes()

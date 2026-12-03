@@ -13,7 +13,7 @@ from .common import logger
 from .vae import (
     ENCODE_POST, ENCODE_PRE, ENCODE_STRIP, ENCODER, EXPONENT, POST, PRE, RETRY_SHARES, Record, config, digest, dtype_name,
     encoder_config, excess, folder, is_decoder_weight, is_encoder_weight, loaded_vae, parts_missing, path_prefix,
-    records_matching, remove_record, scaled, shapes_for, unsupported, vram_budget, wan_has_strips, wanted, weight_bytes, why_smaller,
+    records_matching, remove_record, scaled, shapes_for, unsupported, vae_scale, vram_budget, wan_has_strips, wanted, weight_bytes, why_smaller,
 )
 
 
@@ -117,7 +117,8 @@ def export_onnx(
             ENCODE_PRE: (pre_cls, ["image"], ["x", "q", "k", "v"], {"image": _LARGER, **{n: _AXES for n in ("x", "q", "k", "v")}}),
             ENCODE_POST: (post_cls, ["x", "attention"], ["moments"], {n: _AXES for n in ("x", "attention", "moments")}),
         }
-        first = torch.randn(1, cfg["in_channels"], 64, 64, dtype=dtype, device=device)
+        side = max(64, vae_scale(cfg) * 4)
+        first = torch.randn(1, cfg["in_channels"], side, side, dtype=dtype, device=device)
         pred = is_encoder_weight
     else:
         cfg = config(vae, ignore_circular=True)
@@ -209,9 +210,11 @@ def export_strips(vae, work: str, dtype, device, names, encoding: bool = False, 
     return result
 
 
-def build(arch, profiles: list, work: str, optimization_level=None, progress=None, vae=None):
+def build(arch, profiles: list, work: str, optimization_level=None, progress=None, vae=None, *, force: bool = False):
     from . import export
 
+    if getattr(arch, "kind", None) == "pid":
+        return None, "PixelDiT decodes in pixel space (no VAE engines needed)", 0
     vae = vae if vae is not None else loaded_vae()
     reason = "no VAE is loaded" if vae is None else unsupported(vae)
     if reason:
@@ -227,7 +230,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
         device = common.device()
         enc_kinds = [ENCODE_STRIP + k for k in enc_wanted["strips"]] if enc_wanted else []
         everything = [PRE, POST] + (list(ENCODER) if enc_wanted else []) + enc_kinds + list(strip_wanted)
-        old = next(iter(records_matching(arch.id, vae, dtype, ignore_circular=True)), None)
+        old = None if force else next(iter(records_matching(arch.id, vae, dtype, ignore_circular=True)), None)
         is_wan = wan_vae.is_wan_vae(vae)
         shapes, pre_asked, post_asked = {PRE: asked[PRE], POST: asked[POST]}, asked[PRE], asked[POST]
         if old is not None:
@@ -248,8 +251,9 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
         kinds_todo = [k for k in todo if k not in (PRE, POST) + ENCODER and not k.startswith(ENCODE_STRIP)]
 
         def log_capped(encoding: bool, target_cfg: dict, top: list, has_strips: bool):
-            scale = 1 if encoding else 8
-            wh, ww = max(p.height[2] for p in profiles) // 8 * (8 if encoding else 1), max(p.width[2] for p in profiles) // 8 * (8 if encoding else 1)
+            s = vae_scale(target_cfg)
+            scale = 1 if encoding else s
+            wh, ww = max(p.height[2] for p in profiles) // s * (s if encoding else 1), max(p.width[2] for p in profiles) // s * (s if encoding else 1)
             b, _, h, w = top
             if (h, w) != (wh, ww):
                 role, what = ("encoder", "encode") if encoding else ("decoder", "decode")
@@ -264,7 +268,8 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
             wan_dec_strips = is_wan and wan_has_strips(cfg, asked[POST]["x"], asked[PRE]["latent"], encoding=False) and asked[POST]["x"][2][3] >= asked[PRE]["latent"][2][3]
             log_capped(False, cfg, asked[POST]["x"][2], bool(strip_wanted) or wan_dec_strips)
         if ENCODE_PRE in todo:
-            wan_enc_strips = is_wan and wan_has_strips(enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"], enc_wanted["shapes"][ENCODE_POST]["x"], encoding=True) and enc_wanted["shapes"][ENCODE_PRE]["image"][2][3] >= enc_wanted["shapes"][ENCODE_POST]["x"][2][3] * 8
+            enc_s = vae_scale(enc_wanted["config"])
+            wan_enc_strips = is_wan and wan_has_strips(enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"], enc_wanted["shapes"][ENCODE_POST]["x"], encoding=True) and enc_wanted["shapes"][ENCODE_PRE]["image"][2][3] >= enc_wanted["shapes"][ENCODE_POST]["x"][2][3] * enc_s
             log_capped(True, enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"][2], bool(enc_wanted["strips"]) or wan_enc_strips)
         if old is not None and sorted(todo) != sorted(everything):
             logger.info(f"{len(everything) - len(todo)} of the {len(everything)} VAE engines already cover these sizes; building the rest.")
@@ -410,7 +415,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                     return plan_shapes, str(result.get("error"))
                 plan_shapes = smaller
                 b, _, h, w = plan_shapes[POST]["x"][2] if retry_part == POST else plan_shapes[ENCODE_PRE]["image"][2]
-                scale = 8 if retry_part == POST else 1
+                scale = vae_scale(cfg) if retry_part == POST else 1
                 logger.info(f"TensorRT found no kernels for the VAE {what} that fit in the VRAM free; trying again up to {w * scale}x{h * scale} ({b} at a time).")
             return plan_shapes, None
 
