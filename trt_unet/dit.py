@@ -215,22 +215,18 @@ def anima_traceable_forward(
     fp32_residual: bool = False,
     attn_fn=None,
 ):
-    b, c, t, _, _ = x.shape
+    b = x.shape[0]
     compute_dtype = x.dtype
     ps, pt = module.patch_spatial, module.patch_temporal
-    if module.x_embedder.dim > module.in_channels * ps * ps * pt:
-        x_in, c_in = torch.cat([x, torch.zeros_like(x[:, :1])], dim=1), c + 1
-    else:
-        x_in, c_in = x, c
-    h_p, w_p = rope.shape[1], rope.shape[2]
-    patches = x_in.reshape(b, c_in, t // pt, pt, h_p, ps, w_p, ps).permute(0, 2, 4, 6, 1, 3, 5, 7).reshape(b, -1, c_in * pt * ps * ps)
-    x_seq = module.x_embedder.proj[1](patches)
+    pad_c = module.x_embedder.dim - module.in_channels * ps * ps * pt
+    x_in = F.pad(x, (0, pad_c)) if pad_c > 0 else x
+    x_seq = module.x_embedder.proj[1](x_in)
 
     t_sin = _sinusoidal_emb(timesteps.reshape(-1).float(), module.t_embedder[0].num_channels // 2).reshape(b, 1, -1).to(compute_dtype)
     t_emb, adaln_lora = module.t_embedder[1](t_sin)
     t_emb = _rms_norm_fp32(t_emb, module.t_embedding_norm.weight, _norm_eps(module.t_embedding_norm, 1e-6), out_dtype=compute_dtype)
     t_silu = F.silu(t_emb)
-    rope_seq = _rope_pair(rope.reshape(1, -1, 1, rope.shape[-2], 2))
+    rope_seq = _rope_pair(rope)
 
     x_res = x_seq.float() if (fp32_residual or compute_dtype == torch.float16) else x_seq
     for block in module.blocks:
@@ -238,9 +234,7 @@ def anima_traceable_forward(
 
     fl = module.final_layer
     shift_f, scale_f = (_anima_adaln(fl.adaln_modulation, t_emb, t_silu) + adaln_lora[:, :, : 2 * fl.hidden_size]).chunk(2, dim=-1)
-    out = fl.linear(_adaln_layer_norm_fp32(x_res, scale_f, shift_f, 1e-6, compute_dtype))
-    out_c = module.out_channels
-    return out.reshape(b, 1, h_p, w_p, ps, ps, pt, out_c).permute(0, 7, 1, 6, 2, 4, 3, 5).reshape(b, out_c, pt, h_p * ps, w_p * ps)
+    return fl.linear(_adaln_layer_norm_fp32(x_res, scale_f, shift_f, 1e-6, compute_dtype))
 
 
 # ---------------------------------------------------------------------------
@@ -983,16 +977,49 @@ def _unpatchify_2d(toks: torch.Tensor, h: int, w: int, ps: int, out_c: int) -> t
     return toks.transpose(1, 2).reshape(b, out_c, h, w)
 
 
-def anima_rope(module, h_lat: int, w_lat: int, device, cache: dict = None) -> torch.Tensor:
+def anima_rope(module, h_lat: int, w_lat: int, device, cache: dict = None, *, n_frames: int = 1) -> torch.Tensor:
     ps = module.patch_spatial
     h_p, w_p = h_lat // ps, w_lat // ps
-    key = ("anima", h_p, w_p, str(device))
+    key = ("anima_flat", int(n_frames), h_p, w_p, str(device))
     if cache is not None and key in cache:
         return cache[key]
-    dummy = torch.empty((1, 1, h_p, w_p, 1), device=device, dtype=torch.float32)
+    dummy = torch.empty((1, int(n_frames), h_p, w_p, 1), device=device, dtype=torch.float32)
     pe = module.pos_embedder(dummy, device=device)
-    rope = torch.stack([pe[..., 0, 0], pe[..., 1, 0]], dim=-1).reshape(1, h_p, w_p, 1, -1, 2).contiguous()
+    rope = torch.stack([pe[..., 0, 0], pe[..., 1, 0]], dim=-1).reshape(1, int(n_frames) * h_p * w_p, 1, -1, 2).contiguous()
     return _rope_cache_put(cache, key, rope)
+
+
+def _anima_patchify_5d(x: torch.Tensor, ps: int) -> torch.Tensor:
+    b, c, t, h, w = x.shape
+    h_p, w_p = h // ps, w // ps
+    return x.reshape(b, c, t, h_p, ps, w_p, ps).permute(0, 2, 3, 5, 1, 4, 6).reshape(b, t * h_p * w_p, c * ps * ps)
+
+
+def anima_pack_and_rope(module, x: torch.Tensor, refs, device, cache: dict = None) -> tuple:
+    # x: (B, C, 1, h_pad, w_pad) already circular-padded to patch_spatial by Pass.run.
+    ps = int(getattr(module, "patch_spatial", 2) or 2)
+    b, _, t0, h_lat, w_lat = x.shape
+    parts = [_anima_patchify_5d(x, ps)]
+    total_t = t0
+    for ref in refs or ():
+        rt = ref.to(device=x.device, dtype=x.dtype)
+        if rt.shape[0] == 1 and b > 1:
+            rt = rt.expand(b, *rt.shape[1:])
+        elif rt.shape[0] != b and rt.shape[0] > 0 and b % rt.shape[0] == 0:
+            rt = rt.repeat(b // rt.shape[0], 1, 1, 1, 1)
+        rt = _pad_to_patch(rt, ps, mode="circular")
+        parts.append(_anima_patchify_5d(rt, ps))
+        total_t += int(rt.shape[2])
+    img_all = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+    rope = anima_rope(module, h_lat, w_lat, device, cache, n_frames=total_t)
+    return img_all.contiguous(), rope
+
+
+def anima_unpack(out: torch.Tensor, h_lat: int, w_lat: int, ps: int, out_c: int) -> torch.Tensor:
+    b = out.shape[0]
+    h_p, w_p = h_lat // ps, w_lat // ps
+    n_img = h_p * w_p
+    return out[:, :n_img].reshape(b, h_p, w_p, ps, ps, 1, out_c).permute(0, 6, 5, 1, 3, 2, 4).reshape(b, out_c, 1, h_lat, w_lat)
 
 
 def moss_rope(module, h: int, w: int, text_len: int, device, cache: dict = None, *, f_offset: int = 0) -> tuple:

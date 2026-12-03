@@ -94,7 +94,11 @@ def _took_key(model, x, unet_batch: int = None) -> tuple:
     found = _call_shapes(model, shape, unet_batch=unet_batch, refs=refs)
     batch = found[1]["sample"][0] if found is not None else (unet_batch if unet_batch is not None else 2 * b)
     if refs:
-        return (batch, h, w, sum(int(r.shape[-2]) * int(r.shape[-1]) for r in refs))
+        area = sum(
+            (max(1, int(r.shape[2])) if (arch.kind == "anima" and r.ndim == 5) else 1) * int(r.shape[-2]) * int(r.shape[-1])
+            for r in refs
+        )
+        return (batch, h, w, area)
     return (batch, h, w)
 
 
@@ -1037,7 +1041,7 @@ def _edit_dims_for(arch, h: int, w: int, refs=()) -> dict:
     return dit_specs.edit_dims(dit_specs.spec_for(arch.kind), h, w, refs)
 
 
-def _edit_supported(arch, records, refs, moss_method=None) -> tuple:
+def _edit_supported(arch, records, refs, moss_method=None, *, x=None) -> tuple:
     if not refs:
         return True, ""
     spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
@@ -1046,8 +1050,16 @@ def _edit_supported(arch, records, refs, moss_method=None) -> tuple:
     if spec.edit_mode == "ref_kv" and moss_method in ("index", "index_timestep_zero", None):
         return False, f"MOSS non-isolated reference mode ({moss_method!r})"
     for r in refs:
-        if not isinstance(r, torch.Tensor) or r.ndim not in (4, 5) or r.shape[1] != arch.in_channels:
+        if not isinstance(r, torch.Tensor) or r.ndim not in (4, 5) or r.shape[1] != arch.in_channels or r.numel() < 1:
             return False, "incompatible reference latents"
+        if arch.kind == "anima":
+            if r.ndim != 5 or r.shape[2] < 1:
+                return False, "incompatible Anima reference latents"
+            if x is not None and hasattr(x, "shape"):
+                if r.shape[-2:] != x.shape[-2:]:
+                    return False, "mismatched Anima reference spatial dimensions"
+                if r.shape[0] != 1 and x.shape[0] % r.shape[0] != 0:
+                    return False, "incompatible Anima reference batch size"
     if not records:
         return False, "reference images (Edit mode)"
     all_shapes = [s for r in records for s in r.profile_shapes]
@@ -1112,7 +1124,7 @@ def _unsupported(patcher, arch=None, records=(), *, x=None) -> str:
     if arch is not None and arch.is_dit:
         refs, _, moss_method = _get_edit_context()
         if refs:
-            ok, why = _edit_supported(arch, records, refs, moss_method)
+            ok, why = _edit_supported(arch, records, refs, moss_method, x=x)
             if not ok:
                 return why
     module = getattr(kmodel, "diffusion_model", None)
@@ -2632,7 +2644,15 @@ class Pass:
                                         if ev is None:
                                             continue
                                         if ek == "ref_latents":
-                                            extra_sub[ek] = [take(r) if (isinstance(r, torch.Tensor) and r.shape[0] == b) else r for r in ev]
+                                            sub_refs = []
+                                            for r in ev:
+                                                if isinstance(r, torch.Tensor) and r.shape[0] == b:
+                                                    sub_refs.append(take(r))
+                                                elif isinstance(r, torch.Tensor) and r.shape[0] > 1 and b % r.shape[0] == 0:
+                                                    sub_refs.append(take(r.repeat(b // r.shape[0], *([1] * (r.ndim - 1)))))
+                                                else:
+                                                    sub_refs.append(r)
+                                            extra_sub[ek] = sub_refs
                                         elif ek == "ref_kv":
                                             extra_sub[ek] = take(ev) if (isinstance(ev, torch.Tensor) and ev.shape[0] == b) else ev
                                         elif isinstance(ev, torch.Tensor):
@@ -3202,7 +3222,7 @@ def _wrap_dit_forward(original):
             dyn_refs, dyn_slots, moss_method = _get_edit_context()
             refs = dyn_refs if dyn_refs else ((extra_conds or {}).get("ref_latents") or ())
             if refs:
-                ok, why = _edit_supported(p.arch, [r for r, _ in p.slots], refs, moss_method)
+                ok, why = _edit_supported(p.arch, [r for r, _ in p.slots], refs, moss_method, x=x)
                 if not ok:
                     with contextlib.suppress(Fallback):
                         p.fall_back(f"TensorRT engines can't apply {why}")

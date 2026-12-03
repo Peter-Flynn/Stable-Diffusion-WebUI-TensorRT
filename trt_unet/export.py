@@ -1071,7 +1071,7 @@ def build(
                     "weights": job["weights"],
                     "weight_bytes": weight_bytes,
                     "stripped": result["stripped"],
-                    "graph": store.DIT_GRAPH_VERSION if arch.is_dit else store.GRAPH_VERSION,
+                    "graph": store.graph_version(arch),
                     "trt": common.trt_version(),
                     "gpu": common.gpu_tag(),
                     "gpu_name": torch.cuda.get_device_name(common.device()),

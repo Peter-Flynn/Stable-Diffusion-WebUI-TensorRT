@@ -129,9 +129,9 @@ def _disk_key(arch, dt=None, fp32_residual: bool = False):
         if getattr(arch, "is_dit", False):
             spec = dit_specs.spec_for(arch.kind)
             sk = int(bool(spec is not None and spec.skip_blocks))
-            return f"{arch.id}|{dt}|{int(bool(fp32_residual))}|g{store.DIT_GRAPH_VERSION}|s{sk}|{host}|torch {torch.__version__}"
+            return f"{arch.id}|{dt}|{int(bool(fp32_residual))}|g{store.graph_version(arch)}|s{sk}|{host}|torch {torch.__version__}"
         dt_part = f"|{dt}" if dt is not None and dt != torch.float16 else ""
-        return f"{arch.id}{dt_part}|g{store.GRAPH_VERSION}|{host}|torch {torch.__version__}"
+        return f"{arch.id}{dt_part}|g{store.graph_version(arch)}|{host}|torch {torch.__version__}"
     except Exception:
         return None
 

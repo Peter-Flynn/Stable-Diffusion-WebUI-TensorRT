@@ -21,6 +21,13 @@ SHALLOW = ".shallow.plan"
 MODES = (PER_PROFILE, MERGED)
 GRAPH_VERSION = 4  # 3: FP32 GroupNorm; 4: horizontal Linear fusion (Q/K/V and sibling projections)
 DIT_GRAPH_VERSION = 4  # 2: FP32-fused Q/K RMSNorm->RoPE; 3: sibling fusion; 4: single-engine DiT Edit Mode
+_ARCH_GRAPH_VERSIONS = {"anima": 5}  # 5: Anima flat_tokens Edit Mode
+
+
+def graph_version(arch: Arch = None) -> int:
+    if arch is None or not arch.is_dit:
+        return GRAPH_VERSION
+    return _ARCH_GRAPH_VERSIONS.get(arch.kind, DIT_GRAPH_VERSION)
 
 
 def root() -> str:
@@ -223,7 +230,7 @@ class Record:
 
     @property
     def stale_graph(self) -> bool:
-        want = DIT_GRAPH_VERSION if self.arch.is_dit else GRAPH_VERSION
+        want = graph_version(self.arch)
         g = self.meta.get("graph", 0)
         if not common.is_int(g) or g != want:
             return True
@@ -311,7 +318,7 @@ def _valid_shapes(shapes, arch: Arch = None, *, graph_version=None) -> bool:
         and spec.edit_mode == "flat_tokens"
         and graph_version is not None
         and common.is_int(graph_version)
-        and int(graph_version) < DIT_GRAPH_VERSION
+        and int(graph_version) < globals()["graph_version"](arch)
     )
     if legacy_flat:
         sample_dims = (3, arch.latent_ndim)
@@ -323,7 +330,7 @@ def _valid_shapes(shapes, arch: Arch = None, *, graph_version=None) -> bool:
     extra_ranks = spec.extra_input_ranks if spec is not None else {"y": 2, "rope": (5, 6), "rope_img": (5, 6), "rope_txt": 5}
     for opt_name, opt_dims in extra_ranks.items():
         if opt_name in shapes:
-            if legacy_flat and opt_name == "rope_img":
+            if legacy_flat and opt_name in ("rope_img", "rope"):
                 opt_dims = (5, 6)
             checks.append((opt_name, opt_dims))
     for name, dims in checks:

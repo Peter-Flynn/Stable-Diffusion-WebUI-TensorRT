@@ -121,11 +121,21 @@ def _head_dim_anima(module) -> int:
 
 def _anima_engine_extra(arch, profile, module, batch) -> dict:
     rh = _head_dim_anima(module) // 2
-    return {"rope": [[1, h // 16, w // 16, 1, rh, 2] for h, w in zip(profile.height, profile.width)]}
+    tok_dim = arch.in_channels * 4
+    ns = _flat_token_bounds(profile, arch.downscale * 2)
+    return {
+        "sample": [[b, n, tok_dim] for b, n in zip(batch, ns)],
+        "rope": [[1, n, 1, rh, 2] for n in ns],
+    }
 
 
-def _anima_call_extra(s, h, w, ctx_opt, module) -> dict:
-    return {"rope": (1, h // 2, w // 2, 1, s["rope"][0][4], 2)} if "rope" in s else {}
+def _anima_call_extra(s, h, w, ctx_opt, module, *, img_tokens: int = None) -> dict:
+    if "rope" not in s:
+        return {}
+    n = img_tokens if img_tokens is not None else (h // 2) * (w // 2)
+    if len(s["rope"][0]) == 5:
+        return {"rope": (1, n, 1, s["rope"][0][3], 2)}
+    return {"rope": (1, h // 2, w // 2, 1, s["rope"][0][4], 2)}
 
 
 def _anima_trace_inputs(arch, module, act_dtype, dev, side=None):
@@ -133,21 +143,30 @@ def _anima_trace_inputs(arch, module, act_dtype, dev, side=None):
     b = 1 if side is not None else 2
     h_p = (side // 2) if side is not None else 4
     w_p = h_p
+    n_tok = h_p * w_p
     s_txt = 512 if side is not None else 8
     mk = torch.empty if torch.device(dev).type == "meta" else torch.randn
     mk_t = torch.empty if torch.device(dev).type == "meta" else torch.rand
     inputs = (
-        mk(b, arch.in_channels, 1, h_p * 2, w_p * 2, dtype=act_dtype, device=dev),
+        mk(b, n_tok, arch.in_channels * 4, dtype=act_dtype, device=dev),
         mk_t(b, device=dev, dtype=torch.float32),
         mk(b, s_txt, arch.context_dim, dtype=act_dtype, device=dev),
-        mk(1, h_p, w_p, 1, rh, 2, dtype=torch.float32, device=dev),
+        mk(1, n_tok, 1, rh, 2, dtype=torch.float32, device=dev),
     )
-    axes = {**_base_axes(arch), "rope": {1: "patch_h", 2: "patch_w"}}
+    axes = {**_base_axes(arch, flat=True), "rope": {1: "img_tokens"}}
     return ["sample", "timesteps", "encoder_hidden_states", "rope"], inputs, axes
 
 
 def _anima_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None):
-    feed["rope"] = dit.anima_rope(module, h, w, device, rope_cache)
+    refs = (extra_conds or {}).get("ref_latents") or ()
+    img_all, rope = dit.anima_pack_and_rope(module, feed["sample"], refs, device, rope_cache)
+    feed["sample"] = img_all
+    feed["rope"] = rope
+
+
+def _anima_unpack(module, arch, out, h, w):
+    ps = int(getattr(module, "patch_spatial", 2) or 2)
+    return dit.anima_unpack(out, h, w, ps, out_channels(module, arch))
 
 
 def _anima_extract_call(module, arch, x, timesteps, context, fps=None, padding_mask=None, **kwargs):
@@ -1117,8 +1136,9 @@ SPECS = {
             fp4_fp8_fallback_suffixes=(".v_proj.weight",),
             sibling_groups=(("self_attn", ("q_proj", "k_proj", "v_proj")), ("cross_attn", ("k_proj", "v_proj"))),
             calib_shape=(16, 16, 16, 0.25),
-            extra_input_ranks={"rope": 6},
+            extra_input_ranks={"rope": 5},
             no_batch_repeat=frozenset({"rope"}),
+            edit_mode="flat_tokens",
             detect=_detect_anima,
             head_dim=_head_dim_anima,
             input_names=lambda a: ["sample", "timesteps", "encoder_hidden_states", "rope"],
@@ -1128,6 +1148,7 @@ SPECS = {
             trace_forward=lambda *a, **kw: dit.anima_traceable_forward(*a, **kw),
             runtime_extra_feed=_anima_runtime_feed,
             extract_call=_anima_extract_call,
+            unpack_output=_anima_unpack,
         ),
         DitSpec(
             kind="moss_image",
@@ -1416,7 +1437,9 @@ def edit_dims(spec, h: int, w: int, refs=()) -> dict:
         ps = spec.patch_spatial
         n = (h // ps) * (w // ps)
         for ref in refs:
-            if spec.kind == "krea2":
+            if spec.kind == "anima":
+                n += max(1, int(ref.shape[2]) if ref.ndim == 5 else 1) * (h // ps) * (w // ps)
+            elif spec.kind == "krea2":
                 n += (h // ps) * (w // ps)
             else:
                 rh, rw = int(ref.shape[-2]), int(ref.shape[-1])
