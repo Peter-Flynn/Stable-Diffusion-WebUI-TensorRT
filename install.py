@@ -16,8 +16,9 @@ def installed_tensorrt():
         name = (dist.metadata.get("Name") or "").lower().replace("_", "-")
         match = re.fullmatch(r"(tensorrt(?:-cu\d+)?)(-bindings)?", name)
         if match:
-            version = tuple(map(int, re.findall(r"\d+", dist.version)))
-            found.append((version, match.group(2) is None, match.group(1), dist.version))  # highest version first, then full package over -bindings
+            raw_ver = dist.version or ""
+            version = tuple(map(int, re.findall(r"\d+", raw_ver)))
+            found.append((version, match.group(2) is None, match.group(1), raw_ver))  # highest version first, then full package over -bindings
     return max(found)[2:] if found else (None, None)
 
 
@@ -66,7 +67,7 @@ def install():
     if package is None:
         target = _tensorrt_package()
         launch.run_pip(f"install {target}", target, live=True)
-    elif tuple(map(int, re.findall(r"\d+", version)[:2])) < MIN_TRT:
+    elif (tuple(map(int, re.findall(r"\d+", version or "")[:2])) + (0, 0))[:2] < MIN_TRT:
         target = _tensorrt_package(fallback=package)
         logger.info(f"Updating {package} {version} to {target}: this extension needs TensorRT {MIN_TRT[0]} or later.")
         launch.run_pip(f"install -U {target}", target, live=True)

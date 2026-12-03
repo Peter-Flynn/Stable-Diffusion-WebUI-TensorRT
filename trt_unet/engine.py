@@ -50,11 +50,11 @@ _DTYPES = {
 }
 for _trt_dt, _torch_dt in (
     (_TRT_INT8, torch.int8),
-    (_TRT_FP8, getattr(torch, "float8_e4m3fn", None)),
+    (_TRT_FP8, torch.float8_e4m3fn),
     (_TRT_UINT8, torch.uint8),
     (_TRT_E8M0, torch.uint8),
 ):
-    if _trt_dt is not None and _torch_dt is not None:
+    if _trt_dt is not None:
         _DTYPES[_trt_dt] = _torch_dt
 
 
@@ -255,6 +255,7 @@ class Engine:
         self.use_cuda_graph = bool(use_cuda_graph)
         self.engine = self.context = None
         self.extra = 0  # VRAM TensorRT took after load (context creation, first run), added to the owner's gpu._held
+        self.weight_names = ()
         self._inputs = ()
         self._outputs = ()
         self._is_twin = False
@@ -286,11 +287,15 @@ class Engine:
     def _drop_alt(self):
         alt, self._alt = self._alt, None
         if alt is not None:
-            alt._drop_context()
-            alt.engine = None
-            if alt.extra:
-                gpu.unloaded(alt.owner, alt.extra)
-                alt.extra = 0
+            self._release_alt(alt)
+
+    @staticmethod
+    def _release_alt(alt):
+        alt._drop_context()
+        alt.engine = None
+        if alt.extra:
+            gpu.unloaded(alt.owner, alt.extra)
+            alt.extra = 0
 
     def _reset_context_state(self):
         self._drop_graph()
@@ -456,468 +461,10 @@ class Engine:
     ASYNC_REFIT_CHUNK = 850
 
     def refit(self, names, tensor_for) -> float:
-        dev = common.device()
         names = list(names)
         if not names:
             return 0.0
-        with common.on_device(dev):
-            torch.cuda.synchronize(dev)
-            for other in list(Engine.instances):
-                if other.engine is self.engine:
-                    other._drop_context()
-            start = time.perf_counter()
-            batch_limit = 32 * 2**20  # bounds extra VRAM when spilling GPU weights to HOST on tight VRAM
-            if gpu.backend() == "cudaMallocAsync" and len(names) > self.ASYNC_REFIT_CHUNK:
-                n_chunks = math.ceil(len(names) / self.ASYNC_REFIT_CHUNK)
-                max_weights = math.ceil(len(names) / n_chunks)
-            else:
-                max_weights = len(names)
-            source = getattr(tensor_for, "__self__", None)
-            has_methods = lambda *ms: source is not None and all(callable(getattr(source, m, None)) for m in ms)
-            can_pipe = has_methods("needs_gpu", "base", "apply_on_gpu")
-            try:
-                free_b = max(0, common.free(dev, trim=False))
-                if can_pipe and common.pooled() and free_b < (768 << 20):
-                    common.trim()
-                    free_b = max(0, common.free(dev, trim=False))
-            except Exception:
-                free_b = 0
-            device_budget = max(0, (free_b - (512 << 20)) // 2)
-            use_device = device_budget >= (128 << 20)
-
-            has_fast_lora = can_pipe and has_methods("fast_lora", "apply_fast_lora")
-            has_quant_api = can_pipe and has_methods("quantize_on_gpu")
-            weight_set = set(self.weight_names)
-            names_set = set(names)
-            quant_bases = {quant.weight_name_of_scale(n) for n in self.weight_names if quant.is_weight_scale_weight(n)}
-            fast_map, gpu_buf_size, pin_size, use_dma = {}, 0, 0, False
-            if can_pipe:
-                stage_dt = torch.float16 if any(dt == torch.float16 for _, dt in getattr(self, "_outputs", ())) else None
-                gpu_stage_sizes, pin_stage_sizes, dma_pin_sizes = [], [], []
-                conv4d_count = 0
-                for n in names:
-                    if quant.is_any_scale_weight(n):
-                        continue
-                    if source.needs_gpu(n, stage_dt) or (has_quant_api and n in quant_bases):
-                        items = source.fast_lora(n) if has_fast_lora else None
-                        if items is not None:
-                            fast_map[n] = items
-                        plan = compat.staging_plan(source.base(n))
-                        if plan is not None:
-                            parts = list(plan[0]) + ([t for u, d, _ in items for t in (u, d)] if items is not None else [])
-                            packed = compat.plan_pack(parts, dev, dry=True)
-                            if packed is not None:
-                                gpu_stage_sizes.append(packed[1])
-                                if packed[2] > 0:
-                                    pin_stage_sizes.append(packed[2])
-                    elif DMA_REFIT and use_device and dev.type == "cuda":
-                        base = source.base(n)
-                        if isinstance(base, torch.Tensor) and not base.is_cuda:
-                            nb = base.numel() * base.element_size()
-                            if base.ndim == 4 and nb >= (1 << 20):
-                                conv4d_count += 1
-                            if (1 << 20) <= nb <= compat._PIN_POOL_CAP:
-                                dma_pin_sizes.append(nb)
-                        elif isinstance(base, compat.FusedBase) and all(
-                            isinstance(p, torch.Tensor) and not p.is_cuda for p in base.parts
-                        ):
-                            nb = sum(p.numel() * p.element_size() for p in base.parts)
-                            if (1 << 20) <= nb <= compat._PIN_POOL_CAP:
-                                dma_pin_sizes.append(nb)
-                if len(gpu_stage_sizes) >= 2:
-                    vram_cap = max(0, free_b - (256 << 20)) // (6 if quant_bases else 8)
-                    max_cap = 160 << 20 if quant_bases else (128 << 20)
-                    if vram_cap >= (4 << 20):
-                        gpu_buf_size = min(max_cap, max(gpu_stage_sizes), vram_cap)
-                        pin_size = min(gpu_buf_size, max(pin_stage_sizes)) if pin_stage_sizes else 0
-                # Conv2d UNets (SDXL/SD1.5) reformat 4D kernels on CPU in TensorRT, where single-pass HOST_async refit
-                # beats DEVICE refit; GEMM-dominated DiTs (Anima/MOSS/Flux) gain 1.4-1.6x from pinned-DMA DEVICE refit.
-                use_dma = DMA_REFIT and use_device and dev.type == "cuda" and conv4d_count < 4 and len(dma_pin_sizes) >= 2
-                if use_dma:
-                    pin_size = max(pin_size, min(compat._PIN_POOL_CAP, max(dma_pin_sizes)))
-
-            stager = compat.WeightStager(dev, gpu_buf_size, pin_size, dual_gpu=True)
-            done, pos = set(), 0
-            try:
-                with self._taking(), gpu.refit_pool():
-                    while pos < len(names):
-                        while pos < len(names) and names[pos] in done:
-                            pos += 1
-                        if pos >= len(names):
-                            break
-                        keep, gpu_batch, gpu_bytes = [], [], 0
-                        device_bytes, has_device = 0, False
-                        refitter = trt.Refitter(self.engine, LOGGER)
-                        try:
-                            for setting, value in REFITTER_SETTINGS.items():
-                                try:
-                                    setattr(refitter, setting, value)
-                                except (AttributeError, TypeError) as e:
-                                    if setting not in _unsettable:
-                                        _unsettable.add(setting)
-                                        logger.debug(f"Couldn't set the refitter's {setting}: {e}")
-
-                            def bind(name, proto, t, loc):
-                                nonlocal device_bytes, has_device
-                                if _is_packed_4bit(proto.dtype):
-                                    expected = (int(proto.size) + 1) // 2
-                                    if t.dtype != torch.uint8 or t.numel() != expected:
-                                        raise RuntimeError(
-                                            f"Packed 4-bit weight {name} has {t.numel()} bytes ({t.dtype}), "
-                                            f"expected {expected} uint8 bytes for {proto.size} elements"
-                                        )
-                                    count = int(proto.size)
-                                else:
-                                    if t.numel() != proto.size:
-                                        raise RuntimeError(f"Weight {name} has {t.numel()} values, the engine expects {proto.size}")
-                                    count = t.numel()
-                                keep.append(t)
-                                if not refitter.set_named_weights(name, trt.Weights(proto.dtype, t.data_ptr(), count), loc):
-                                    raise RuntimeError(f"TensorRT rejected weight {name}")
-                                if loc == trt.TensorLocation.DEVICE:
-                                    device_bytes += t.numel() * t.element_size()
-                                    has_device = True
-
-                            def flush():
-                                nonlocal gpu_bytes
-                                if not gpu_batch:
-                                    return
-                                if len(gpu_batch) == 1:
-                                    name, proto, t = gpu_batch.pop(0)
-                                    bind(name, proto, t.to("cpu").contiguous(), trt.TensorLocation.HOST)
-                                    gpu_bytes = 0
-                                    return
-                                by_dt = {}
-                                for name, proto, t in gpu_batch:
-                                    t_c = t.contiguous()
-                                    by_dt.setdefault(t_c.dtype, []).append((name, proto, t_c.reshape(-1), t_c.shape))
-                                gpu_batch.clear()
-                                gpu_bytes = 0
-                                for dt, items in by_dt.items():
-                                    if len(items) == 1:
-                                        name, proto, flat, shape = items[0]
-                                        bind(name, proto, flat.to("cpu").reshape(shape), trt.TensorLocation.HOST)
-                                        continue
-                                    try:
-                                        if dt.itemsize == 1 and dt != torch.uint8:
-                                            joined = torch.cat([flat.view(torch.uint8) for _, _, flat, _ in items]).to("cpu").view(dt)
-                                        else:
-                                            joined = torch.cat([flat for _, _, flat, _ in items]).to("cpu")
-                                    except (torch.cuda.OutOfMemoryError, RuntimeError):
-                                        while items:
-                                            name, proto, flat, shape = items.pop(0)
-                                            bind(name, proto, flat.to("cpu").reshape(shape), trt.TensorLocation.HOST)
-                                    else:
-                                        off = 0
-                                        for name, proto, flat, shape in items:
-                                            n = flat.numel()
-                                            bind(name, proto, joined[off : off + n].reshape(shape), trt.TensorLocation.HOST)
-                                            off += n
-
-                            def bind_tensor(name, proto, t, allow_device: bool = True):
-                                nonlocal gpu_bytes
-                                if t.is_cuda:
-                                    nb = t.numel() * t.element_size()
-                                    if allow_device and use_device and device_bytes + nb <= device_budget:
-                                        bind(name, proto, t, trt.TensorLocation.DEVICE)
-                                    else:
-                                        gpu_batch.append((name, proto, t))
-                                        gpu_bytes += nb
-                                        if gpu_bytes >= batch_limit:
-                                            flush()
-                                else:
-                                    bind(name, proto, t.contiguous(), trt.TensorLocation.HOST)
-
-                            def _act_scale_kind(name):
-                                w_name = quant.base_weight_name(name)
-                                if w_name not in weight_set:
-                                    t_name = quant.transposed_weight_name(w_name)
-                                    if t_name not in weight_set:
-                                        return quant.INT8
-                                    w_name = t_name
-                                return _quant_kind(refitter.get_weights_prototype(w_name).dtype) or quant.INT8
-
-                            def _proto_info(name, override=None):
-                                if override is not None and override[0] == name and override[1] is not None:
-                                    p, dt_ = override[1], override[2]
-                                else:
-                                    p, dt_ = refitter.get_weights_prototype(name), None
-                                return (name, p, dt_ if dt_ is not None else torch_dtype(p.dtype))
-
-                            def _quant_info(w_name, w_proto=None, override=None):
-                                if w_proto is None:
-                                    w_proto = refitter.get_weights_prototype(w_name)
-                                if _quant_kind(w_proto.dtype) is None:
-                                    return w_proto, None, None, None
-                                s_name = quant.scale_weight_name(w_name)
-                                has_s = (override is not None and override[0] == s_name) or s_name in weight_set
-                                s_info = _proto_info(s_name, override) if has_s else None
-                                qkind = _quant_kind(w_proto.dtype, s_info[1].dtype if s_info is not None else None)
-                                gs_name = quant.gscale_weight_name(w_name) if qkind == quant.FP4 else None
-                                gs_info = _proto_info(gs_name, override) if gs_name and gs_name in weight_set else None
-                                return w_proto, qkind, s_info, gs_info
-
-                            def put_quant(
-                                w_name,
-                                w_proto,
-                                qkind,
-                                s_info,
-                                gs_info=None,
-                                *,
-                                bind_w: bool = True,
-                                bind_s: bool = True,
-                                bind_gs: bool = True,
-                                gpu_base=None,
-                                gpu_lora=None,
-                                slot=None,
-                            ):
-                                if not has_quant_api:
-                                    raise RuntimeError(f"Quantized weight {w_name} requires EffectiveWeights")
-                                staged_slot = slot if gpu_base is not None else None
-                                if gpu_base is None:
-                                    gpu_base = compat.move_weight(source.base(w_name), dev)
-                                else:
-                                    stager.wait_ready(staged_slot)
-                                s_dt = (
-                                    s_info[2]
-                                    if s_info is not None
-                                    else (torch.float8_e4m3fn if qkind == quant.FP4 else (torch.uint8 if qkind == quant.MXFP8 else torch.float32))
-                                )
-                                res = source.quantize_on_gpu(
-                                    w_name,
-                                    gpu_base,
-                                    qkind,
-                                    s_dt,
-                                    gpu_lora=gpu_lora,
-                                    gscale_dtype=gs_info[2] if gs_info is not None else None,
-                                    device=dev,
-                                )
-                                stager.mark_used(staged_slot)
-                                q_w, scale, gscale = res if qkind == quant.FP4 else (*res, None)
-                                if bind_w:
-                                    bind_tensor(w_name, w_proto, q_w)
-                                if bind_s and s_info is not None:
-                                    bind_tensor(s_info[0], s_info[1], scale)
-                                if bind_gs and gs_info is not None and gscale is not None:
-                                    bind_tensor(gs_info[0], gs_info[1], gscale, allow_device=False)
-
-                            def put(name, proto=None, dt=None, missing_set=None):
-                                if quant.is_act_scale_weight(name):
-                                    _, proto, dt = _proto_info(name, (name, proto, dt))
-                                    raw = (
-                                        source.act_scale(name, dt, kind=_act_scale_kind(name))
-                                        if can_pipe and callable(getattr(source, "act_scale", None))
-                                        else tensor_for(name, None)
-                                    )
-                                    bind(name, proto, raw.to(device="cpu", dtype=dt).contiguous(), trt.TensorLocation.HOST)
-                                    return
-                                is_scale = quant.is_weight_scale_weight(name)
-                                if is_scale:
-                                    w_name = quant.weight_name_of_scale(name)
-                                    w_proto, qkind, s_info, gs_info = _quant_info(w_name, override=(name, proto, dt))
-                                    if qkind is None:
-                                        raise RuntimeError(f"Scale {name} has non-quantized base weight {w_name}")
-                                else:
-                                    if proto is None:
-                                        proto = refitter.get_weights_prototype(name)
-                                    w_name = name
-                                    w_proto, qkind, s_info, gs_info = _quant_info(name, proto)
-                                if qkind is not None:
-                                    def _should_bind(info):
-                                        if info is None:
-                                            return False
-                                        n = info[0]
-                                        if is_scale:
-                                            return n == name or (n not in seen_in_chunk and missing_set is not None and n in missing_set)
-                                        return n not in seen_in_chunk and (n not in done or (missing_set is not None and n in missing_set))
-
-                                    bind_s, bind_gs = _should_bind(s_info), _should_bind(gs_info)
-                                    put_quant(w_name, w_proto, qkind, s_info, gs_info, bind_w=not is_scale, bind_s=bind_s, bind_gs=bind_gs)
-                                    if bind_s:
-                                        seen_in_chunk.add(s_info[0])
-                                    if bind_gs:
-                                        seen_in_chunk.add(gs_info[0])
-                                    return
-                                if dt is None:
-                                    dt = torch_dtype(proto.dtype)
-                                raw = source.tensor(name, None, dt) if can_pipe else tensor_for(name, None)
-                                bind_tensor(name, proto, raw.to(dtype=dt).contiguous())
-
-                            LOGGER.clear()
-                            seen_in_chunk = set()
-                            host_items, dma_items, gpu_items = [], [], []
-                            est_device = 0
-                            dma_budget = min(device_budget, 4 << 30)
-
-                            def _take_device(nb: int) -> bool:
-                                nonlocal est_device
-                                if not use_device:
-                                    return True
-                                if est_device > 0 and est_device + nb > device_budget:
-                                    return False
-                                est_device += nb
-                                return True
-
-                            while pos < len(names) and len(seen_in_chunk) < max_weights:
-                                name = names[pos]
-                                if name in done or name in seen_in_chunk:
-                                    pos += 1
-                                    continue
-                                if quant.is_act_scale_weight(name):
-                                    s_proto = refitter.get_weights_prototype(name)
-                                    host_items.append((name, s_proto, torch_dtype(s_proto.dtype)))
-                                    seen_in_chunk.add(name)
-                                    pos += 1
-                                    continue
-                                if quant.is_weight_scale_weight(name):
-                                    w_name = quant.weight_name_of_scale(name)
-                                    if w_name in weight_set and w_name in names_set and w_name not in done and w_name not in seen_in_chunk:
-                                        name = w_name  # process quantized weight + scale (+ gscale) together as one group
-                                    else:
-                                        s_proto = refitter.get_weights_prototype(name)
-                                        if not quant.is_gscale_weight(name) and not _take_device(_proto_nbytes(s_proto)):
-                                            break
-                                        gpu_items.append((name, s_proto, torch_dtype(s_proto.dtype), None, None))
-                                        seen_in_chunk.add(name)
-                                        pos += 1
-                                        continue
-                                proto, qkind, s_info, gs_info = _quant_info(name)
-                                if qkind is not None:
-                                    bind_scale = s_info is not None and s_info[0] not in done and s_info[0] not in seen_in_chunk
-                                    bind_gscale = gs_info is not None and gs_info[0] not in done and gs_info[0] not in seen_in_chunk
-                                    if not _take_device(_proto_nbytes(proto) + (_proto_nbytes(s_info[1]) if bind_scale else 0)):
-                                        break
-                                    gpu_items.append((name, proto, None, qkind, (s_info, bind_scale, gs_info, bind_gscale)))
-                                    seen_in_chunk.add(name)
-                                    if bind_scale:
-                                        seen_in_chunk.add(s_info[0])
-                                    if bind_gscale:
-                                        seen_in_chunk.add(gs_info[0])
-                                    pos += 1
-                                    continue
-                                dt = torch_dtype(proto.dtype)
-                                nb = proto.size * dt.itemsize
-                                if can_pipe and source.needs_gpu(name, dt):
-                                    if not _take_device(nb):
-                                        break
-                                    gpu_items.append((name, proto, dt, None, None))
-                                elif (
-                                    use_dma
-                                    and can_pipe
-                                    and stager.pin_nb >= nb >= (1 << 20)
-                                    and nb <= dma_budget
-                                ):
-                                    if est_device > 0 and est_device + nb > dma_budget:
-                                        break
-                                    est_device += nb
-                                    dma_items.append((name, proto, dt))
-                                else:
-                                    host_items.append((name, proto, dt))
-                                seen_in_chunk.add(name)
-                                pos += 1
-
-                            for name, proto, dt in host_items:
-                                put(name, proto, dt)
-                            has_dma = False
-                            for name, proto, dt in dma_items:
-                                raw = source.tensor(name, None, dt)
-                                if raw.dtype != dt:
-                                    raw = raw.to(dtype=dt)
-                                if not raw.is_cuda:
-                                    g = stager.copy_to_gpu(raw)
-                                    if g is not None:
-                                        bind(name, proto, g, trt.TensorLocation.DEVICE)
-                                        has_dma = True
-                                        continue
-                                bind_tensor(name, proto, raw.contiguous())
-                            if gpu_items:
-                                stage = lambda n: (None, None, None) if quant.is_any_scale_weight(n) else stager.stage(source.base(n), fast_map.get(n))
-                                staged = stage(gpu_items[0][0])
-                                for idx, (name, proto, dt, qkind, qpair) in enumerate(gpu_items):
-                                    slot, gpu_base, gpu_lora = staged
-                                    if idx + 1 < len(gpu_items):
-                                        staged = stage(gpu_items[idx + 1][0])
-                                    if qkind is not None:
-                                        s_info, bind_scale, gs_info, bind_gscale = qpair
-                                        put_quant(
-                                            name,
-                                            proto,
-                                            qkind,
-                                            s_info,
-                                            gs_info,
-                                            bind_w=True,
-                                            bind_s=bind_scale,
-                                            bind_gs=bind_gscale,
-                                            gpu_base=gpu_base,
-                                            gpu_lora=gpu_lora,
-                                            slot=slot,
-                                        )
-                                        continue
-                                    if gpu_base is None:
-                                        put(name, proto, dt)
-                                        continue
-                                    stager.wait_ready(slot)
-                                    w = (
-                                        source.apply_fast_lora(gpu_base, gpu_lora, dt)
-                                        if gpu_lora is not None
-                                        else source.apply_on_gpu(name, gpu_base, dt)
-                                    ).contiguous()
-                                    stager.mark_used(slot)
-                                    bind_tensor(name, proto, w)
-                                if not has_device:
-                                    stager.sync_copy()
-                            flush()
-                            while True:
-                                missing = [n for n in refitter.get_missing_weights() if n not in seen_in_chunk]
-                                if not missing:
-                                    break
-                                missing_set = set(missing)
-                                for name in missing:
-                                    if name in seen_in_chunk:
-                                        continue
-                                    if quant.is_weight_scale_weight(name):
-                                        w_name = quant.weight_name_of_scale(name)
-                                        if w_name in missing_set and w_name not in seen_in_chunk:
-                                            put(w_name, missing_set=missing_set)
-                                            seen_in_chunk.add(w_name)
-                                            continue
-                                    put(name, missing_set=missing_set)
-                                    seen_in_chunk.add(name)
-                                flush()
-                            done.update(seen_in_chunk)
-                            use_async = ASYNC_REFIT and dev.type == "cuda" and callable(getattr(refitter, "refit_cuda_engine_async", None))
-                            if use_async:
-                                try:
-                                    if has_dma and stager.copy_stream is not None:
-                                        torch.cuda.current_stream(dev).wait_stream(stager.copy_stream)
-                                    with _non_default_stream(dev, 0) as run_stream:
-                                        try:
-                                            ok = refitter.refit_cuda_engine_async(run_stream)
-                                        finally:
-                                            torch.cuda.current_stream(dev).synchronize()
-                                finally:
-                                    if has_device:
-                                        stager.sync_copy()
-                                    refitter.release_refit_resources()  # otherwise the refit's scratch VRAM stays allocated for the engine's lifetime
-                            else:
-                                if has_device:
-                                    torch.cuda.synchronize(dev)  # TensorRT reads DEVICE weights on its own stream
-                                    stager.clear_pinned()
-                                try:
-                                    ok = refitter.refit_cuda_engine()
-                                finally:
-                                    refitter.release_refit_resources()  # otherwise the refit's scratch VRAM stays allocated for the engine's lifetime
-                        finally:
-                            refitter = None  # py::keep_alive pins self.engine if left in an exception traceback
-                            gpu_batch.clear()
-                            keep.clear()  # an exception's traceback holds this frame, and with it GBs of weights
-                        if not ok:
-                            raise RuntimeError("Refitting the engine failed" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
-                        if pos < len(names):
-                            gpu.promote_pool()
-            finally:
-                stager.release()
-        return time.perf_counter() - start
+        return _RefitSession(self, names, tensor_for).run()
 
     def _set_shapes(self, profile: int, shapes: dict, stream: int):
         self._context()
@@ -955,16 +502,28 @@ class Engine:
     def io_bytes(self) -> dict:
         return {name: math.prod(self.context.get_tensor_shape(name)) * dtype.itemsize for name, dtype in (*self._inputs, *self._outputs)}
 
+    @staticmethod
+    def _alloc_output(name: str, dtype: torch.dtype, shape: tuple, dev, into):
+        given = into.get(name) if into is not None else None
+        if given is not None and tuple(given.shape) == shape and given.dtype == dtype and given.device == dev and given.is_contiguous():
+            return given
+        return torch.empty(shape, dtype=dtype, device=dev)
+
+    def _record_streams(self, streams, tensors, seen: set = None):
+        for s_obj in streams:
+            if seen is not None:
+                sid = int(s_obj.cuda_stream)
+                if sid in seen:
+                    continue
+                seen.add(sid)
+            for t in tensors:
+                if t is not None and t.is_cuda:
+                    t.record_stream(s_obj)
+
     def _copy_graph_outputs(self, dev, into):
         outputs = {}
-        out_shapes = self._out_shapes
         for name, dtype in self._outputs:
-            shape = out_shapes[name]
-            given = into.get(name) if into is not None else None
-            if given is not None and tuple(given.shape) == shape and given.dtype == dtype and given.device == dev and given.is_contiguous():
-                t = outputs[name] = given
-            else:
-                t = outputs[name] = torch.empty(shape, dtype=dtype, device=dev)
+            t = outputs[name] = self._alloc_output(name, dtype, self._out_shapes[name], dev, into)
             if t.numel():
                 t.copy_(self._graph_out[name])
         return outputs
@@ -1025,28 +584,10 @@ class Engine:
             caller_s = torch.cuda.current_stream(dev)
             with _non_default_stream(dev, stream) as run_stream:
                 exec_s = torch.cuda.current_stream(dev)
-                for s_obj in (caller_s, exec_s):
-                    sid = int(s_obj.cuda_stream)
-                    if sid not in self._graph_streams:
-                        self._graph_streams.add(sid)
-                        for t in sin.values():
-                            if t.is_cuda:
-                                t.record_stream(s_obj)
-                        for t in sout.values():
-                            if t.is_cuda:
-                                t.record_stream(s_obj)
-                        if zslab is not None and zslab.is_cuda:
-                            zslab.record_stream(s_obj)
-                        if self._zero_buf is not None and self._zero_buf.is_cuda:
-                            self._zero_buf.record_stream(s_obj)
-                        if self.arena.memory is not None and self.arena.memory.is_cuda:
-                            self.arena.memory.record_stream(s_obj)
+                self._record_streams((caller_s, exec_s), (*sin.values(), *sout.values(), zslab, self._zero_buf, self.arena.memory), self._graph_streams)
                 capturing = False
                 try:
-                    try:
-                        g.capture_begin(capture_error_mode="thread_local")
-                    except TypeError:
-                        g.capture_begin()
+                    g.capture_begin(capture_error_mode="thread_local")
                     capturing = True
                     ran = ctx.execute_async_v3(run_stream)
                 finally:
@@ -1090,29 +631,15 @@ class Engine:
             caller_s = torch.cuda.current_stream(dev)
             sz = self._graph_static_zeros
             for name, _ in self._inputs:
-                if name in sz:
-                    continue
-                t = feed[name]
-                if t.numel():
-                    self._graph_in[name].copy_(t)
+                if name not in sz and feed[name].numel():
+                    self._graph_in[name].copy_(feed[name])
             with _non_default_stream(dev, stream):
                 exec_s = torch.cuda.current_stream(dev)
-                for s_obj in (caller_s, exec_s):
-                    sid = int(s_obj.cuda_stream)
-                    if sid not in self._graph_streams:
-                        self._graph_streams.add(sid)
-                        for t in self._graph_in.values():
-                            if t.is_cuda:
-                                t.record_stream(s_obj)
-                        for t in self._graph_out.values():
-                            if t.is_cuda:
-                                t.record_stream(s_obj)
-                        if self._graph_zero_slab is not None and self._graph_zero_slab.is_cuda:
-                            self._graph_zero_slab.record_stream(s_obj)
-                        if self._zero_buf is not None and self._zero_buf.is_cuda:
-                            self._zero_buf.record_stream(s_obj)
-                        if self.arena.memory is not None and self.arena.memory.is_cuda:
-                            self.arena.memory.record_stream(s_obj)
+                self._record_streams(
+                    (caller_s, exec_s),
+                    (*self._graph_in.values(), *self._graph_out.values(), self._graph_zero_slab, self._zero_buf, self.arena.memory),
+                    self._graph_streams,
+                )
                 self._graph.replay()
             return self._copy_graph_outputs(dev, into)
 
@@ -1149,27 +676,13 @@ class Engine:
             shape = out_shapes.get(name)
             if shape is None:
                 shape = out_shapes[name] = tuple(ctx.get_tensor_shape(name))
-            given = into.get(name) if into is not None else None
-            if given is not None and tuple(given.shape) == shape and given.dtype == dtype and given.device == dev and given.is_contiguous():
-                t = outputs[name] = given
-            else:
-                t = outputs[name] = torch.empty(shape, dtype=dtype, device=dev)
+            t = outputs[name] = self._alloc_output(name, dtype, shape, dev, into)
             ptr = self._tensor_ptr(t, dev)
             if bound.get(name) != ptr:
                 ctx.set_tensor_address(name, ptr)
                 bound[name] = ptr
         if not stream and dev.type == "cuda":
-            side = _exec_entry(dev)[0]
-            for t in feed.values():
-                if t.is_cuda:
-                    t.record_stream(side)
-            for t in outputs.values():
-                if t.is_cuda:
-                    t.record_stream(side)
-            if self._zero_buf is not None and self._zero_buf.is_cuda:
-                self._zero_buf.record_stream(side)
-            if self.arena.memory is not None and self.arena.memory.is_cuda:
-                self.arena.memory.record_stream(side)
+            self._record_streams((_exec_entry(dev)[0],), (*feed.values(), *outputs.values(), self._zero_buf, self.arena.memory))
         LOGGER.clear()
         with _non_default_stream(dev, stream) as run_stream, (
             contextlib.nullcontext() if self.ran else self._taking("as it first ran")
@@ -1215,42 +728,31 @@ class Engine:
                 if skey == self._active_key:
                     self._calls_on_key += 1
                 else:
-                    if self._alt is not None and self._alt._active_key == skey:
+                    alternating = skey == self._last_evicted_key and self._calls_on_key <= 4
+                    if self._alt is not None and (self._alt._active_key == skey or alternating):
                         try:
                             return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
                         except torch.cuda.OutOfMemoryError:
                             self._drop_alt()
-                    elif skey == self._last_evicted_key and self._calls_on_key <= 4:
-                        if self._alt is not None:
+                    elif alternating and self._alt is None:
+                        has_room = False
+                        with contextlib.suppress(Exception):
+                            has_room = common.free(dev, trim=False) >= (256 << 20)
+                        if has_room:
+                            alt = self.twin()
                             try:
-                                return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
-                            except torch.cuda.OutOfMemoryError:
-                                self._drop_alt()
-                        else:
-                            has_room = False
-                            with contextlib.suppress(Exception):
-                                has_room = common.free(dev, trim=False) >= (256 << 20)
-                            if has_room:
-                                alt = self.twin()
-                                try:
-                                    out = alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
-                                    self._alt = alt
-                                    return out
-                                except Exception:
-                                    alt._drop_context()
-                                    alt.engine = None
-                                    if alt.extra:
-                                        gpu.unloaded(alt.owner, alt.extra)
-                                        alt.extra = 0
+                                out = alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
+                                self._alt = alt
+                                return out
+                            except Exception:
+                                self._release_alt(alt)
                     self._last_evicted_key = self._active_key
                     self._calls_on_key = 1
 
             return self._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
 
     def release_activations(self):
-        self._drop_graph()
         if self._alt is not None:
-            self._alt._drop_graph()
             self._alt.memory_bound = False
         self._last_evicted_key = None
         self._calls_on_key = 0
@@ -1258,15 +760,461 @@ class Engine:
         self.memory_bound = False
 
 
+class _RefitSession:
+    """Executes chunked, optionally async-DMA / GPU-quantized weight refit on an Engine."""
+
+    BATCH_LIMIT = 32 * 2**20  # bounds extra VRAM when spilling GPU weights to HOST on tight VRAM
+
+    def __init__(self, engine: Engine, names: list, tensor_for):
+        self.engine = engine
+        self.names = names
+        self.tensor_for = tensor_for
+        self.dev = common.device()
+        self.source = getattr(tensor_for, "__self__", None)
+        has_methods = lambda *ms: self.source is not None and all(callable(getattr(self.source, m, None)) for m in ms)
+        self.can_pipe = has_methods("needs_gpu", "base", "apply_on_gpu")
+        self.has_fast_lora = self.can_pipe and has_methods("fast_lora", "apply_fast_lora")
+        self.has_quant_api = self.can_pipe and has_methods("quantize_on_gpu")
+        self.weight_set = set(engine.weight_names)
+        self.names_set = set(names)
+        self.quant_bases = {quant.weight_name_of_scale(n) for n in engine.weight_names if quant.is_weight_scale_weight(n)}
+        self.done = set()
+        self.refitter = None
+        self.keep, self.gpu_batch = [], []
+        self.gpu_bytes = self.device_bytes = 0
+        self.has_device = False
+        self.seen_in_chunk = set()
+
+    def _plan_staging(self):
+        try:
+            free_b = max(0, common.free(self.dev, trim=False))
+            if self.can_pipe and common.pooled() and free_b < (768 << 20):
+                common.trim()
+                free_b = max(0, common.free(self.dev, trim=False))
+        except Exception:
+            free_b = 0
+        self.device_budget = max(0, (free_b - (512 << 20)) // 2)
+        self.use_device = self.device_budget >= (128 << 20)
+        self.fast_map, gpu_buf_size, pin_size, self.use_dma = {}, 0, 0, False
+        if not self.can_pipe:
+            return compat.WeightStager(self.dev, 0, 0, dual_gpu=True)
+        stage_dt = next((dt for _, dt in getattr(self.engine, "_outputs", ()) if dt in (torch.float16, torch.bfloat16)), None)
+        gpu_stage_sizes, pin_stage_sizes, dma_pin_sizes, dma_count, conv4d_count = [], [], [], 0, 0
+        for n in self.names:
+            if quant.is_any_scale_weight(n):
+                continue
+            if self.source.needs_gpu(n, stage_dt) or (self.has_quant_api and n in self.quant_bases):
+                items = self.source.fast_lora(n) if self.has_fast_lora else None
+                if items is not None:
+                    self.fast_map[n] = items
+                plan = compat.staging_plan(self.source.base(n))
+                if plan is not None:
+                    parts = list(plan[0]) + ([t for u, d, _ in items for t in (u, d)] if items is not None else [])
+                    packed = compat.plan_pack(parts, self.dev, dry=True)
+                    if packed is not None:
+                        gpu_stage_sizes.append(packed[1])
+                        if packed[2] > 0:
+                            pin_stage_sizes.append(packed[2])
+            elif DMA_REFIT and self.use_device and self.dev.type == "cuda":
+                base = self.source.base(n)
+                if isinstance(base, torch.Tensor) and not base.is_cuda:
+                    nb = base.numel() * base.element_size()
+                    if base.ndim == 4 and nb >= (1 << 20):
+                        conv4d_count += 1
+                    if nb >= (1 << 20):
+                        if base.is_pinned():
+                            dma_count += 1
+                        elif nb <= compat._PIN_POOL_CAP:
+                            dma_count += 1
+                            dma_pin_sizes.append(nb)
+        if len(gpu_stage_sizes) >= 2:
+            vram_cap = max(0, free_b - (256 << 20)) // (6 if self.quant_bases else 8)
+            max_cap = 160 << 20 if self.quant_bases else (128 << 20)
+            if vram_cap >= (4 << 20):
+                gpu_buf_size = min(max_cap, max(gpu_stage_sizes), vram_cap)
+                pin_size = min(gpu_buf_size, max(pin_stage_sizes)) if pin_stage_sizes else 0
+        # Conv2d UNets (SDXL/SD1.5) reformat 4D kernels on CPU in TensorRT, where single-pass HOST_async refit
+        # beats DEVICE refit; GEMM-dominated DiTs (Anima/MOSS/Flux) gain 1.4-1.6x from pinned-DMA DEVICE refit.
+        self.use_dma = DMA_REFIT and self.use_device and self.dev.type == "cuda" and conv4d_count < 4 and dma_count >= 2
+        if self.use_dma and dma_pin_sizes:
+            pin_size = max(pin_size, min(compat._PIN_POOL_CAP, max(dma_pin_sizes)))
+        return compat.WeightStager(self.dev, gpu_buf_size, pin_size, dual_gpu=True, dma=self.use_dma)
+
+    def _bind(self, name, proto, t, loc):
+        if _is_packed_4bit(proto.dtype):
+            expected = (int(proto.size) + 1) // 2
+            if t.dtype != torch.uint8 or t.numel() != expected:
+                raise RuntimeError(
+                    f"Packed 4-bit weight {name} has {t.numel()} bytes ({t.dtype}), "
+                    f"expected {expected} uint8 bytes for {proto.size} elements"
+                )
+            count = int(proto.size)
+        else:
+            if t.numel() != proto.size:
+                raise RuntimeError(f"Weight {name} has {t.numel()} values, the engine expects {proto.size}")
+            count = t.numel()
+        self.keep.append(t)
+        if not self.refitter.set_named_weights(name, trt.Weights(proto.dtype, t.data_ptr(), count), loc):
+            raise RuntimeError(f"TensorRT rejected weight {name}")
+        if loc == trt.TensorLocation.DEVICE:
+            self.device_bytes += t.numel() * t.element_size()
+            self.has_device = True
+
+    def _flush(self):
+        if not self.gpu_batch:
+            return
+        if len(self.gpu_batch) == 1:
+            name, proto, t = self.gpu_batch.pop(0)
+            self._bind(name, proto, t.to("cpu").contiguous(), trt.TensorLocation.HOST)
+            self.gpu_bytes = 0
+            return
+        by_dt = {}
+        for name, proto, t in self.gpu_batch:
+            t_c = t.contiguous()
+            by_dt.setdefault(t_c.dtype, []).append((name, proto, t_c.reshape(-1), t_c.shape))
+        self.gpu_batch.clear()
+        self.gpu_bytes = 0
+        for dt, items in by_dt.items():
+            if len(items) == 1:
+                name, proto, flat, shape = items[0]
+                self._bind(name, proto, flat.to("cpu").reshape(shape), trt.TensorLocation.HOST)
+                continue
+            try:
+                if dt.itemsize == 1 and dt != torch.uint8:
+                    joined = torch.cat([flat.view(torch.uint8) for _, _, flat, _ in items]).to("cpu").view(dt)
+                else:
+                    joined = torch.cat([flat for _, _, flat, _ in items]).to("cpu")
+            except (torch.cuda.OutOfMemoryError, RuntimeError):
+                while items:
+                    name, proto, flat, shape = items.pop(0)
+                    self._bind(name, proto, flat.to("cpu").reshape(shape), trt.TensorLocation.HOST)
+            else:
+                off = 0
+                for name, proto, flat, shape in items:
+                    n = flat.numel()
+                    self._bind(name, proto, joined[off : off + n].reshape(shape), trt.TensorLocation.HOST)
+                    off += n
+
+    def _bind_tensor(self, name, proto, t, allow_device: bool = True):
+        if t.is_cuda:
+            nb = t.numel() * t.element_size()
+            if allow_device and self.use_device and self.device_bytes + nb <= self.device_budget:
+                self._bind(name, proto, t, trt.TensorLocation.DEVICE)
+            else:
+                self.gpu_batch.append((name, proto, t))
+                self.gpu_bytes += nb
+                if self.gpu_bytes >= self.BATCH_LIMIT:
+                    self._flush()
+        else:
+            self._bind(name, proto, t.contiguous(), trt.TensorLocation.HOST)
+
+    def _act_scale_kind(self, name):
+        w_name = quant.base_weight_name(name)
+        if w_name not in self.weight_set:
+            t_name = quant.transposed_weight_name(w_name)
+            if t_name not in self.weight_set:
+                return quant.INT8
+            w_name = t_name
+        return _quant_kind(self.refitter.get_weights_prototype(w_name).dtype) or quant.INT8
+
+    def _proto_info(self, name, override=None):
+        if override is not None and override[0] == name and override[1] is not None:
+            p, dt_ = override[1], override[2]
+        else:
+            p, dt_ = self.refitter.get_weights_prototype(name), None
+        return (name, p, dt_ if dt_ is not None else torch_dtype(p.dtype))
+
+    def _quant_info(self, w_name, w_proto=None, override=None):
+        if w_proto is None:
+            w_proto = self.refitter.get_weights_prototype(w_name)
+        if _quant_kind(w_proto.dtype) is None:
+            return w_proto, None, None, None
+        s_name = quant.scale_weight_name(w_name)
+        has_s = (override is not None and override[0] == s_name) or s_name in self.weight_set
+        s_info = self._proto_info(s_name, override) if has_s else None
+        qkind = _quant_kind(w_proto.dtype, s_info[1].dtype if s_info is not None else None)
+        gs_name = quant.gscale_weight_name(w_name) if qkind == quant.FP4 else None
+        gs_info = self._proto_info(gs_name, override) if gs_name and gs_name in self.weight_set else None
+        return w_proto, qkind, s_info, gs_info
+
+    def _put_quant(self, w_name, w_proto, qkind, s_info, gs_info=None, *, bind_w=True, bind_s=True, bind_gs=True, gpu_base=None, gpu_lora=None, slot=None):
+        if not self.has_quant_api:
+            raise RuntimeError(f"Quantized weight {w_name} requires EffectiveWeights")
+        staged_slot = slot if gpu_base is not None else None
+        if gpu_base is None:
+            gpu_base = compat.move_weight(self.source.base(w_name), self.dev)
+        else:
+            self.stager.wait_ready(staged_slot)
+        s_dt = (
+            s_info[2]
+            if s_info is not None
+            else (torch.float8_e4m3fn if qkind == quant.FP4 else (torch.uint8 if qkind == quant.MXFP8 else torch.float32))
+        )
+        res = self.source.quantize_on_gpu(
+            w_name, gpu_base, qkind, s_dt, gpu_lora=gpu_lora,
+            gscale_dtype=gs_info[2] if gs_info is not None else None, device=self.dev,
+        )
+        self.stager.mark_used(staged_slot)
+        q_w, scale, gscale = res if qkind == quant.FP4 else (*res, None)
+        if bind_w:
+            self._bind_tensor(w_name, w_proto, q_w)
+        if bind_s and s_info is not None:
+            self._bind_tensor(s_info[0], s_info[1], scale)
+        if bind_gs and gs_info is not None and gscale is not None:
+            self._bind_tensor(gs_info[0], gs_info[1], gscale, allow_device=False)
+
+    def _put(self, name, proto=None, dt=None, missing_set=None):
+        if quant.is_act_scale_weight(name):
+            _, proto, dt = self._proto_info(name, (name, proto, dt))
+            raw = (
+                self.source.act_scale(name, dt, kind=self._act_scale_kind(name))
+                if self.can_pipe and callable(getattr(self.source, "act_scale", None))
+                else self.tensor_for(name, None)
+            )
+            self._bind(name, proto, raw.to(device="cpu", dtype=dt).contiguous(), trt.TensorLocation.HOST)
+            return
+        is_scale = quant.is_weight_scale_weight(name)
+        if is_scale:
+            w_name = quant.weight_name_of_scale(name)
+            w_proto, qkind, s_info, gs_info = self._quant_info(w_name, override=(name, proto, dt))
+            if qkind is None:
+                raise RuntimeError(f"Scale {name} has non-quantized base weight {w_name}")
+        else:
+            if proto is None:
+                proto = self.refitter.get_weights_prototype(name)
+            w_name = name
+            w_proto, qkind, s_info, gs_info = self._quant_info(name, proto)
+        if qkind is not None:
+            def _should_bind(info):
+                if info is None:
+                    return False
+                n = info[0]
+                if is_scale:
+                    return n == name or (n not in self.seen_in_chunk and missing_set is not None and n in missing_set)
+                return n not in self.seen_in_chunk and (n not in self.done or (missing_set is not None and n in missing_set))
+
+            bind_s, bind_gs = _should_bind(s_info), _should_bind(gs_info)
+            self._put_quant(w_name, w_proto, qkind, s_info, gs_info, bind_w=not is_scale, bind_s=bind_s, bind_gs=bind_gs)
+            if bind_s:
+                self.seen_in_chunk.add(s_info[0])
+            if bind_gs:
+                self.seen_in_chunk.add(gs_info[0])
+            return
+        if dt is None:
+            dt = torch_dtype(proto.dtype)
+        raw = self.source.tensor(name, None, dt) if self.can_pipe else self.tensor_for(name, None)
+        if raw.dtype != dt:
+            raw = raw.to(dtype=dt)
+        self._bind_tensor(name, proto, raw.contiguous())
+
+    def _run_chunk(self, pos: int, max_weights: int) -> int:
+        self.keep, self.gpu_batch = [], []
+        self.gpu_bytes = self.device_bytes = 0
+        self.has_device = False
+        self.seen_in_chunk = set()
+        self.refitter = trt.Refitter(self.engine.engine, LOGGER)
+        try:
+            for setting, value in REFITTER_SETTINGS.items():
+                try:
+                    setattr(self.refitter, setting, value)
+                except (AttributeError, TypeError) as e:
+                    if setting not in _unsettable:
+                        _unsettable.add(setting)
+                        logger.debug(f"Couldn't set the refitter's {setting}: {e}")
+            LOGGER.clear()
+            host_items, dma_items, gpu_items = [], [], []
+            est_device, dma_budget = 0, min(self.device_budget, 4 << 30)
+
+            def _take_device(nb: int) -> bool:
+                nonlocal est_device
+                if not self.use_device:
+                    return True
+                if est_device > 0 and est_device + nb > self.device_budget:
+                    return False
+                est_device += nb
+                return True
+
+            while pos < len(self.names) and len(self.seen_in_chunk) < max_weights:
+                name = self.names[pos]
+                if name in self.done or name in self.seen_in_chunk:
+                    pos += 1
+                    continue
+                if quant.is_act_scale_weight(name):
+                    s_proto = self.refitter.get_weights_prototype(name)
+                    host_items.append((name, s_proto, torch_dtype(s_proto.dtype)))
+                    self.seen_in_chunk.add(name)
+                    pos += 1
+                    continue
+                if quant.is_weight_scale_weight(name):
+                    w_name = quant.weight_name_of_scale(name)
+                    if w_name in self.weight_set and w_name in self.names_set and w_name not in self.done and w_name not in self.seen_in_chunk:
+                        name = w_name  # process quantized weight + scale (+ gscale) together as one group
+                    else:
+                        s_proto = self.refitter.get_weights_prototype(name)
+                        if not quant.is_gscale_weight(name) and not _take_device(_proto_nbytes(s_proto)):
+                            break
+                        gpu_items.append((name, s_proto, torch_dtype(s_proto.dtype), None, None))
+                        self.seen_in_chunk.add(name)
+                        pos += 1
+                        continue
+                proto, qkind, s_info, gs_info = self._quant_info(name)
+                if qkind is not None:
+                    bind_scale = s_info is not None and s_info[0] not in self.done and s_info[0] not in self.seen_in_chunk
+                    bind_gscale = gs_info is not None and gs_info[0] not in self.done and gs_info[0] not in self.seen_in_chunk
+                    if not _take_device(_proto_nbytes(proto) + (_proto_nbytes(s_info[1]) if bind_scale else 0)):
+                        break
+                    gpu_items.append((name, proto, None, qkind, (s_info, bind_scale, gs_info, bind_gscale)))
+                    self.seen_in_chunk.add(name)
+                    if bind_scale:
+                        self.seen_in_chunk.add(s_info[0])
+                    if bind_gscale:
+                        self.seen_in_chunk.add(gs_info[0])
+                    pos += 1
+                    continue
+                dt = torch_dtype(proto.dtype)
+                nb = proto.size * dt.itemsize
+                if self.can_pipe and self.source.needs_gpu(name, dt):
+                    if not _take_device(nb):
+                        break
+                    gpu_items.append((name, proto, dt, None, None))
+                elif (
+                    self.use_dma
+                    and self.can_pipe
+                    and (1 << 20) <= nb <= dma_budget
+                    and (self.stager.pin_nb >= nb or (isinstance(b := self.source.base(name), torch.Tensor) and b.is_pinned()))
+                ):
+                    if est_device > 0 and est_device + nb > dma_budget:
+                        break
+                    est_device += nb
+                    dma_items.append((name, proto, dt))
+                else:
+                    host_items.append((name, proto, dt))
+                self.seen_in_chunk.add(name)
+                pos += 1
+
+            for name, proto, dt in host_items:
+                self._put(name, proto, dt)
+            has_dma = False
+            for name, proto, dt in dma_items:
+                raw = self.source.tensor(name, None, dt)
+                if not raw.is_cuda:
+                    g = self.stager.copy_to_gpu(raw)
+                    if g is not None:
+                        self._bind(name, proto, g, trt.TensorLocation.DEVICE)
+                        has_dma = True
+                        continue
+                self._bind_tensor(name, proto, raw.contiguous())
+            if gpu_items:
+                stage = lambda n: (None, None, None) if quant.is_any_scale_weight(n) else self.stager.stage(self.source.base(n), self.fast_map.get(n))
+                staged = stage(gpu_items[0][0])
+                for idx, (name, proto, dt, qkind, qpair) in enumerate(gpu_items):
+                    slot, gpu_base, gpu_lora = staged
+                    if idx + 1 < len(gpu_items):
+                        staged = stage(gpu_items[idx + 1][0])
+                    if qkind is not None:
+                        s_info, bind_scale, gs_info, bind_gscale = qpair
+                        self._put_quant(
+                            name, proto, qkind, s_info, gs_info,
+                            bind_w=True, bind_s=bind_scale, bind_gs=bind_gscale,
+                            gpu_base=gpu_base, gpu_lora=gpu_lora, slot=slot,
+                        )
+                        continue
+                    if gpu_base is None:
+                        self._put(name, proto, dt)
+                        continue
+                    self.stager.wait_ready(slot)
+                    w = (
+                        self.source.apply_fast_lora(gpu_base, gpu_lora, dt)
+                        if gpu_lora is not None
+                        else self.source.apply_on_gpu(name, gpu_base, dt)
+                    ).contiguous()
+                    self.stager.mark_used(slot)
+                    self._bind_tensor(name, proto, w)
+                if not self.has_device:
+                    self.stager.sync_copy()
+            self._flush()
+            while True:
+                missing = [n for n in self.refitter.get_missing_weights() if n not in self.seen_in_chunk]
+                if not missing:
+                    break
+                missing_set = set(missing)
+                for name in missing:
+                    if name in self.seen_in_chunk:
+                        continue
+                    if quant.is_weight_scale_weight(name):
+                        w_name = quant.weight_name_of_scale(name)
+                        if w_name in missing_set and w_name not in self.seen_in_chunk:
+                            self._put(w_name, missing_set=missing_set)
+                            self.seen_in_chunk.add(w_name)
+                            continue
+                    self._put(name, missing_set=missing_set)
+                    self.seen_in_chunk.add(name)
+                self._flush()
+            self.done.update(self.seen_in_chunk)
+            use_async = ASYNC_REFIT and self.dev.type == "cuda" and callable(getattr(self.refitter, "refit_cuda_engine_async", None))
+            if use_async:
+                try:
+                    if has_dma and self.stager.copy_stream is not None:
+                        torch.cuda.current_stream(self.dev).wait_stream(self.stager.copy_stream)
+                    with _non_default_stream(self.dev, 0) as run_stream:
+                        try:
+                            ok = self.refitter.refit_cuda_engine_async(run_stream)
+                        finally:
+                            torch.cuda.current_stream(self.dev).synchronize()
+                finally:
+                    if self.has_device:
+                        self.stager.sync_copy()
+                    self.refitter.release_refit_resources()  # otherwise the refit's scratch VRAM stays allocated for the engine's lifetime
+            else:
+                if self.has_device:
+                    torch.cuda.synchronize(self.dev)  # TensorRT reads DEVICE weights on its own stream
+                    self.stager.clear_pinned()
+                try:
+                    ok = self.refitter.refit_cuda_engine()
+                finally:
+                    self.refitter.release_refit_resources()
+        finally:
+            self.refitter = None  # py::keep_alive pins self.engine if left in an exception traceback
+            self.gpu_batch.clear()
+            self.keep.clear()  # an exception's traceback holds this frame, and with it GBs of weights
+        if not ok:
+            raise RuntimeError("Refitting the engine failed" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
+        return pos
+
+    def run(self) -> float:
+        with common.on_device(self.dev):
+            torch.cuda.synchronize(self.dev)
+            for other in list(Engine.instances):
+                if other.engine is self.engine.engine:
+                    other._drop_context()
+            start = time.perf_counter()
+            if gpu.backend() == "cudaMallocAsync" and len(self.names) > self.engine.ASYNC_REFIT_CHUNK:
+                n_chunks = math.ceil(len(self.names) / self.engine.ASYNC_REFIT_CHUNK)
+                max_weights = math.ceil(len(self.names) / n_chunks)
+            else:
+                max_weights = len(self.names)
+            self.stager = self._plan_staging()
+            pos = 0
+            try:
+                with self.engine._taking(), gpu.refit_pool():
+                    while pos < len(self.names):
+                        while pos < len(self.names) and self.names[pos] in self.done:
+                            pos += 1
+                        if pos >= len(self.names):
+                            break
+                        pos = self._run_chunk(pos, max_weights)
+                        if pos < len(self.names):
+                            gpu.promote_pool()
+            finally:
+                self.stager.release()
+        return time.perf_counter() - start
+
+
 _exec_streams = {}  # device index -> (Stream, ready Event, done Event)
 
 
-def _device_index(dev) -> int:
-    return dev.index if dev.index is not None else torch.cuda.current_device()
-
-
 def _exec_entry(dev):
-    index = _device_index(dev)
+    index = common.device_index(dev)
     entry = _exec_streams.get(index)
     if entry is None:
         entry = _exec_streams[index] = (torch.cuda.Stream(device=dev), torch.cuda.Event(), torch.cuda.Event())

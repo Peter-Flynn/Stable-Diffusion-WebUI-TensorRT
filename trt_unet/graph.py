@@ -4,6 +4,7 @@
 import collections
 import functools
 import math
+import os
 
 import numpy as np
 import onnx
@@ -57,9 +58,7 @@ def tidy(model, weights, *, fuse_linears: bool = False, quantize_precision: str 
     start = len(graph.node)
     _unsqueezed_weights(graph, set(weights))
     for _ in range(4):  # each pass makes more shapes constant, which lets the next fold more
-        before = len(graph.node)
-        changed = _fold(model, graph)
-        if not changed and len(graph.node) == before:
+        if not _fold(model, graph):
             break
     if fuse_linears and isinstance(weights, dict):
         fuse_horizontal_linears(model, weights, quantize_precision=quantize_precision, arch=arch)
@@ -141,10 +140,6 @@ def _dims_and_dtypes(model) -> tuple:
         if t.HasField("shape"):
             dims[vi.name] = [d.dim_value if d.HasField("dim_value") else (d.dim_param or None) for d in t.shape.dim]
     return dims, dtypes
-
-
-def _dims(model) -> dict:
-    return _dims_and_dtypes(model)[0]
 
 
 def _eval_fast(node, values):
@@ -406,7 +401,6 @@ def _fold(model, graph) -> bool:
             continue
         node = nodes[idx]
         if not any(o in needed for o in node.output):
-            changed = True
             continue
         if node.op_type != "Constant" and node.output and all(o in folded for o in node.output):
             for o in reversed(node.output):
@@ -440,17 +434,6 @@ def _keep_dynamic(parts, data_dims, dims):
     return np.array(shape, dtype=np.int64)
 
 
-def _drop_unused(graph):
-    needed = {o.name for o in graph.output}
-    kept = []
-    for node in reversed(graph.node):
-        if any(o in needed for o in node.output):
-            kept.append(node)
-            needed.update(i for i in node.input if i)
-    del graph.node[:]
-    graph.node.extend(reversed(kept))
-
-
 def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = None, arch=None) -> int:
     """Fuses sibling Linears (`MatMul(X, Transpose(W))` or `Gemm(X, W)`) sharing input `X` into one GEMM + `Split`.
 
@@ -458,8 +441,6 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
     UNets (SDXL: -210 GEMMs) and DiTs (Anima: -140 GEMMs, MOSS, Flux, Lumina2, Qwen, Krea2). Virtual fused weights
     use `quant.fused_weight_name(parts)` and are concatenated on GPU during `EffectiveWeights` refit.
     """
-    import os
-
     if os.environ.get("TRT_EXTENSION_FUSE_LINEARS", "1").lower() in ("0", "false", "no"):
         return 0
 

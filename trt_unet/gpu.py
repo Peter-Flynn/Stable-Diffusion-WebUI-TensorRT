@@ -19,7 +19,7 @@ _held = {}  # owner -> VRAM held across loads (counts any allocator)
 _owners = []
 _failures = 0
 _allocator = None
-_retired = None  # allocator of a runtime replaced by retire(): TensorRT may still call it
+_retired = []  # allocators of runtimes replaced by retire(): TensorRT may still call them
 
 # Bounded two-stage scratch pool for Engine.refit() so freed transient buffers reuse via batched sync instead of per-free stalls.
 POOL_BUDGET = 128 * 2**20
@@ -32,15 +32,17 @@ _pool_pending = []  # [(base, cap, owner, dev), ...] freed by TensorRT, awaiting
 _pool_ready_bytes = 0
 _pool_pending_bytes = 0
 
+_CAPSULE_GET_PTR = ctypes.pythonapi.PyCapsule_GetPointer
+_CAPSULE_GET_PTR.restype = ctypes.c_void_p
+_CAPSULE_GET_PTR.argtypes = [ctypes.py_object, ctypes.c_char_p]
+
 
 def _pointer(memory) -> int:
     if memory is None:
         return 0
     if isinstance(memory, int):
         return memory
-    get = ctypes.pythonapi.PyCapsule_GetPointer
-    get.restype, get.argtypes = ctypes.c_void_p, [ctypes.py_object, ctypes.c_char_p]
-    return int(get(memory, None) or 0)
+    return int(_CAPSULE_GET_PTR(memory, None) or 0)
 
 
 def _sub_locked(mapping: dict, key, size: int):
@@ -82,9 +84,10 @@ def _delete_one(base, size: int, dev=None, warn: bool = True) -> bool:
 
 
 def _delete_blocks(blocks):
-    for base, size, owner, _ in blocks:
-        if _delete_one(base, size):
-            with _lock:
+    freed = [(owner, size) for base, size, owner, _ in blocks if _delete_one(base, size)]
+    if freed:
+        with _lock:
+            for owner, size in freed:
                 _sub_locked(_ledger, owner, size)
 
 
@@ -239,15 +242,6 @@ def _allocate(size: int, alignment: int) -> int:
 _synced_free_depth = {}  # dev_index -> refcount when caller already synchronized dev before bulk TRT teardown
 
 
-def _dev_key(dev) -> int:
-    if isinstance(dev, torch.device) and dev.index is not None:
-        return dev.index
-    try:
-        return torch.cuda.current_device()
-    except Exception:
-        return 0
-
-
 @contextlib.contextmanager
 def synced_free(dev=None):
     """Synchronizes `dev` once so bulk TRT teardown skips redundant per-block cudaDeviceSynchronize calls."""
@@ -256,13 +250,17 @@ def synced_free(dev=None):
     if not isinstance(dev, torch.device) or dev.type != "cuda":
         yield
         return
-    synced = _sync_device(dev)
-    if not synced:
-        yield
-        return
-    key = _dev_key(dev)
+    key = common.device_index(dev)
     with _lock:
-        _synced_free_depth[key] = _synced_free_depth.get(key, 0) + 1
+        nested = _synced_free_depth.get(key, 0) > 0
+        if nested:
+            _synced_free_depth[key] += 1
+    if not nested:
+        if not _sync_device(dev):
+            yield
+            return
+        with _lock:
+            _synced_free_depth[key] = _synced_free_depth.get(key, 0) + 1
     try:
         yield
     finally:
@@ -292,7 +290,7 @@ def _free(memory) -> bool:
             skip_sync = False
         else:
             need_promote = None
-            skip_sync = _synced_free_depth.get(_dev_key(entry[3]), 0) > 0
+            skip_sync = _synced_free_depth.get(common.device_index(entry[3]), 0) > 0
     if need_promote is not None:
         if need_promote:
             promote_pool(trim_to)
@@ -354,7 +352,8 @@ def attach(runtime) -> bool:
     try:
         allocator = _make_allocator()
         runtime.gpu_allocator = allocator
-        _allocator = allocator  # TensorRT doesn't keep the Python object alive
+        with _lock:
+            _allocator = allocator  # TensorRT doesn't keep the Python object alive
         return True
     except Exception as e:
         logger.warning(f"Couldn't give TensorRT PyTorch's allocator, so TensorRT manages its own VRAM: {e}")
@@ -385,15 +384,17 @@ def suspect(failures_before: int, name=None) -> bool:
 
 
 def retire():
-    global _allocator, _retired
+    global _allocator
     promote_pool(flush=True)
     with _lock:
         entries = list(_live.values())
         _live.clear()
         _ledger.clear()
+        if _allocator is not None:
+            _retired.append(_allocator)
+            _allocator = None
     for base, size, _, dev in entries:
         _delete_one(base, size, dev, warn=False)
-    _retired, _allocator = _allocator, None
 
 
 @contextlib.contextmanager

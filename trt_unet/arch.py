@@ -1,5 +1,6 @@
 import hashlib
 import json
+import threading
 import weakref
 from dataclasses import asdict, dataclass
 
@@ -29,12 +30,8 @@ NAMES = {
 }
 KINDS = ("unet",) + tuple(s.kind for s in dit_specs.all_specs())
 _UNET_QUANT_PREFIXES = ("input_blocks.", "middle_block.", "output_blocks.")
-_QUANT_PREFIXES = {s.kind: s.quant_prefixes for s in dit_specs.all_specs() if s.quant_prefixes}
-# Uniform INT8 activations clip severely after unbounded / extreme-dynamic-range FFN activations.
-_INT8_SKIP = {s.kind: s.int8_skip_substrings for s in dit_specs.all_specs() if s.int8_skip_substrings}
-# Separate V projections stay FP8 inside NVFP4 engines (avoids TensorRT#4879 batched V-GEMM corruption on SM100/120).
-_FP4_FP8_FALLBACK = {s.kind: s.fp4_fp8_fallback_suffixes for s in dit_specs.all_specs() if s.fp4_fp8_fallback_suffixes}
 _cache = {}
+_cache_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -53,13 +50,15 @@ class Arch:
     out_channels: int = 0
 
     @property
+    def is_inpaint(self) -> bool:
+        if self.is_dit:
+            return self.out_channels > 0 and self.in_channels > self.out_channels
+        return (self.in_channels > self.out_channels) if self.out_channels > 0 else (self.in_channels > 4 and self.family != "Mugen")
+
+    @property
     def name(self) -> str:
         base = NAMES.get(self.family, self.family)
-        if not self.is_dit:
-            is_inpaint = (self.in_channels > self.out_channels) if self.out_channels > 0 else (self.in_channels > 4 and self.family != "Mugen")
-            if is_inpaint:
-                return f"{base} Inpaint"
-        return base
+        return f"{base} Inpaint" if (not self.is_dit and self.is_inpaint) else base
 
     @property
     def label(self) -> str:
@@ -68,10 +67,6 @@ class Arch:
     @property
     def is_dit(self) -> bool:
         return self.kind != "unet"
-
-    @property
-    def supports_precision(self) -> bool:
-        return self.is_dit or self.kind == "unet"
 
     @property
     def allow_context_repeat(self) -> bool:
@@ -116,10 +111,6 @@ class Arch:
             d["context_extra"] = list(self.context_extra)
         if not self.out_channels:
             del d["out_channels"]
-        # Keep legacy UNet metadata byte-identical to existing on-disk JSON files.
-        if self.kind == "unet" and self.downscale == 8 and self.latent_ndim == 4:
-            for k in ("kind", "downscale", "latent_ndim"):
-                del d[k]
         return d
 
     @classmethod
@@ -164,11 +155,6 @@ class Arch:
             out_channels=int(out_ch),
             **ints,
         )
-
-
-def dit_head_dim(kind: str, module) -> int:
-    spec = dit_specs.spec_for(kind)
-    return spec.head_dim(module) if spec is not None and spec.head_dim is not None else 128
 
 
 def loaded_model():
@@ -243,9 +229,10 @@ def detect(patcher=None):
     module = getattr(getattr(patcher, "model", None), "diffusion_model", None)
     if module is None:
         return None
-    cached = _cache.get(id(module))
-    if cached is not None and cached[0]() is module:
-        return cached[1]
+    with _cache_lock:
+        cached = _cache.get(id(module))
+        if cached is not None and cached[0]() is module:
+            return cached[1]
     arch = None
     found = _supported(module, patcher)
     if found is not None:
@@ -262,6 +249,10 @@ def detect(patcher=None):
         family = type(compat.model_config(patcher)).__name__
         digest = hashlib.sha256(json.dumps([sorted((k, repr(v)) for k, v in config.items()), shapes]).encode()).hexdigest()
         arch = Arch(id=f"{family.lower()}-{digest[:10]}", family=family, **spec)
-    _cache.clear()
-    _cache[id(module)] = (weakref.ref(module), arch)
+    with _cache_lock:
+        for k in [k for k, (ref, _) in _cache.items() if ref() is None]:
+            _cache.pop(k, None)
+        while len(_cache) >= 8:
+            _cache.pop(next(iter(_cache)))
+        _cache[id(module)] = (weakref.ref(module), arch)
     return arch

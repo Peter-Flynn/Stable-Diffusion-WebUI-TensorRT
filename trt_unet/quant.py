@@ -4,12 +4,12 @@
 from dataclasses import dataclass, field
 import functools
 import math
+import os
 import types
 
 import torch
 import torch.nn.functional as F
 
-from . import arch as arch_mod
 from . import common, compat
 
 AUTO = "auto"
@@ -74,10 +74,6 @@ _INT8_ROLE_FALLBACKS = (
 _act_amax_cache = []
 
 
-def is_scale_weight(name: str) -> bool:
-    return name.endswith(SCALE_SUFFIX)
-
-
 def is_gscale_weight(name: str) -> bool:
     return name.endswith(GSCALE_SUFFIX)
 
@@ -134,24 +130,15 @@ def transposed_weight_name(name: str) -> str:
 
 
 def gpu_sm(dev=None) -> tuple:
-    try:
-        major, minor = torch.cuda.get_device_capability(dev if dev is not None else common.device())
-        return int(major), int(minor)
-    except Exception:
-        return (8, 0)
+    return common.gpu_sm(dev)
 
 
 def gpu_vram(dev=None) -> int:
-    try:
-        return int(torch.cuda.get_device_properties(dev if dev is not None else common.device()).total_memory)
-    except Exception:
-        return 0
+    return common.gpu_vram(dev)
 
 
 @functools.lru_cache(maxsize=None)
 def _has_quant_runtime(trt_attrs: tuple, onnx_attr: str) -> bool:
-    if not hasattr(torch, "float8_e4m3fn"):
-        return False
     try:
         import tensorrt as trt
 
@@ -191,17 +178,13 @@ def supported_precisions(sm: tuple = None) -> tuple:
         return (BF16, FP8, INT8, INT4, FP16)
     if sm >= (8, 0):  # Ampere
         return (BF16, INT8, INT4, FP16)
-    if sm >= (7, 5):  # Turing
-        return (FP16, INT8, INT4)
-    return (FP16,)
+    return (FP16, INT8, INT4)  # Turing minimum baseline (sm >= 75)
 
 
 def supported_precisions_for(arch, sm: tuple = None) -> tuple:
     sm = sm if sm is not None else gpu_sm()
     if arch is None or getattr(arch, "is_dit", False):
         return supported_precisions(sm)
-    if not getattr(arch, "supports_precision", False):
-        return (FP16,)
     if sm >= (10, 0):
         return (FP16, MXFP8, FP8) if _mxfp8_available() else (FP16, FP8)
     if sm >= (8, 9):
@@ -276,16 +259,20 @@ class CheckpointQuantInfo:
         return self.dominant is not None and self.dominant != precision and not self.is_native_passthrough(precision)
 
 
-_ARCH_DEFAULTS = {
-    "quant_prefixes": tuple(dict.fromkeys(x for vals in arch_mod._QUANT_PREFIXES.values() for x in vals)),
-    "int8_skip_substrings": tuple(dict.fromkeys(x for vals in arch_mod._INT8_SKIP.values() for x in vals)),
-    "fp4_fp8_fallback_suffixes": tuple(dict.fromkeys(x for vals in arch_mod._FP4_FP8_FALLBACK.values() for x in vals)),
-}
+@functools.lru_cache(maxsize=1)
+def _arch_defaults() -> dict:
+    from . import dit_specs
+
+    specs = dit_specs.all_specs()
+    return {
+        attr: tuple(dict.fromkeys(x for s in specs for x in getattr(s, attr)))
+        for attr in ("quant_prefixes", "int8_skip_substrings", "fp4_fp8_fallback_suffixes")
+    }
 
 
 def _arch_opt(arch, attr: str) -> tuple:
     val = getattr(arch, attr, None) if arch is not None else None
-    return _ARCH_DEFAULTS[attr] if val is None else val
+    return _arch_defaults()[attr] if val is None else val
 
 
 _SIBLING_ATTN = (
@@ -295,6 +282,7 @@ _SIBLING_ATTN = (
 _SIBLING_PAIRS = (("ffn_up", "ffn_gate"), ("gate_proj", "up_proj"), ("w1", "w3"))
 
 
+@functools.lru_cache(maxsize=1)
 def _spec_sibling_groups() -> tuple:
     from . import dit_specs
 
@@ -407,7 +395,7 @@ def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, 
 
 
 def resolve_precision(arch, patcher=None, requested: str = None, sm: tuple = None, total_vram: int = None) -> str:
-    if not getattr(arch, "supports_precision", False):
+    if arch is None:
         return FP16
     sm = sm if sm is not None else gpu_sm()
     allowed = supported_precisions_for(arch, sm)
@@ -426,10 +414,6 @@ def compute_dtype(precision: str, sm: tuple = None) -> torch.dtype:
     if precision == FP16:
         return torch.float16
     return torch.bfloat16 if (sm if sm is not None else gpu_sm()) >= (8, 0) else torch.float16
-
-
-def uses_fp32_residual(precision: str, sm: tuple = None) -> bool:
-    return compute_dtype(precision, sm) == torch.float16
 
 
 def is_quantized_precision(precision: str) -> bool:
@@ -739,15 +723,6 @@ def pack_int4(q_int8: torch.Tensor) -> torch.Tensor:
     return ((pairs[:, 0] & 0x0F) | ((pairs[:, 1] & 0x0F) << 4)).contiguous()
 
 
-def unpack_int4(packed: torch.Tensor, numel: int) -> torch.Tensor:
-    u = packed.reshape(-1).to(torch.uint8)
-    lo = (u & 0x0F).to(torch.int8)
-    hi = ((u >> 4) & 0x0F).to(torch.int8)
-    lo = torch.where(lo >= 8, lo - 16, lo)
-    hi = torch.where(hi >= 8, hi - 16, hi)
-    return torch.stack([lo, hi], dim=1).reshape(-1)[:numel]
-
-
 def pack_fp4(x_fp32: torch.Tensor) -> torch.Tensor:
     """Quantizes values in [-6, 6] to NVIDIA FP4 E2M1 (round-to-nearest-even), packed even|odd<<4."""
     flat = x_fp32.float().reshape(-1).contiguous()
@@ -768,14 +743,6 @@ def pack_fp4(x_fp32: torch.Tensor) -> torch.Tensor:
     ).to(torch.uint8)
     pairs = (sign | code).view(-1, 2)
     return (pairs[:, 0] | (pairs[:, 1] << 4)).contiguous()
-
-
-def unpack_fp4(packed: torch.Tensor, numel: int) -> torch.Tensor:
-    u = packed.reshape(-1).to(torch.uint8)
-    nibs = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=1).reshape(-1)[:numel]
-    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=u.device, dtype=torch.float32)
-    vals = lut[(nibs & 0x07).long()]
-    return torch.where((nibs & 0x08) != 0, -vals, vals)
 
 
 def swap_fp4_nibbles(qdata: torch.Tensor) -> torch.Tensor:
@@ -840,7 +807,7 @@ def sanitize_mxfp8_block_scales(q_fp8: torch.Tensor, w_sf_u8: torch.Tensor, rows
 
 def gguf_nvfp4_to_trt(raw_data: torch.Tensor, rows: int, cols: int, *, gscale_dtype: torch.dtype = None):
     """Converts raw GGUF NVFP4 blocks (36 B / 64 elems) directly to TRT NVFP4."""
-    if rows <= 0 or cols <= 0 or cols % 64 != 0 or not hasattr(torch, "float8_e4m3fn"):
+    if rows <= 0 or cols <= 0 or cols % 64 != 0:
         return None
     raw = raw_data.contiguous().view(torch.uint8).reshape(-1)
     if raw.numel() != rows * (cols // 64) * 36:
@@ -882,7 +849,7 @@ def quantize_for_refit(
     if transposed:
         w = w.t().contiguous()
     # Guard against views aliasing caller storage (e.g. already-transposed view where .t().contiguous() is zero-copy).
-    owned = (in_place and w.is_contiguous()) or (w.untyped_storage().data_ptr() != weight_fp32.untyped_storage().data_ptr())
+    owned = (in_place and w.is_contiguous()) or not common.same_storage(w, weight_fp32)
     div = lambda t, s: t.div_(s) if owned else (t / s)
     min_scale = compat.min_scale_for(scale_dtype)
     reduce_dim = 0 if transposed else 1
@@ -1030,13 +997,22 @@ class _CalibProxy:
     def __len__(self):
         return len(self._mod)
 
+    def _norm_wb(self, mod, affine_attr: str):
+        source, _, dtype, _, _, _, _ = self._ctx
+        if not getattr(mod, affine_attr, True):
+            return dtype, None, None
+        w_name, b_name = f"{self._prefix}.weight", f"{self._prefix}.bias"
+        w = self._load(w_name, dtype) if getattr(mod, "weight", None) is not None and source.has(w_name) else None
+        b = self._load(b_name, dtype) if getattr(mod, "bias", None) is not None and source.has(b_name) else None
+        return dtype, w, b
+
     def __call__(self, *args, **kwargs):
         mod = self._mod
         if isinstance(mod, torch.nn.Linear) or (type(mod).__name__ == "Linear" and hasattr(mod, "weight") and hasattr(mod, "bias")):
             x = args[0]
             source, dev, dtype, stats, staging, _, _ = self._ctx
             w_name = f"{self._prefix}.weight"
-            if x.is_floating_point():
+            if stats is not None and x.is_floating_point():
                 mx = self._x_amax(x)
                 prev = stats.get(w_name)
                 stats[w_name] = mx if prev is None else torch.maximum(prev, mx)
@@ -1061,8 +1037,7 @@ class _CalibProxy:
         if isinstance(mod, torch.nn.Conv2d) or (type(mod).__name__ == "Conv2d" and hasattr(mod, "weight") and hasattr(mod, "stride")):
             x = args[0]
             source, _, dtype, _, _, _, _ = self._ctx
-            w_name = f"{self._prefix}.weight"
-            b_name = f"{self._prefix}.bias"
+            w_name, b_name = f"{self._prefix}.weight", f"{self._prefix}.bias"
             w = self._load(w_name, dtype, use_staging=True)
             b = self._load(b_name, dtype) if mod.bias is not None and source.has(b_name) else None
             x_in = x.to(w.dtype)
@@ -1072,21 +1047,11 @@ class _CalibProxy:
                 return F.conv2d(x_in, w, b, mod.stride, (0, 0), mod.dilation, mod.groups)
             return F.conv2d(x_in, w, b, mod.stride, mod.padding, mod.dilation, mod.groups)
         if isinstance(mod, torch.nn.GroupNorm) or (type(mod).__name__ == "GroupNorm" and hasattr(mod, "num_groups")):
-            x = args[0]
-            source, _, dtype, _, _, _, _ = self._ctx
-            w_name, b_name = f"{self._prefix}.weight", f"{self._prefix}.bias"
-            affine = getattr(mod, "affine", True)
-            w = self._load(w_name, dtype) if affine and getattr(mod, "weight", None) is not None and source.has(w_name) else None
-            b = self._load(b_name, dtype) if affine and getattr(mod, "bias", None) is not None and source.has(b_name) else None
-            return F.group_norm(x.to(dtype), mod.num_groups, w, b, mod.eps)
+            dtype, w, b = self._norm_wb(mod, "affine")
+            return F.group_norm(args[0].to(dtype), mod.num_groups, w, b, mod.eps)
         if isinstance(mod, torch.nn.LayerNorm) or (type(mod).__name__ == "LayerNorm" and hasattr(mod, "normalized_shape")):
-            x = args[0]
-            source, _, dtype, _, _, _, _ = self._ctx
-            w_name, b_name = f"{self._prefix}.weight", f"{self._prefix}.bias"
-            affine = getattr(mod, "elementwise_affine", True)
-            w = self._load(w_name, dtype) if affine and getattr(mod, "weight", None) is not None and source.has(w_name) else None
-            b = self._load(b_name, dtype) if affine and getattr(mod, "bias", None) is not None and source.has(b_name) else None
-            return F.layer_norm(x.to(dtype), mod.normalized_shape, w, b, mod.eps)
+            dtype, w, b = self._norm_wb(mod, "elementwise_affine")
+            return F.layer_norm(args[0].to(dtype), mod.normalized_shape, w, b, mod.eps)
         if type(mod).__name__ == "TimestepEmbedSequential":
             h = args[0]
             emb = args[1] if len(args) > 1 else kwargs.get("emb")
@@ -1113,15 +1078,12 @@ class _CalibProxy:
 
 
 def _calib_cache_path(arch_id: str) -> str:
-    import os
     from . import store
 
     return os.path.join(store.root(), arch_id, ".calib-cache")
 
 
 def _load_disk_calib(arch_id: str, key: str):
-    import os
-
     try:
         path = _calib_cache_path(arch_id)
         if not os.path.isfile(path):
@@ -1129,15 +1091,17 @@ def _load_disk_calib(arch_id: str, key: str):
         data = common.read_json(path)
         entry = data.get(key) if isinstance(data, dict) else None
         if isinstance(entry, dict) and entry:
-            return {k: float(v) for k, v in entry.items() if isinstance(v, (int, float)) and math.isfinite(v) and v > 0.0}
+            return {
+                k: float(v)
+                for k, v in entry.items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0.0
+            }
     except Exception:
         pass
     return None
 
 
 def _save_disk_calib(arch_id: str, key: str, amaxes: dict):
-    import os
-
     try:
         path = _calib_cache_path(arch_id)
         if not os.path.isdir(os.path.dirname(path)):
@@ -1156,32 +1120,36 @@ def _save_disk_calib(arch_id: str, key: str, amaxes: dict):
         pass
 
 
+def _lru_put(cache: list, key, val, limit: int = 8):
+    if len(cache) >= limit:
+        cache.pop(0)
+    cache.append((key, val))
+
+
 def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
     """Measures per-Linear activation max(|x|) via one batched B=3 128x128 streaming pass (<150 MB VRAM)."""
     from . import dit_specs, speed
 
-    if arch is None or not getattr(arch, "supports_precision", False) or source is None:
+    if arch is None or source is None:
         return {}
     is_dit = bool(getattr(arch, "is_dit", False))
     spec = dit_specs.spec_for(arch.kind) if is_dit else None
     if is_dit and spec is None:
         return {}
-    dtype, fp32_res = compute_dtype(kind), (uses_fp32_residual(kind) if is_dit else False)
+    dtype = compute_dtype(kind)
     patch_sig = source.all_patches_signature() if callable(getattr(source, "all_patches_signature", None)) else ()
     bv = getattr(source, "base_version", None)
     fp = bv[1] if isinstance(bv, tuple) and len(bv) >= 2 and isinstance(bv[1], str) else bv
-    cache_key = (arch.id, fp, patch_sig, str(dtype), fp32_res)
+    cache_key = (arch.id, fp, patch_sig, str(dtype))
     for i, (k, val) in enumerate(_act_amax_cache):
         if k == cache_key:
             _act_amax_cache.append(_act_amax_cache.pop(i))
             return val
-    disk_key = f"{fp}:{dtype}:{int(fp32_res)}" + ("" if is_dit else ":u2") if (not patch_sig and isinstance(fp, str) and fp) else None
+    disk_key = f"{fp}:{dtype}" + ("" if is_dit else ":u2") if (not patch_sig and isinstance(fp, str) and fp) else None
     if disk_key is not None:
         cached_disk = _load_disk_calib(arch.id, disk_key)
         if cached_disk:
-            if len(_act_amax_cache) >= 8:
-                _act_amax_cache.pop(0)
-            _act_amax_cache.append((cache_key, cached_disk))
+            _lru_put(_act_amax_cache, cache_key, cached_disk)
             return cached_disk
 
     dev = torch.device(device) if device is not None else common.device()
@@ -1207,7 +1175,7 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
                         feed["guidance"] = torch.full((len(sigmas),), 3.5, device=dev, dtype=torch.float32)
                     spec.runtime_extra_feed(arch, dm, feed, h, w, None, dev)
                     ordered = [feed[n] for n in spec.input_names(arch)]
-                    spec.trace_forward(proxy, *ordered, fp32_residual=fp32_res)
+                    spec.trace_forward(proxy, *ordered)
                 else:
                     t = torch.tensor((950.0, 500.0, 80.0), device=dev, dtype=torch.float32)
                     side = 16
@@ -1229,9 +1197,7 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
 
     amaxes = {w_name: float(mx) for w_name, mx in zip(keys, vals) if math.isfinite(mx) and mx > 0.0}
     if amaxes:
-        if len(_act_amax_cache) >= 8:
-            _act_amax_cache.pop(0)
-        _act_amax_cache.append((cache_key, amaxes))
+        _lru_put(_act_amax_cache, cache_key, amaxes)
         if disk_key is not None:
             _save_disk_calib(arch.id, disk_key, amaxes)
     return amaxes

@@ -126,7 +126,8 @@ def choices(fsm, padding: dict, encoding: bool = False) -> list:
     out = []
     for prefix, blk, _, link in _blocks(fsm, encoding):
         pads = {pad(prefix + "conv1"), pad(prefix + "conv2")}
-        chained = len(pads) == 1 and pads <= set(CHAINED) and not getattr(blk, "use_conv_shortcut", False)
+        has_conv_sc = getattr(blk, "use_conv_shortcut", False) and int(blk.in_channels) != int(blk.out_channels)
+        chained = len(pads) == 1 and pads <= set(CHAINED) and not has_conv_sc
         ways = [STORE] + ([RECOMPUTE] if chained else [])
         if not encoding and chained and link is not None and pad(link + "conv") in pads:
             ways.append(FUSED)
@@ -253,10 +254,10 @@ def _stats(out, groups: int):
 
 
 class StageModule(torch.nn.Module):
-    def __init__(self, stage: Stage, fsm):
+    def __init__(self, stage: Stage, fsm, *, modules: dict = None):
         super().__init__()
         self.kind = stage.kind
-        modules = dict(fsm.named_modules())
+        modules = dict(fsm.named_modules()) if modules is None else modules
         for local in sorted({n.rsplit(".", 1)[0] for n in stage.weights}):
             setattr(self, local, modules[stage.weights[f"{local}.weight"][: -len(".weight")]])
 
@@ -412,13 +413,16 @@ class Stats:
         return tuple(t.float().reshape(1, -1, 1, 1).contiguous() for t in (center, scale, shift))
 
 
+def norm_params(m, device) -> tuple:
+    return (m.weight.detach().to(device, torch.float64), m.bias.detach().to(device, torch.float64), float(m.eps), int(m.num_groups))
+
+
 def norms_of(fsm, names, device) -> dict:
     modules = dict(fsm.named_modules())
     out = {}
     for name in names:
         if name not in out:
-            m = modules[name]
-            out[name] = (m.weight.detach().to(device, torch.float64), m.bias.detach().to(device, torch.float64), float(m.eps), int(m.num_groups))
+            out[name] = norm_params(modules[name], device)
     return out
 
 
@@ -524,7 +528,7 @@ def _layout(events: list, sizes: dict) -> tuple:
     return offsets, size, at
 
 
-_pinned = {"tensor": None, "kind": None, "used": False}
+_pinned = {"tensor": None, "kind": None, "used": False, "device": None}
 
 
 def _host_slab(nbytes: int):
@@ -535,9 +539,11 @@ def _host_slab(nbytes: int):
         return t
     release_pinned()
     size = max(nbytes, 1)
+    dev = None
     t, kind = torch.empty(size, dtype=torch.uint8), "pageable"
     with contextlib.suppress(Exception):
-        with common.on_device():
+        dev = common.device()
+        with common.on_device(dev):
             cudart = torch.cuda.cudart()
             if int(cudart.cudaHostRegister(t.data_ptr(), t.numel(), 0)) == 0:
                 kind = "registered"
@@ -546,11 +552,12 @@ def _host_slab(nbytes: int):
     if kind == "pageable":
         del t
         try:
-            with common.on_device():
+            dev = dev or common.device()
+            with common.on_device(dev):
                 t, kind = torch.empty(size, dtype=torch.uint8, pin_memory=True), "pinned"
         except RuntimeError:
-            t = torch.empty(size, dtype=torch.uint8)
-    _pinned.update(tensor=t, kind=kind, used=True)
+            t, dev = torch.empty(size, dtype=torch.uint8), None
+    _pinned.update(tensor=t, kind=kind, used=True, device=dev)
     return t
 
 
@@ -558,11 +565,11 @@ def release_pinned():
     t = _pinned["tensor"]
     if t is not None and _pinned["kind"] == "registered":
         with contextlib.suppress(Exception):
-            dev = common.device()
+            dev = _pinned["device"] or common.device()
             with common.on_device(dev):
                 torch.cuda.synchronize(dev)
                 torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
-    _pinned.update(tensor=None, kind=None, used=False)
+    _pinned.update(tensor=None, kind=None, used=False, device=None)
 
 
 def trim_pinned():
@@ -579,11 +586,6 @@ def pinned_bytes() -> int:
 
 
 atexit.register(release_pinned)
-
-
-def host_memory() -> int:
-    t = _pinned["tensor"]
-    return 0 if t is None else t.numel()
 
 
 def _record_stream(stream, *tensors):
@@ -627,9 +629,10 @@ class Decode:
     inputs = (-2, -1)
     encoding = False
 
-    def __init__(self, fsm, padding: dict, runner_for, dtype, device, copy_stream=None, arena=None, cache=None, available=None, scale: float = 1.0):
+    def __init__(self, fsm, padding: dict, runner_for, dtype, device, copy_stream=None, arena=None, cache=None, available=None, scale: float = 1.0, out_device=None):
         self.fsm, self.padding, self.runner_for = fsm, padding, runner_for
         self.dtype, self.device, self.copy_stream, self.arena = dtype, torch.device(device), copy_stream, arena
+        self.out_device = torch.device(out_device) if out_device is not None else None
         self.scale = scale
         self.size = dtype.itemsize
         self.cache = cache if cache is not None else {}
@@ -651,7 +654,7 @@ class Decode:
         key = tuple(sorted(modes.items()))
         if key not in self._lists:
             found = stages(self.fsm, self.padding, modes, encoding=self.encoding)
-            self._lists[key] = (found, [self.runner_for(s) for s in found])
+            self._lists[key] = (found, [self.runner_for(s) for s in found], self.last_use(found))
         return self._lists[key]
 
     @staticmethod
@@ -679,9 +682,9 @@ class Decode:
                 shapes[n] = (rows, st.kind.cout, width)
         return shapes
 
-    def _in_place(self, found: list, host: set) -> dict:
+    def _in_place(self, found: list, host: set, last: dict = None) -> dict:
         # {stage: strips behind} for outputs overwriting their last-use input in-place (residual: lag 0; BLOCK+zeros: lag 1).
-        last = self.last_use(found)
+        last = self.last_use(found) if last is None else last
         out = {}
         for n, st in enumerate(found):
             if not st.keep:
@@ -692,8 +695,8 @@ class Decode:
                 out[n] = 1  # zero padding only: circular/reflect last strip reads first rows
         return out
 
-    def _events(self, found: list, in_place: dict) -> list:
-        last = self.last_use(found)
+    def _events(self, found: list, in_place: dict, last: dict = None) -> list:
+        last = self.last_use(found) if last is None else last
         events = [(key, True) for key in self.inputs]
         for n, st in enumerate(found):
             took = (st.res if in_place[n] == 0 else st.src) if n in in_place else None
@@ -719,7 +722,7 @@ class Decode:
         return total + (2 * _align(out) if st.keep and n in host else 0)
 
     def _evaluate(self, modes: dict, div: int, host: set, h: int, w: int):
-        found, runners = self._stages(modes)
+        found, runners, last = self._stages(modes)
         rows, widths = [], []
         for n, st in enumerate(found):
             out_rows, width, _ = self.geometry(st, h, w)
@@ -737,10 +740,10 @@ class Decode:
             rows.append(r)
             widths.append(width)
         act = max(self._activation(runners[n], st.kind, rows[n], widths[n]) for n, st in enumerate(found))
-        in_place = self._in_place(found, host)
+        in_place = self._in_place(found, host, last)
         io = [self._io(st, n, rows[n], widths[n], host, in_place.get(n, 0)) for n, st in enumerate(found)]
         sizes = {k: math.prod(v) * self.size for k, v in self._shapes(found, h, w).items()}
-        events = self._events(found, in_place)
+        events = self._events(found, in_place, last)
         offsets, peak, at = _layout([e for e in events if e[0] not in host], sizes)
         host_offsets, host_bytes, _ = _layout([e for e in events if e[0] in host], sizes)
         plan = Plan(dict(modes), found, runners, rows, set(host), {**offsets, **host_offsets}, peak, host_bytes, in_place, io, act)
@@ -805,8 +808,9 @@ class Decode:
     def _live_at(self, plan: Plan, at) -> list:
         if at is None:
             return []
+        _, _, last = self._stages(plan.modes)
         live = set()
-        for key, what in self._events(plan.stages, plan.in_place):
+        for key, what in self._events(plan.stages, plan.in_place, last):
             if key in plan.host:
                 continue
             if what is False:
@@ -859,17 +863,18 @@ class Decode:
         return res
 
     def _out(self, t):
+        target_dev = self.device
         if not t.is_cuda:
             if self.copy_stream is not None:
                 self.copy_stream.synchronize()
-            if self.device.type == "cuda":
+            if not self.encoding and self.out_device is not None and self.out_device.type != "cuda":
+                target_dev = self.out_device  # avoid CPU->GPU->CPU bounce when final stage spilled to RAM
+            elif self.device.type == "cuda":
                 need = t.numel() * t.element_size() * 2 + (64 << 20)
-                try:
+                with contextlib.suppress(Exception):
                     if common._free_now(self.device, trim_cache=False) >= need:
                         return t.to(self.device, non_blocking=True).permute(1, 0, 2).unsqueeze(0).contiguous()
-                except Exception:
-                    pass
-        out = torch.empty((1, t.shape[1], t.shape[0], t.shape[2]), dtype=t.dtype, device=self.device)
+        out = torch.empty((1, t.shape[1], t.shape[0], t.shape[2]), dtype=t.dtype, device=target_dev)
         out[0].copy_(t.permute(1, 0, 2))
         return out
 
@@ -1040,7 +1045,7 @@ class Decode:
                     if "res" in staged:
                         rv[0].copy_(staged["res"].permute(1, 0, 2))
                     else:
-                        gather(rv, res, list(range(a, b)))
+                        rv[0].copy_(res.t[a:b].permute(1, 0, 2))
                     feed["res"] = rv
                 if staged and compute is not None:
                     done = torch.cuda.Event()
@@ -1066,9 +1071,9 @@ class Decode:
                 if out is None:
                     continue
                 if lag:
-                    pending = (k, a, b, outputs["out"])
+                    pending = (k, a, b, result["out"])
                 else:
-                    store(k, a, b, outputs["out"])
+                    store(k, a, b, result["out"])
             if pending is not None:
                 store(*pending)
         finally:
@@ -1100,7 +1105,9 @@ class EngineRunner:
         return self.engines[1 if last else 0].infer(feed, 0, self._stream(), outputs)
 
     def activation(self, shapes: dict) -> int:
-        return (self.engines or self.load())[0].estimate_activation_bytes(0, {n: tuple(s) for n, s in shapes.items()}, self._stream())
+        if self.engines is None:
+            self.engines = self.load()
+        return self.engines[0].estimate_activation_bytes(0, {n: tuple(s) for n, s in shapes.items()}, self._stream())
 
     def rows(self, width: int) -> int:
         return engine_rows(self.shapes, self.kind, width)

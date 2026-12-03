@@ -211,18 +211,6 @@ def _scale_fill_and_prefix(elem_type: int, s_idx: int) -> tuple:
     raise ValueError(f"Unsupported dummy scale elem_type {elem_type}")
 
 
-def _dummy_scale_bytes(elem_type: int, dims: list, s_idx: int) -> bytes:
-    # Kept for direct unit-test compatibility; _weightless_graph uses overlapped per-dtype regions.
-    nbytes = quant.onnx_tensor_nbytes(elem_type, dims)
-    if nbytes <= 0:
-        return b""
-    one, prefix = _scale_fill_and_prefix(elem_type, s_idx)
-    buf = bytearray(one * (nbytes // len(one)))
-    take = min(nbytes, len(prefix))
-    buf[:take] = prefix[:take]
-    return bytes(buf)
-
-
 def _weightless_graph(
     onnx_path: str,
     input_names,
@@ -404,16 +392,11 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
     if spec is None:
         raise ValueError(f"Unsupported DiT kind {arch.kind!r}")
     act_dtype = quant.compute_dtype(precision)
-    fp32_res = quant.uses_fp32_residual(precision)
     trace_dev = _dit_trace_device(patcher, device)
-    try:
-        fresh_m = compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype, shared=True)
-    except TypeError:
-        fresh_m = compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype)
-    model = _randomize(fresh_m, trace_dev)
+    model = _randomize(compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype, shared=True), trace_dev)
     onnx_path = os.path.join(folder, "unet.onnx")
     names, inputs, axes = spec.trace_inputs(arch, model, act_dtype, trace_dev)
-    full_fn = lambda m, *args: spec.trace_forward(m, *args, fp32_residual=fp32_res, attn_fn=_optimized_attention)
+    full_fn = lambda m, *args: spec.trace_forward(m, *args, attn_fn=_optimized_attention)
 
     logger.info(f"Exporting the {arch.name} DiT to ONNX ({quant.LABELS.get(precision, precision)}).")
     with _traceable_attention(), fast_weightless_export(), quiet_warnings():
@@ -436,19 +419,14 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
 
 
 @common.inference_mode
-def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float16, precision: str = None) -> dict:
+def export_onnx(arch: Arch, patcher, folder: str, device=None, precision: str = None) -> dict:
     device = device or common.device()
+    prec = precision or store.active_precision(arch, patcher)
     if arch.is_dit:
-        prec = precision or store.active_precision(arch, patcher)
         return _export_dit_onnx(arch, patcher, folder, device, prec)
-    prec = precision or (store.active_precision(arch, patcher) if arch.supports_precision else quant.FP16)
-    act_dtype = quant.compute_dtype(prec) if (arch.supports_precision and prec) else dtype
+    act_dtype = quant.compute_dtype(prec)
     q_prec = prec if quant.is_quantized_precision(prec) else None
-    try:
-        fresh_u = compat.fresh_unet(unet_config(patcher), device, act_dtype, shared=True)
-    except TypeError:
-        fresh_u = compat.fresh_unet(unet_config(patcher), device, act_dtype)
-    unet = _randomize(fresh_u, device)
+    unet = _randomize(compat.fresh_unet(unet_config(patcher), device, act_dtype, shared=True), device)
     names = [n for n in INPUTS if n != "y" or arch.adm_channels]
     inputs = [
         torch.randn(2, arch.in_channels, 32, 40, dtype=act_dtype, device=device),
@@ -459,8 +437,7 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
         inputs.append(torch.randn(2, arch.adm_channels, dtype=act_dtype, device=device))
     paths = {"unet": os.path.join(folder, "unet.onnx"), "shallow": os.path.join(folder, "shallow.onnx")}
     axes = {k: v for k, v in DYNAMIC_AXES.items() if k in names or k == "latent"}
-    prec_note = f" ({quant.LABELS.get(prec, prec)})" if (arch.supports_precision and prec) else ""
-    logger.info(f"Exporting the {arch.name} UNet to ONNX{prec_note}.")
+    logger.info(f"Exporting the {arch.name} UNet to ONNX ({quant.LABELS.get(prec, prec)}).")
     shallow = True
     unet_model = shallow_model = None
     ctrl_slots = []
@@ -481,15 +458,9 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
         if ctrl_slots:
             base_h, base_w = int(inputs[0].shape[2]), int(inputs[0].shape[3])
             for slot in ctrl_slots:
-                cname = slot["name"]
-                sc = max(1, int(slot["scale"]))
-                ch = int(slot["channels"])
+                cname, sc, ch = slot["name"], max(1, int(slot["scale"])), int(slot["channels"])
                 ctrl_inputs.append(torch.randn(2, ch, max(1, math.ceil(base_h / sc)), max(1, math.ceil(base_w / sc)), dtype=act_dtype, device=device))
-                full_axes[cname] = (
-                    {0: "batch", 2: "height", 3: "width"}
-                    if sc == 1
-                    else {0: "batch", 2: f"ctrl_h_{sc}", 3: f"ctrl_w_{sc}"}
-                )
+                full_axes[cname] = {0: "batch", 2: "height", 3: "width"} if sc == 1 else {0: "batch", 2: f"ctrl_h_{sc}", 3: f"ctrl_w_{sc}"}
             full_names = names + [s["name"] for s in ctrl_slots]
 
         def _make_full_forward(with_deep: bool):
@@ -497,12 +468,8 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
             slots_tuple = tuple((s["kind"], int(s["index"])) for s in ctrl_slots)
 
             def _fwd(self, x, timesteps, context, *rest):
-                if has_y:
-                    y, ctrl_args = rest[0], rest[1:]
-                else:
-                    y, ctrl_args = None, rest
-                c_in = c_out = None
-                c_mid = None
+                y, ctrl_args = (rest[0], rest[1:]) if has_y else (None, rest)
+                c_in = c_out = c_mid = None
                 if ctrl_args:
                     c_in, c_out = {}, {}
                     for (kind, idx), tensor in zip(slots_tuple, ctrl_args):
@@ -517,47 +484,32 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
 
             return _fwd
 
-        if not shallow and not ctrl_slots:
-            with contextlib.suppress(AttributeError):
-                del unet.forward
-            unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
-        else:
+        while True:
             try:
-                if shallow:
-                    unet.forward = types.MethodType(_make_full_forward(True), unet)  # on the UNet itself so the weights keep their names
+                if shallow or ctrl_slots:
+                    unet.forward = types.MethodType(_make_full_forward(shallow), unet)  # on the UNet itself so the weights keep their names
                     unet_model = _export_onnx_mem(
-                        unet, (*inputs, *ctrl_inputs), input_names=full_names, output_names=["latent", "deep"], dynamic_axes=full_axes, **ONNX_KWARGS
+                        unet, (*inputs, *ctrl_inputs), input_names=full_names,
+                        output_names=["latent", "deep"] if shallow else ["latent"], dynamic_axes=full_axes, **ONNX_KWARGS,
                     )
                 else:
-                    unet.forward = types.MethodType(_make_full_forward(False), unet)
-                    unet_model = _export_onnx_mem(
-                        unet, (*inputs, *ctrl_inputs), input_names=full_names, output_names=["latent"], dynamic_axes=full_axes, **ONNX_KWARGS
-                    )
+                    with contextlib.suppress(AttributeError):
+                        del unet.forward
+                    unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
+                break
             except Exception as e:
+                with contextlib.suppress(AttributeError):
+                    del unet.forward
                 if shallow:
                     logger.warning(f"Couldn't export the UNet for Speed Hacks, so these engines are built without them: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
                     shallow, deep, info = False, None, None
                     axes.pop("deep", None)
                     full_axes.pop("deep", None)
-                    with contextlib.suppress(AttributeError):
-                        del unet.forward
-                    try:
-                        unet.forward = types.MethodType(_make_full_forward(False), unet)
-                        unet_model = _export_onnx_mem(
-                            unet, (*inputs, *ctrl_inputs), input_names=full_names, output_names=["latent"], dynamic_axes=full_axes, **ONNX_KWARGS
-                        )
-                    except Exception as e2:
-                        logger.warning(f"Couldn't export ControlNet residual inputs for this UNet, falling back to plain export: {e2}", exc_info=logger.isEnabledFor(logging.DEBUG))
-                        ctrl_slots, ctrl_inputs, full_names = [], [], list(names)
-                        with contextlib.suppress(AttributeError):
-                            del unet.forward
-                        unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
-                else:
+                elif ctrl_slots:
                     logger.warning(f"Couldn't export ControlNet residual inputs for this UNet, falling back to plain export: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
                     ctrl_slots, ctrl_inputs, full_names = [], [], list(names)
-                    with contextlib.suppress(AttributeError):
-                        del unet.forward
-                    unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
+                else:
+                    raise
         try:
             if shallow:
                 unet.forward = types.MethodType(_as_shallow, unet)
@@ -567,7 +519,8 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
                 )
         except Exception as e:
             logger.warning(f"Couldn't export the UNet's Speed Hacks part, so these engines are built without it: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-            shallow = False
+            shallow, info = False, None
+            del unet_model.graph.output[1:]
         finally:
             with contextlib.suppress(AttributeError):
                 del unet.forward
@@ -659,15 +612,73 @@ def _kill_tree(proc):
             os.killpg(proc.pid, signal.SIGKILL)
 
 
-def run_builder(job_path: str, progress=None) -> dict:
+def _spawn_builder(extra_args: list):
     from . import builder
 
-    proc = subprocess.Popen(
-        [sys.executable, "-u", os.path.abspath(builder.__file__), job_path],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_builder_env(), text=True, encoding="utf-8", errors="replace", bufsize=1,
+    return subprocess.Popen(
+        [sys.executable, "-u", os.path.abspath(builder.__file__), *extra_args],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_builder_env(),
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
         start_new_session=os.name != "nt",
     )
+
+
+def _close_pipes(proc):
+    for stream in (proc.stdin, proc.stdout):
+        with contextlib.suppress(Exception):
+            stream.close()
+
+
+def _consume_builder_stdout(stdout, progress, *, stop_on_result: bool = False) -> tuple:
+    from . import builder
+
+    result, got_result = {}, False
+    for line in stdout:
+        if line.startswith(builder.PROGRESS):
+            if progress is not None:
+                with contextlib.suppress(Exception):
+                    message = json.loads(line[len(builder.PROGRESS):])
+                    progress(message["fraction"], message["text"])
+        elif line.startswith(builder.LOG):
+            with contextlib.suppress(Exception):
+                message = json.loads(line[len(builder.LOG):])
+                logger.log(logging.getLevelName(message["level"]), message["message"])
+        elif line.startswith(builder.RESULT):
+            with contextlib.suppress(ValueError):
+                result = json.loads(line[len(builder.RESULT):])
+            got_result = True
+            if stop_on_result:
+                break
+        elif line.strip():
+            logger.debug(f"Builder: {line.rstrip()}")
+    return result, got_result
+
+
+def _start_builder_watcher(proc, done_ev: threading.Event, stop, *, kill_on_exit: bool = False) -> threading.Thread:
+    def watch():
+        while not done_ev.is_set():
+            if CANCEL.is_set():
+                return stop("cancelled")
+            if done_ev.wait(0.1):
+                return
+            if CANCEL.is_set():
+                return stop("cancelled")
+            if _exited(proc):
+                if kill_on_exit and os.name != "nt":
+                    stop()
+                return
+            if (short := _memory_short()):
+                return stop(short)
+
+    t = threading.Thread(target=watch, daemon=True)
+    t.start()
+    return t
+
+
+def run_builder(job_path: str, progress=None) -> dict:
+    proc = _spawn_builder([job_path])
     result, state, lock = {}, {}, threading.Lock()
+    done_ev = threading.Event()
 
     def stop(reason=None):
         with lock:
@@ -676,36 +687,10 @@ def run_builder(job_path: str, progress=None) -> dict:
                     state.setdefault("reason", reason)
                 _kill_tree(proc)
 
-    def watch():
-        while "code" not in state:
-            if CANCEL.wait(0.5):
-                return stop("cancelled")
-            if _exited(proc):
-                if os.name != "nt":
-                    stop()
-                return
-            short = _memory_short()
-            if short:
-                return stop(short)
-
-    threading.Thread(target=watch, daemon=True).start()
+    _start_builder_watcher(proc, done_ev, stop, kill_on_exit=True)
     ended = False
     try:
-        for line in proc.stdout:
-            if line.startswith(builder.PROGRESS):
-                if progress is not None:
-                    with contextlib.suppress(Exception):
-                        message = json.loads(line[len(builder.PROGRESS):])
-                        progress(message["fraction"], message["text"])
-            elif line.startswith(builder.LOG):
-                with contextlib.suppress(Exception):
-                    message = json.loads(line[len(builder.LOG):])
-                    logger.log(logging.getLevelName(message["level"]), message["message"])
-            elif line.startswith(builder.RESULT):
-                with contextlib.suppress(ValueError):
-                    result = json.loads(line[len(builder.RESULT):])
-            elif line.strip():
-                logger.debug(f"Builder: {line.rstrip()}")
+        result, _ = _consume_builder_stdout(proc.stdout, progress)
         ended = True
     finally:
         if not ended:
@@ -715,9 +700,8 @@ def run_builder(job_path: str, progress=None) -> dict:
             if os.name != "nt":
                 _kill_tree(proc)
             state["code"] = proc.wait()
-        for stream in (proc.stdin, proc.stdout):
-            with contextlib.suppress(Exception):
-                stream.close()
+        done_ev.set()
+        _close_pipes(proc)
     code, reason = state["code"], state.get("reason")
     if CANCEL.is_set() or reason == "cancelled":
         result = {"ok": False, "error": "cancelled"}
@@ -741,21 +725,10 @@ class _BuilderWorker:
         self.proc = None
 
     def _start(self):
-        from . import builder
-
-        args = [sys.executable, "-u", os.path.abspath(builder.__file__), "--worker"]
-        if self.cache_path:
-            args.append(self.cache_path)
-        self.proc = subprocess.Popen(
-            args,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=_builder_env(),
-            text=True, encoding="utf-8", errors="replace", bufsize=1,
-            start_new_session=os.name != "nt",
-        )
+        self.proc = _spawn_builder(["--worker", self.cache_path] if self.cache_path else ["--worker"])
 
     def _kill(self):
-        proc = self.proc
-        self.proc = None
+        proc, self.proc = self.proc, None
         if proc is None:
             return
         if proc.returncode is None:
@@ -763,13 +736,10 @@ class _BuilderWorker:
             _exited(proc, block=True)
             with contextlib.suppress(Exception):
                 proc.wait(timeout=5)
-        for stream in (proc.stdin, proc.stdout):
-            with contextlib.suppress(Exception):
-                stream.close()
+        _close_pipes(proc)
 
     def close(self):
-        proc = self.proc
-        self.proc = None
+        proc, self.proc = self.proc, None
         if proc is None:
             return
         try:
@@ -789,13 +759,9 @@ class _BuilderWorker:
             if proc.returncode is None:
                 with contextlib.suppress(Exception):
                     proc.wait(timeout=2)
-            for stream in (proc.stdin, proc.stdout):
-                with contextlib.suppress(Exception):
-                    stream.close()
+            _close_pipes(proc)
 
     def run(self, job: dict, progress=None) -> dict:
-        from . import builder
-
         if CANCEL.is_set():
             return {"ok": False, "error": "cancelled"}
         if self.proc is None or _exited(self.proc):
@@ -810,45 +776,15 @@ class _BuilderWorker:
                 if "done" not in state:
                     if reason:
                         state.setdefault("reason", reason)
-                    state["killed"] = True
                     if proc.returncode is None:
                         _kill_tree(proc)
 
-        def watch():
-            while not done_ev.is_set():
-                if CANCEL.wait(0.5):
-                    return stop("cancelled")
-                if done_ev.is_set():
-                    return
-                if _exited(proc):
-                    return
-                short = _memory_short()
-                if short:
-                    return stop(short)
-
-        watcher = threading.Thread(target=watch, daemon=True)
-        watcher.start()
+        watcher = _start_builder_watcher(proc, done_ev, stop)
         got_result = False
         try:
             proc.stdin.write(json.dumps(job) + "\n")
             proc.stdin.flush()
-            for line in proc.stdout:
-                if line.startswith(builder.PROGRESS):
-                    if progress is not None:
-                        with contextlib.suppress(Exception):
-                            message = json.loads(line[len(builder.PROGRESS):])
-                            progress(message["fraction"], message["text"])
-                elif line.startswith(builder.LOG):
-                    with contextlib.suppress(Exception):
-                        message = json.loads(line[len(builder.LOG):])
-                        logger.log(logging.getLevelName(message["level"]), message["message"])
-                elif line.startswith(builder.RESULT):
-                    with contextlib.suppress(ValueError):
-                        result = json.loads(line[len(builder.RESULT):])
-                    got_result = True
-                    break
-                elif line.strip():
-                    logger.debug(f"Builder: {line.rstrip()}")
+            result, got_result = _consume_builder_stdout(proc.stdout, progress, stop_on_result=True)
         except Exception as e:
             if not result:
                 result = {"ok": False, "error": str(e) or type(e).__name__}
@@ -1050,7 +986,7 @@ def build(
     folder = store.work_dir(arch)
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder, exist_ok=True)
-    prec = (precision or store.active_precision(arch, patcher)) if arch.supports_precision else None
+    prec = precision or store.active_precision(arch, patcher)
     records, result, memory_warnings, hack_errors = [], {"ok": True}, 0, []
     before = {r.engine_key: r for r in store.engines(arch.id, precision=prec)}
     vae_part = vae_mod.needs_build(arch, profiles, force=bool(force)) if profiles else ""
@@ -1073,7 +1009,7 @@ def build(
                     result = {"ok": False, "error": "cancelled"}
                     break
                 start = time.time()
-                prec_note = f" [{quant.LABELS.get(prec, prec)}]" if (arch.supports_precision and prec) else ""
+                prec_note = f" [{quant.LABELS.get(prec, prec)}]"
                 what = f"merged {arch.name} engine{prec_note}" if merged else f"{arch.name} engine for profile {group[0][0] + 1}{prec_note}"
                 step = shallow_step = None
                 if progress:
@@ -1152,14 +1088,13 @@ def build(
                     "weights": job["weights"],
                     "weight_bytes": weight_bytes,
                     "stripped": result["stripped"],
-                    "graph": store.graph_version(arch),
+                    "graph": store.ENGINE_VERSION,
+                    "precision": prec,
                     "trt": common.trt_version(),
                     "gpu": common.gpu_tag(),
                     "gpu_name": torch.cuda.get_device_name(common.device()),
                     "created": time.strftime("%Y-%m-%d %H:%M"),
                 })
-                if arch.supports_precision and prec:
-                    meta["precision"] = prec
                 if not arch.is_dit and graphs.get("ctrl_slots"):
                     meta["ctrl_slots"] = graphs["ctrl_slots"]
                 if hacks:
@@ -1167,8 +1102,7 @@ def build(
                 elif expect_shallow:
                     meta["speed_hacks_error"] = hack_error
                     base_k = store.merged_key([p for _, p in group]) if merged else store.profile_key(group[0][1])
-                    lookup_k = f"{prec}-{base_k}" if (arch.supports_precision and prec) else base_k
-                    replaced = before.get(lookup_k)
+                    replaced = before.get(f"{prec}-{base_k}")
                     meta["speed_hacks_retried"] = replaced is not None and "speed_hacks_error" in replaced.meta
                 records.append(store.save(arch, job["plan"], meta, shallow_plan))
                 logger.info(f"Built the {what} in {duration(time.time() - start)} ({gib(records[-1].disk_bytes)}).")

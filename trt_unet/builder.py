@@ -2,6 +2,7 @@
 # export.run_builder over stdout (PROGRESS, LOG and RESULT lines) and draws a progress bar on stderr. Must not import
 # torch.
 import contextlib
+import functools
 import json
 import os
 import signal
@@ -206,17 +207,29 @@ def _save_timing_cache(cache, cache_path):
         log("DEBUG", f"Couldn't save the timing cache: {e}")
 
 
-def _free_vram_bytes() -> int:
-    # Query free VRAM through the CUDA driver library so builder.py stays torch-free.
+@functools.lru_cache(maxsize=1)
+def _cu_mem_get_info():
     try:
         import ctypes
 
         lib = ctypes.WinDLL("nvcuda.dll") if os.name == "nt" else ctypes.CDLL("libcuda.so.1")
         fn = getattr(lib, "cuMemGetInfo_v2", None) or getattr(lib, "cuMemGetInfo", None)
         if fn is None:
-            return 0
+            return None
         fn.argtypes = (ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t))
         fn.restype = ctypes.c_int
+        return (fn, ctypes)
+    except Exception:
+        return None
+
+
+def _free_vram_bytes() -> int:
+    # Query free VRAM through the CUDA driver library so builder.py stays torch-free.
+    cached = _cu_mem_get_info()
+    if cached is None:
+        return 0
+    fn, ctypes = cached
+    try:
         free_b, total_b = ctypes.c_size_t(0), ctypes.c_size_t(0)
         if fn(ctypes.byref(free_b), ctypes.byref(total_b)) == 0:
             return int(free_b.value)
@@ -392,7 +405,7 @@ def worker_main(cache_path: str = None):
             try:
                 job = json.loads(line)
             except Exception as e:
-                result = _fail(e, logger, True)
+                result = _fail(e, logger, False)
                 result["memory_warnings"] = 0
                 _send(RESULT, result)
                 continue
@@ -413,9 +426,9 @@ def worker_main(cache_path: str = None):
                 result, did_time = _run_with_builder(builder, cache, job, logger, _progress_sender())
                 timed = timed or did_time
             except Exception as e:
-                result = _fail(e, logger, True)
+                result = _fail(e, logger, bool(job.get("strip", True)))
             result["memory_warnings"] = logger.memory_warnings
-            if timed and not result.get("ok") and cache is not None and cache_path:
+            if timed and cache is not None and cache_path:
                 _save_timing_cache(cache, cache_path)
                 timed = False
             _send(RESULT, result)
@@ -428,12 +441,13 @@ def worker_main(cache_path: str = None):
 def main(job_path):
     _exit_with_parent()
     logger = Logger()
+    job = None
     try:
         with open(job_path, encoding="utf-8") as f:
             job = json.load(f)
         result = build_jobs(job, logger, _progress_sender())
     except Exception as e:
-        result = _fail(e, logger, True)
+        result = _fail(e, logger, bool(job.get("strip", True)) if isinstance(job, dict) else False)
     result["memory_warnings"] = logger.memory_warnings
     _send(RESULT, result)
     return 0 if result["ok"] else 1

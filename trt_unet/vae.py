@@ -16,7 +16,8 @@ from . import common, compat, store, strips, wan_vae
 PRE, POST = "pre", "post"
 ENCODE_PRE, ENCODE_POST = "encode-pre", "encode-post"
 ENCODER = (ENCODE_PRE, ENCODE_POST)
-ENCODE_STRIP = "encode-strip-"
+DECODE_STRIP, ENCODE_STRIP = "strip-", "encode-strip-"
+ENGINE_VERSION = 2  # Single current VAE engine format version; older versions require rebuild.
 MAX_BATCH = 16
 EXPONENT, EXPONENT_STEP, EXPONENT_MAX = 6, 3, 12  # 2^-6 fits up to ~4M in FP16; strips raise by STEP on NaN/Inf
 
@@ -26,6 +27,10 @@ _DECODES = frozenset({
     "IntegratedAutoencoderKL.decode",
     "AutoencoderKLFlux2.decode",
 })
+
+
+def is_wan_cfg(cfg) -> bool:
+    return isinstance(cfg, dict) and cfg.get("kind") in ("wan2d", "wan22")
 
 
 def loaded_vae():
@@ -208,6 +213,14 @@ def dtype_name(dtype) -> str:
     return str(dtype).replace("torch.", "")
 
 
+def label(name: str) -> str:
+    return {"bfloat16": "BF16", "float32": "FP32", "float16": "FP16"}.get(name, name)
+
+
+def precision_label(dtype) -> str:
+    return label(dtype_name(dtype))
+
+
 def engine_dtype(vae):
     if vae.vae_dtype == torch.bfloat16:
         return torch.bfloat16
@@ -219,17 +232,8 @@ def engine_dtype(vae):
     return torch.float32 if vae.vae_dtype == torch.float16 else vae.vae_dtype
 
 
-def strip_dtype(vae):
-    return engine_dtype(vae)
-
-
 def scaled(dtype) -> bool:
     return dtype == torch.float16
-
-
-def precisions(dtype, strips_dtype) -> str:
-    whole, in_strips = label(dtype_name(dtype)), label(dtype_name(strips_dtype))
-    return whole if whole == in_strips else f"{whole} ({in_strips} in strips)"
 
 
 _SCALED_BIASES = (
@@ -253,10 +257,6 @@ def weight_bytes(vae, names, dtype, encoding: bool = False) -> int:
     return sum(state[n].numel() for n in names if n in state) * dtype.itemsize
 
 
-def label(name: str) -> str:
-    return {"bfloat16": "BF16", "float32": "FP32", "float16": "FP16"}.get(name, name)
-
-
 TENSOR_LIMIT = 2**31 - 1  # max elements in one tensor for TensorRT's Myelin kernels
 RESERVE = 2**30  # VRAM left out of budget: CUDA context, engine weights, kernel scratch
 RETRY_SHARES = (0.75, 0.55, 0.40, 0.25)
@@ -269,10 +269,7 @@ def _planned(dtype=None, encoding: bool = False) -> float:
 
 
 def gpu_vram():
-    try:
-        return int(torch.cuda.get_device_properties(common.device()).total_memory)
-    except Exception:
-        return None
+    return common.gpu_vram() or None
 
 
 def vram_budget(dtype=None, vram=None, share: float = 1.0):
@@ -326,7 +323,7 @@ def excess(cfg: dict, b: int, h: int, w: int, budget, dtype=None, encoding: bool
 def why_smaller(cause: str, dtype, vram, what: str = "decode") -> str:
     if cause == "tensor":
         return f"a larger {what}'s largest tensor would pass TensorRT's limit of 2^31 values"
-    return f"a larger {what} in {label(dtype_name(dtype))} wouldn't fit in this GPU's {common.gib(vram)}, even alone"
+    return f"a larger {what} in {precision_label(dtype)} wouldn't fit in this GPU's {common.gib(vram)}, even alone"
 
 
 def _shrunk(h: int, w: int, over, step: int = 1) -> tuple:
@@ -340,31 +337,55 @@ def _shrunk(h: int, w: int, over, step: int = 1) -> tuple:
 
 
 def shapes_for(profiles: list, cfg: dict, dtype=None, vram=None, share: float = 1.0, encoding: bool = False) -> dict:
-    if cfg.get("kind") in ("wan2d", "wan22"):
-        return wan_vae.shapes_for(profiles, cfg, dtype, vram, share, encoding=encoding)
+    is_wan = is_wan_cfg(cfg)
+    scale = vae_scale(cfg)
     budget = vram_budget(dtype, vram, share)
-    step = 8 if encoding else 1
-    conv = (lambda v: v // 8 * 8) if encoding else (lambda v: v // 8)
+    step = scale if encoding else 1
+    conv = (lambda v: v // scale * scale) if encoding else (lambda v: v // scale)
     lo_h, lo_w = conv(min(p.height[0] for p in profiles)), conv(min(p.width[0] for p in profiles))
-    hi_h, hi_w = conv(max(p.height[2] for p in profiles)), conv(max(p.width[2] for p in profiles))
-    full_h, full_w = hi_h, hi_w
-    hi_h, hi_w = _shrunk(hi_h, hi_w, lambda h, w: excess(cfg, 1, h, w, budget, dtype, encoding)[0], step)
+    full_h, full_w = conv(max(p.height[2] for p in profiles)), conv(max(p.width[2] for p in profiles))
+    over = lambda h, w: excess(cfg, 1, h, w, budget, dtype, encoding)[0]
+
+    floor_h = None
+    if is_wan:
+        n_res, n_lvl = cfg["num_res_blocks"], len(cfg["ch_mult"])
+        if encoding:
+            top_h, bot_h = wan_vae.encode_halo(n_res, n_lvl)
+            min_strip_h, floor_h = max(28, top_h + bot_h + 4) * scale, min(lo_h, 16 * scale)
+        else:
+            halo = wan_vae.decode_halo(n_res, n_lvl)
+            min_strip_h, floor_h = max(36, 2 * halo + 4), min(lo_h, 16)
+        # Keep full_w whenever possible so horizontal halo strips cover full width on the same engine.
+        hi_h, hi_w = full_h, full_w
+        if (r := over(hi_h, hi_w)) > 1:
+            cap_min = min(full_h, min_strip_h)
+            hi_h = max(cap_min, int(hi_h / r) // step * step) if r < math.inf else cap_min
+            while over(hi_h, hi_w) > 1 and hi_h > cap_min:
+                hi_h = max(cap_min, hi_h - step)
+            if over(hi_h, hi_w) > 1:
+                hi_h, hi_w = _shrunk(full_h, full_w, over, step)
+    else:
+        hi_h, hi_w = _shrunk(full_h, full_w, over, step)
+
     fits = TENSOR_LIMIT // _largest(cfg, 1, hi_h, hi_w, encoding)
     if budget is not None:
         fits = min(fits, int(budget / (_peak(cfg, 1, hi_h, hi_w, encoding) * _planned(dtype, encoding))))
     batch = max(1, min(MAX_BATCH, max(p.batch[2] for p in profiles), fits))
     c = cfg["mid_channels"]
+
     def side(ch, top_h, top_w, opt_top_h=None, opt_top_w=None, div=1):
         cap_h, cap_w = top_h if opt_top_h is None else opt_top_h, top_w if opt_top_w is None else opt_top_w
-        low_h, low_w = min(lo_h, cap_h), min(lo_w, cap_w)
+        low_h = min(lo_h if floor_h is None else floor_h, cap_h)
+        low_w = min(lo_w, cap_w)
         opt_h, opt_w = min(max(conv(profiles[0].height[1]), low_h), cap_h), min(max(conv(profiles[0].width[1]), low_w), cap_w)
         return [[1, ch, low_h // div, low_w // div], [1, ch, opt_h // div, opt_w // div], [batch, ch, top_h // div, top_w // div]]
 
     if encoding:
         # Not capped like the image: encodes in strips feed encode-post at full size.
-        mid = side(c, full_h, full_w, hi_h, hi_w, div=8)
+        mid = side(c, full_h, full_w, hi_h, hi_w, div=scale)
         return {ENCODE_PRE: {"image": side(cfg["in_channels"], hi_h, hi_w)}, ENCODE_POST: {"x": mid, "attention": [list(s) for s in mid]}}
-    return {PRE: {"latent": side(cfg["latent_channels"], full_h, full_w)}, POST: {"x": side(c, hi_h, hi_w), "attention": side(c, hi_h, hi_w)}}
+    pre_cap = (hi_h, hi_w) if is_wan else (None, None)
+    return {PRE: {"latent": side(cfg["latent_channels"], full_h, full_w, *pre_cap)}, POST: {"x": side(c, hi_h, hi_w), "attention": side(c, hi_h, hi_w)}}
 
 
 def _covers(outer: dict, inner: dict) -> bool:
@@ -379,6 +400,10 @@ def _covers(outer: dict, inner: dict) -> bool:
 def _in_range(span, h: int, w: int) -> bool:
     lo, _, hi = span
     return lo[2] <= h <= hi[2] and lo[3] <= w <= hi[3]
+
+
+def spans_disjoint(a, b) -> bool:
+    return max(a[0][2], b[0][2]) > min(a[2][2], b[2][2]) or max(a[0][3], b[0][3]) > min(a[2][3], b[2][3])
 
 
 def _reach(main_span, scale: int, strip_span, has_strips: bool, strip_cap_w: int = None, batch: int = None, lat_scale: int = 8) -> str:
@@ -397,16 +422,9 @@ def _reach(main_span, scale: int, strip_span, has_strips: bool, strip_cap_w: int
 
 
 def wan_has_strips(cfg: dict, main_span, strip_span, *, encoding: bool = False) -> bool:
-    scale = vae_scale(cfg)
-    if encoding:
-        top_h, bot_h = wan_vae.encode_halo(cfg["num_res_blocks"], len(cfg["dim_mult"]))
-        min_h = int(main_span[0][2]) // scale
-        max_h = min(int(strip_span[2][2]), int(main_span[2][2]) // scale)
-        return max_h >= max(min_h, top_h + bot_h + 2) and max(int(main_span[0][3]), int(strip_span[0][3]) * scale) <= min(int(strip_span[2][3]) * scale, int(main_span[2][3]))
-    halo = wan_vae.decode_halo(cfg["num_res_blocks"], len(cfg["dim_mult"]))
-    min_h = int(main_span[0][2])
-    max_h = min(int(strip_span[2][2]), int(main_span[2][2]))
-    return max_h >= max(min_h, 2 * halo + 2) and max(int(main_span[0][3]), int(strip_span[0][3])) <= min(int(strip_span[2][3]), int(main_span[2][3]))
+    _, _, _, _, ok = wan_vae.strip_bounds(cfg, main_span, int(strip_span[2][2]), encoding=encoding)
+    s = vae_scale(cfg) if encoding else 1
+    return ok and max(int(main_span[0][3]), int(strip_span[0][3]) * s) <= min(int(strip_span[2][3]) * s, int(main_span[2][3]))
 
 
 def folder(arch_id: str) -> str:
@@ -425,9 +443,15 @@ class Record:
     def plan(self, part: str) -> str:
         return f"{self.base}.{part}.plan"
 
+    def strip_plan(self, kind: str, encoding: bool = False) -> str:
+        return f"{self.base}.{ENCODE_STRIP if encoding else DECODE_STRIP}{kind}.plan"
+
+    def encoder_strip_plan(self, kind: str) -> str:
+        return self.strip_plan(kind, encoding=True)
+
     @property
     def is_wan(self) -> bool:
-        return self.meta.get("config", {}).get("kind") in ("wan2d", "wan22")
+        return is_wan_cfg(self.meta.get("config"))
 
     @property
     def scale(self) -> int:
@@ -442,44 +466,85 @@ class Record:
         return getattr(torch, self.meta["dtype"])
 
     @property
-    def strips_dtype(self):
-        return getattr(torch, self.meta["strips_dtype"])
-
-    @property
     def scaled(self) -> bool:
-        return scaled(self.strips_dtype)
+        return scaled(self.dtype)
 
     @property
     def whole_exponent(self) -> int:
-        return int(self.meta.get("whole_exponent") or 0)
+        return EXPONENT if self.scaled else 0
 
     @property
     def whole_scale(self) -> float:
         return 2.0 ** -self.whole_exponent
 
     def matches_dtype(self, dtype) -> bool:
-        return (self.dtype, self.strips_dtype, self.whole_exponent) == (dtype, dtype, EXPONENT if scaled(dtype) else 0)
+        return self.dtype == dtype
 
     @property
-    def loadable(self) -> bool:
+    def same_env(self) -> bool:
         try:
             return self.meta["gpu"] == common.gpu_tag() and common.trt_tag(self.meta["trt"]) == common.trt_tag()
         except Exception:
             return False
 
-    def strip_plan(self, kind: str) -> str:
-        return f"{self.base}.strip-{kind}.plan"
+    @property
+    def loadable(self) -> bool:
+        return self.same_env and self.meta.get("version") == ENGINE_VERSION
 
     @property
     def encoder(self):
         return self.meta.get("encoder") or None
 
     @property
+    def strips(self) -> dict:
+        return self.meta.get("strips") or {}
+
+    @property
     def encoder_strips(self) -> dict:
         return (self.encoder or {}).get("strips") or {}
 
-    def encoder_strip_plan(self, kind: str) -> str:
-        return f"{self.base}.encode-strip-{kind}.plan"
+    def _side_spans(self, encoding: bool) -> tuple:
+        if encoding:
+            shapes = self.encoder["shapes"]
+            return self.encoder["config"], shapes[ENCODE_PRE]["image"], shapes[ENCODE_POST]["x"], self.encode_scale
+        shapes = self.meta["shapes"]
+        return self.meta["config"], shapes[POST]["x"], shapes[PRE]["latent"], self.scale
+
+    def _side_batch(self, encoding: bool) -> int:
+        _, main_s, strip_s, _ = self._side_spans(encoding)
+        return min(int(main_s[2][0]), int(strip_s[2][0]))
+
+    def _side_reach(self, encoding: bool) -> str:
+        cfg, main_s, strip_s, s = self._side_spans(encoding)
+        scale = 1 if encoding else s
+        if self.is_wan:
+            ok = wan_has_strips(cfg, main_s, strip_s, encoding=encoding)
+            return _reach(main_s, scale, strip_s, ok, strip_cap_w=int(main_s[2][3]) * scale, batch=self._side_batch(encoding), lat_scale=s)
+        has = bool(self.encoder_strips if encoding else self.strips)
+        return _reach(main_s, scale, strip_s, has, batch=self._side_batch(encoding), lat_scale=s)
+
+    def wan_strips_cover(self, c: int, h: int, w: int, encoding: bool = False) -> bool:
+        if not self.is_wan:
+            return False
+        if encoding:
+            enc, s = self.encoder, self.encode_scale
+            if enc is None or h % s != 0 or w % s != 0:
+                return False
+            pre = enc["shapes"][ENCODE_PRE]["image"]
+            _, _, _, _, ok = wan_vae.strip_bounds(enc["config"], pre, h // s, encoding=True)
+            return c == pre[0][1] and _in_range(enc["shapes"][ENCODE_POST]["x"], h // s, w // s) and pre[0][3] <= w <= pre[2][3] and ok
+        post = self.meta["shapes"][POST]["x"]
+        _, _, _, _, ok = wan_vae.strip_bounds(self.meta["config"], post, h, encoding=False)
+        return self._pre_covers(c, h, w) and post[0][3] <= w <= post[2][3] and ok
+
+    def has_encoder(self, enc_digest: str, c: int) -> bool:
+        enc = self.encoder
+        return enc is not None and enc.get("digest") == enc_digest and c == enc["shapes"][ENCODE_PRE]["image"][0][1]
+
+    def encodes(self, h: int, w: int) -> bool:
+        s = self.encode_scale
+        shapes = self.encoder["shapes"]
+        return h % s == 0 and w % s == 0 and _in_range(shapes[ENCODE_PRE]["image"], h, w) and _in_range(shapes[ENCODE_POST]["x"], h // s, w // s)
 
     def encoder_strips_cover(self, found: list, h: int, w: int) -> bool:
         s = self.encode_scale
@@ -491,55 +556,12 @@ class Record:
             and _kinds_cover(self.encoder_strips, found, w // s)
         )
 
-    def wan_strips_cover(self, c: int, h: int, w: int, encoding: bool = False) -> bool:
-        if not self.is_wan:
-            return False
-        if encoding:
-            enc = self.encoder
-            s = self.encode_scale
-            if enc is None or h % s != 0 or w % s != 0:
-                return False
-            cfg = enc["config"]
-            pre = enc["shapes"][ENCODE_PRE]["image"]
-            top_h, bot_h = wan_vae.encode_halo(cfg["num_res_blocks"], len(cfg["dim_mult"]))
-            min_h, max_h = int(pre[0][2]) // s, min(h // s, int(pre[2][2]) // s)
-            return (
-                c == pre[0][1]
-                and _in_range(enc["shapes"][ENCODE_POST]["x"], h // s, w // s)
-                and pre[0][3] <= w <= pre[2][3]
-                and max_h >= max(min_h, top_h + bot_h + 2)
-            )
-        cfg = self.meta["config"]
-        post = self.meta["shapes"][POST]["x"]
-        halo = wan_vae.decode_halo(cfg["num_res_blocks"], len(cfg["dim_mult"]))
-        min_h, max_h = int(post[0][2]), min(h, int(post[2][2]))
-        return self._pre_covers(c, h, w) and post[0][3] <= w <= post[2][3] and max_h >= max(min_h, 2 * halo + 2)
-
-    def has_encoder(self, enc_digest: str, c: int) -> bool:
-        enc = self.encoder
-        return enc is not None and enc.get("digest") == enc_digest and c == enc["shapes"][ENCODE_PRE]["image"][0][1]
-
-    def encodes(self, h: int, w: int) -> bool:
-        s = self.encode_scale
-        shapes = self.encoder["shapes"]
-        return h % s == 0 and w % s == 0 and _in_range(shapes[ENCODE_PRE]["image"], h, w) and _in_range(shapes[ENCODE_POST]["x"], h // s, w // s)
-
     @property
     def encode_batch(self) -> int:
-        shapes = self.encoder["shapes"]
-        return min(int(shapes[ENCODE_PRE]["image"][2][0]), int(shapes[ENCODE_POST]["x"][2][0]))
+        return self._side_batch(True)
 
     def encode_reach(self) -> str:
-        s = self.encode_scale
-        pre, post = self.encoder["shapes"][ENCODE_PRE]["image"], self.encoder["shapes"][ENCODE_POST]["x"]
-        if self.is_wan:
-            ok = wan_has_strips(self.encoder["config"], pre, post, encoding=True)
-            return _reach(pre, 1, post, ok, strip_cap_w=int(pre[2][3]), batch=self.encode_batch, lat_scale=s)
-        return _reach(pre, 1, post, bool(self.encoder_strips), batch=self.encode_batch, lat_scale=s)
-
-    @property
-    def strips(self) -> dict:
-        return self.meta.get("strips") or {}
+        return self._side_reach(True)
 
     def _pre_covers(self, c: int, h: int, w: int) -> bool:
         span = self.meta["shapes"][PRE]["latent"]
@@ -553,24 +575,14 @@ class Record:
 
     @property
     def max_batch(self) -> int:
-        shapes = self.meta["shapes"]
-        return min(int(shapes[PRE]["latent"][2][0]), int(shapes[POST]["x"][2][0]))
+        return self._side_batch(False)
 
     def reach(self) -> str:
-        s = self.scale
-        post, pre = self.meta["shapes"][POST]["x"], self.meta["shapes"][PRE]["latent"]
-        if self.is_wan:
-            ok = wan_has_strips(self.meta["config"], post, pre, encoding=False)
-            return _reach(post, s, pre, ok, strip_cap_w=int(post[2][3]) * s, batch=self.max_batch, lat_scale=s)
-        return _reach(post, s, pre, bool(self.strips), batch=self.max_batch, lat_scale=s)
+        return self._side_reach(False)
 
 
 def _kinds_cover(kinds: dict, found: list, w: int) -> bool:
-    for s in found:
-        entry = kinds.get(s.kind.name)
-        if entry is None or not strips.engine_rows(entry["shapes"], s.kind, w * s.scale):
-            return False
-    return True
+    return all((e := kinds.get(s.kind.name)) is not None and strips.engine_rows(e["shapes"], s.kind, w * s.scale) for s in found)
 
 
 def records(arch_id: str) -> list:
@@ -645,7 +657,7 @@ def needs_build(arch, profiles: list, vae=None, *, force: bool = False) -> str:
         return ""
     only_encoder = (not force) and any(all(part in ENCODER or part.startswith(ENCODE_STRIP) for part in parts) for parts in lacking)
     what = "VAE encoder" if only_encoder else "VAE decoder and encoder" if enc_wanted else "VAE decoder"
-    return f"the {what}, in {label(dtype_name(dtype))}"
+    return f"the {what}, in {precision_label(dtype)}"
 
 
 def encoder_wanted(vae, profiles: list, dtype, vram) -> dict:
@@ -669,7 +681,7 @@ def records_matching(arch_id: str, vae, dtype, *, ignore_circular: bool = False)
 
 
 def strips_wanted(vae, profiles: list, cfg: dict, dtype, encoding: bool = False) -> dict:
-    if wan_vae.is_wan_vae(vae) or cfg.get("kind") in ("wan2d", "wan22"):
+    if wan_vae.is_wan_vae(vae) or is_wan_cfg(cfg):
         return {}
     try:
         lists = strips.every_way(vae.first_stage_model, cfg["padding"], encoding=encoding)
@@ -694,15 +706,11 @@ def _missing_strips(wanted: dict, have: dict, failed, prefix: str = "") -> list:
 def parts_missing(record: Record, shapes: dict, strip_wanted: dict, enc_wanted: dict = None) -> list:
     # Compared against "asked" (what was requested), not "shapes" (what TRT fit); failed "*_error"/"*_asked" count as built.
     meta = record.meta
-    out = []
-    if not _covers(meta["asked"], {PRE: shapes[PRE]}):
-        out.append(PRE)
-    if not _covers(meta["asked"], {POST: shapes[POST]}):
-        out.append(POST)
+    out = [p for p in (PRE, POST) if not _covers(meta["asked"], {p: shapes[p]})]
     if (PRE in out) != (POST in out):
         pre_s = shapes[PRE]["latent"] if PRE in out else meta["shapes"][PRE]["latent"]
         post_s = shapes[POST]["x"] if POST in out else meta["shapes"][POST]["x"]
-        if max(pre_s[0][3], post_s[0][3]) > min(pre_s[2][3], post_s[2][3]) or max(pre_s[0][2], post_s[0][2]) > min(pre_s[2][2], post_s[2][2]):
+        if spans_disjoint(pre_s, post_s):
             out.append(POST if PRE in out else PRE)
     if enc_wanted is not None:
         have = record.encoder

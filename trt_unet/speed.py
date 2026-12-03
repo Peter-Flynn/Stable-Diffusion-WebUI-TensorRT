@@ -5,7 +5,7 @@ import math
 import torch
 
 from . import compat
-from .common import Readback, tensor_version
+from .common import Readback, same_tensor, tensor_version
 
 BRANCH = 0  # shallow engine = input blocks 0..BRANCH and output blocks from deep_block(BRANCH) on
 INTERVAL = 3
@@ -87,18 +87,24 @@ def _embedding(unet, x, timesteps, y):
     return emb
 
 
-# full_forward and shallow_forward mirror reForge/Neo's UNetModel._forward (full_forward optionally adds ControlNet/T2I residuals).
-def full_forward(unet, x, timesteps, context, y=None, branch: int = BRANCH, ctrl_in: dict = None, ctrl_mid=None, ctrl_out: dict = None):
+# full_forward and shallow_forward mirror reForge/Neo's UNetModel._forward (full_forward optionally adds ControlNet/T2I residuals or probes slots).
+def full_forward(unet, x, timesteps, context, y=None, branch: int = BRANCH, ctrl_in: dict = None, ctrl_mid=None, ctrl_out: dict = None, slots_out: list = None):
+    in_indices = set(control_input_indices(unet)) if slots_out is not None else ()
+    base_h = int(x.shape[2]) if slots_out is not None else 0
     options = {"original_shape": list(x.shape), "transformer_index": 0}
     emb = _embedding(unet, x, timesteps, y)
     hs, h = [], x
     for idx, module in enumerate(unet.input_blocks):
         h = compat.forward_block(module, h, emb, context, options)
+        if slots_out is not None and idx in in_indices:
+            slots_out.append({"name": f"ctrl_in_{idx}", "kind": "input", "index": int(idx), "channels": int(h.shape[1]), "scale": max(1, base_h // int(h.shape[2]))})
         if ctrl_in is not None and idx in ctrl_in:
             h = h + ctrl_in[idx]
         hs.append(h)
     if unet.middle_block is not None:
         h = compat.forward_block(unet.middle_block, h, emb, context, options)
+    if slots_out is not None:
+        slots_out.append({"name": "ctrl_mid", "kind": "middle", "index": 0, "channels": int(h.shape[1]), "scale": max(1, base_h // int(h.shape[2]))})
     if ctrl_mid is not None:
         h = h + ctrl_mid
     deep, at = None, deep_block(unet, branch)
@@ -106,55 +112,20 @@ def full_forward(unet, x, timesteps, context, y=None, branch: int = BRANCH, ctrl
         if i == at:
             deep = h
         hsp = hs.pop()
+        if slots_out is not None:
+            slots_out.append({"name": f"ctrl_out_{i}", "kind": "output", "index": int(i), "channels": int(hsp.shape[1]), "scale": max(1, base_h // int(hsp.shape[2]))})
         if ctrl_out is not None and i in ctrl_out:
             hsp = hsp + ctrl_out[i]
         h = torch.cat([h, hsp], dim=1)
         h = compat.forward_block(module, h, emb, context, options, hs[-1].shape if hs else None)
-    return unet.out(h.type(x.dtype)), deep
+    return (None if slots_out is not None else unet.out(h.type(x.dtype))), deep
 
 
 def probe_control_slots(unet, x, timesteps, context, y=None, branch: int = BRANCH) -> tuple:
     # Single trace pass returning (deep, ctrl_slots) where each slot describes an additive residual input
     # {"name", "kind", "index", "channels", "scale"} matching Forge Neo / reForge apply_control LIFO order.
-    in_indices = set(control_input_indices(unet))
-    options = {"original_shape": list(x.shape), "transformer_index": 0}
-    emb = _embedding(unet, x, timesteps, y)
-    base_h = int(x.shape[2])
-    hs, h, slots = [], x, []
-    for idx, module in enumerate(unet.input_blocks):
-        h = compat.forward_block(module, h, emb, context, options)
-        if idx in in_indices:
-            slots.append({
-                "name": f"ctrl_in_{idx}",
-                "kind": "input",
-                "index": int(idx),
-                "channels": int(h.shape[1]),
-                "scale": max(1, base_h // int(h.shape[2])),
-            })
-        hs.append(h)
-    if unet.middle_block is not None:
-        h = compat.forward_block(unet.middle_block, h, emb, context, options)
-    slots.append({
-        "name": "ctrl_mid",
-        "kind": "middle",
-        "index": 0,
-        "channels": int(h.shape[1]),
-        "scale": max(1, base_h // int(h.shape[2])),
-    })
-    deep, at = None, deep_block(unet, branch)
-    for i, module in enumerate(unet.output_blocks):
-        if i == at:
-            deep = h
-        hsp = hs.pop()
-        slots.append({
-            "name": f"ctrl_out_{i}",
-            "kind": "output",
-            "index": int(i),
-            "channels": int(hsp.shape[1]),
-            "scale": max(1, base_h // int(hsp.shape[2])),
-        })
-        h = torch.cat([h, hsp], dim=1)
-        h = compat.forward_block(module, h, emb, context, options, hs[-1].shape if hs else None)
+    slots = []
+    _, deep = full_forward(unet, x, timesteps, context, y, branch=branch, slots_out=slots)
     return deep, slots
 
 
@@ -413,17 +384,7 @@ class Schedule:
                 if t.shape != r.shape or t.device != r.device:
                     self.deep.pop((slot, key), None)
                     return
-                t_ver = tensor_version(t)
-                if (
-                    t_ver is not None
-                    and reference[2] is not None
-                    and t_ver == reference[2]
-                    and t.device == r.device
-                    and t.dtype == r.dtype
-                    and t.shape == r.shape
-                    and t.stride() == r.stride()
-                    and t.data_ptr() == r.data_ptr()
-                ):
+                if same_tensor(t, r, reference[2]):
                     continue
                 if reference[1] is None:
                     reference[1] = r.float().norm().clamp_min(1e-30)

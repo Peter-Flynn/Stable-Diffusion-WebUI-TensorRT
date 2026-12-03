@@ -1,7 +1,6 @@
 import math
 from dataclasses import dataclass
 
-from . import arch as arch_mod
 from . import common
 
 TOKENS_PER_CHUNK = 75
@@ -139,7 +138,7 @@ def fit(
     # skip context bounds and assume repeats=1.
     s_lo, s_opt, s_hi = shapes["sample"]
     b_lo, b_opt, b_hi = s_lo[0], s_opt[0], s_hi[0]
-    if batch > b_hi:
+    if batch <= 0 or batch > b_hi:
         return None
     if len(s_lo) == 3:
         n_lo, n_opt, n_hi = s_lo[1], s_opt[1], s_hi[1]
@@ -168,6 +167,8 @@ def fit(
     c_lo, c_hi = shapes["encoder_hidden_states"][0][1], shapes["encoder_hidden_states"][2][1]
     if context is None:
         repeats = 1
+    elif context <= 0:
+        return None
     elif allow_context_repeat:
         repeats = max(1, math.ceil(c_lo / context))
         if repeats * context > c_hi:

@@ -3,7 +3,6 @@
 # is the same at every size, batch and prompt length, so one figure per architecture (per_pixel) serves for all. It
 # peaks in the first up-path transformer's feed-forward at the highest-resolution attention level: FP16 SDXL 157.5
 # bytes/pixel, SD 1.5 260. Attention counts as one op with no score matrix, as TensorRT fuses it.
-import json
 import math
 import os
 import threading
@@ -93,7 +92,7 @@ def measure(config: dict, in_channels: int, context_dim: int, adm_channels: int,
     return alive.most / (side * 8 * side * 8)
 
 
-def measure_dit(arch, config: dict, dtype=torch.bfloat16, fp32_residual: bool = False) -> float:
+def measure_dit(arch, config: dict, dtype=torch.bfloat16) -> float:
     from . import compat, dit_specs
 
     spec = dit_specs.spec_for(arch.kind)
@@ -104,7 +103,7 @@ def measure_dit(arch, config: dict, dtype=torch.bfloat16, fp32_residual: bool = 
     _, inputs, _ = spec.trace_inputs(arch, model, dtype, "meta", side=side)
     alive = _Alive()
     with torch.no_grad(), alive:
-        spec.trace_forward(model, *inputs, fp32_residual=fp32_residual, attn_fn=_attention)
+        spec.trace_forward(model, *inputs, attn_fn=_attention)
     return alive.most / (512 * 512)
 
 
@@ -121,17 +120,25 @@ def _saved_path():
         return None
 
 
-def _disk_key(arch, dt=None, fp32_residual: bool = False):
-    try:
-        from . import compat, dit_specs, store
+def _default_prec(arch) -> str:
+    from . import quant
 
+    return (quant.BF16 if quant.gpu_sm() >= (8, 0) else quant.FP16) if getattr(arch, "is_dit", False) else quant.FP16
+
+
+def _disk_key(arch, dt=None):
+    try:
+        from . import compat, dit_specs, quant, store
+
+        is_dit = bool(getattr(arch, "is_dit", False))
+        if dt is None:
+            dt = quant.compute_dtype(_default_prec(arch))
         host = "neo" if compat.is_neo() else "reforge"
-        if getattr(arch, "is_dit", False):
+        if is_dit:
             spec = dit_specs.spec_for(arch.kind)
             sk = int(bool(spec is not None and spec.skip_blocks))
-            return f"{arch.id}|{dt}|{int(bool(fp32_residual))}|g{store.graph_version(arch)}|s{sk}|{host}|torch {torch.__version__}"
-        dt_part = f"|{dt}" if dt is not None and dt != torch.float16 else ""
-        return f"{arch.id}{dt_part}|g{store.graph_version(arch)}|{host}|torch {torch.__version__}"
+            return f"{arch.id}|{dt}|g{store.ENGINE_VERSION}|s{sk}|{host}|torch {torch.__version__}"
+        return f"{arch.id}|{dt}|g{store.ENGINE_VERSION}|{host}|torch {torch.__version__}"
     except Exception:
         return None
 
@@ -141,8 +148,7 @@ def _parse_saved(path: str) -> dict:
 
     out = {}
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = common.read_json(path)
         if not isinstance(data, dict) or not common.is_int(data.get("version")) or data["version"] != VERSION:
             return out
         figs = data.get("figures")
@@ -189,15 +195,14 @@ def per_pixel(arch, patcher, precision: str = None) -> float:
     from . import quant
 
     is_dit = bool(getattr(arch, "is_dit", False))
-    prec = (precision or quant.BF16) if is_dit else (precision or quant.FP16)
+    prec = precision or _default_prec(arch)
     dt = quant.compute_dtype(prec)
-    fp32_res = quant.uses_fp32_residual(prec) if is_dit else False
-    key = (arch.id, str(dt), fp32_res) if is_dit else (arch.id if dt == torch.float16 else (arch.id, str(dt)))
+    key = (arch.id, str(dt))
     with _lock:
         if key not in _figures:
             from .arch import unet_config
 
-            disk_key = _disk_key(arch, dt, fp32_res)
+            disk_key = _disk_key(arch, dt)
             cached = _read_saved().get(disk_key) if disk_key else None
             if cached is not None:
                 _figures[key] = cached
@@ -205,7 +210,7 @@ def per_pixel(arch, patcher, precision: str = None) -> float:
                 return cached
             try:
                 if is_dit:
-                    fig = measure_dit(arch, unet_config(patcher), dtype=dt, fp32_residual=fp32_res)
+                    fig = measure_dit(arch, unet_config(patcher), dtype=dt)
                 else:
                     fig = measure(unet_config(patcher), arch.in_channels, arch.context_dim, arch.adm_channels, dtype=dt)
                 if not _valid_figure(fig):

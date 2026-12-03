@@ -55,10 +55,6 @@ def checksum_tensor(t: torch.Tensor) -> torch.Tensor:
     return total
 
 
-def checksum(t: torch.Tensor) -> int:
-    return int(checksum_tensor(t))
-
-
 def _head_bytes(t: torch.Tensor, limit: int, *, to_cpu: bool = True) -> torch.Tensor:
     raw = t.detach()
     if raw.element_size() == 1:
@@ -236,13 +232,13 @@ class EffectiveWeights:
         if full not in self.patches and full not in self.wrappers:
             return self._base_sig
         if full not in self.wrappers:
-            cached = self._sig_cache.get(name)
+            cached = self._sig_cache.get(base_name)
             if cached is not None:
                 return cached
-        patches = self._patches_for(name)
+        patches = self._patches_for(base_name)
         sig = (self.base_version, _identity(patches) if patches else None)
         if full not in self.wrappers:
-            self._sig_cache[name] = sig
+            self._sig_cache[base_name] = sig
         return sig
 
     _LORA_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -480,9 +476,7 @@ class EffectiveWeights:
                 self.passthrough_count += 1
                 return native
         w_fp32 = self.apply_on_gpu(name, gpu_base, torch.float32, gpu_lora=gpu_lora, device=device)
-        can_inplace = w_fp32 is not gpu_base and (
-            type(gpu_base) is not torch.Tensor or w_fp32.untyped_storage().data_ptr() != gpu_base.untyped_storage().data_ptr()
-        )
+        can_inplace = type(gpu_base) is not torch.Tensor or not common.same_storage(w_fp32, gpu_base)
         return quant.quantize_for_refit(
             w_fp32, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, transposed=quant.is_transposed_weight(name), in_place=can_inplace,
         )
@@ -493,18 +487,15 @@ class EffectiveWeights:
             return t if device is None else t.to(device)
         parts = quant.split_fused_weight_name(name)
         if parts is not None:
-            tensors = []
-            for p in parts:
-                t = self.tensor(p, device, dtype)
-                if dtype is not None and t.dtype != dtype:
-                    t = t.to(dtype)
-                tensors.append(t)
+            tensors = [self.tensor(p, device, dtype) for p in parts]
             if device is None and len({t.device for t in tensors}) > 1:
                 dev = common.device()
                 tensors = [t if t.device == dev else t.to(dev) for t in tensors]
             return torch.cat(tensors, dim=0).contiguous()
         base = self.base(name)
         if not self.needs_gpu(name, dtype):
+            if dtype is not None and base.dtype != dtype:
+                base = base.to(dtype=dtype)
             return base if device is None else base.to(device)
         # Two steps: one .to(device, float32) would convert on the CPU first.
         dev = common.device()

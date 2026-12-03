@@ -1,7 +1,7 @@
 (function () {
     const BANNER_ID = "trt_quant_banner";
     const TOOLTIP_ID = "trt_quant_tooltip";
-    const THROTTLE_MS = 1500;
+    const THROTTLE_MS = 4000;
 
     let lastFetchAt = 0;
     let inFlight = false;
@@ -62,6 +62,7 @@
     }
 
     async function doFetch() {
+        if (document.hidden) return;
         inFlight = true;
         lastFetchAt = Date.now();
         try {
@@ -81,6 +82,7 @@
     }
 
     function scheduleRefresh(force) {
+        if (document.hidden) return;
         if (inFlight) {
             pendingRefresh = true;
             if (force) pendingForce = true;

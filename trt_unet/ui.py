@@ -24,6 +24,8 @@ LEVEL_LABELS = {"min": "min", "opt": "optimal", "max": "max"}
 BUILDING = threading.Event()
 _BUILD_LOCK = threading.Lock()
 _BUILD_STATE_LOCK = threading.Lock()
+_ui_epoch = 0
+_quant_warn_cache = (None, None)
 _build_state = {
     "building": False,
     "cancelling": False,
@@ -66,6 +68,12 @@ The first 15%, and last 5% of steps are always computed in full, as they determi
 """
 
 
+def _bump_ui_epoch():
+    global _ui_epoch, _quant_warn_cache
+    _ui_epoch += 1
+    _quant_warn_cache = (None, None)
+
+
 def _set_build_state(**kwargs):
     with _BUILD_STATE_LOCK:
         _build_state.update(kwargs)
@@ -86,7 +94,7 @@ def _n(count: int, word: str) -> str:
 
 
 def _mode_help(selected: str) -> str:
-    vram, ram = vae_mod.gpu_vram(), None
+    vram, ram = common.gpu_vram() or None, None
     with contextlib.suppress(Exception):
         from . import refits
 
@@ -132,7 +140,7 @@ def _canonical_precision(value) -> str:
 
 
 def _precision_visible(arch) -> bool:
-    return bool(arch is not None and arch.supports_precision and len(quant.supported_precisions_for(arch)) > 1)
+    return bool(arch is not None and len(quant.supported_precisions_for(arch)) > 1)
 
 
 def _precision_choices(arch, patcher=None) -> tuple:
@@ -183,7 +191,7 @@ def _current():
     sd_model = arch_mod.loaded_model()
     patcher = arch_mod.unet_patcher(sd_model)
     arch = arch_mod.detect(patcher) if patcher is not None else None
-    precision = store.active_precision(arch, patcher) if (arch is not None and arch.supports_precision) else None
+    precision = store.active_precision(arch, patcher) if arch is not None else None
     records = []
     if arch is not None:
         with contextlib.suppress(Exception):
@@ -195,14 +203,14 @@ def _stale(arch) -> list:
     if arch is None:
         return []
     try:
-        others = [r for r in store.records() if r.arch.id == arch.id and not r.loadable]
+        others = [r for r in store.records(arch.id) if not r.loadable]
         return [r for r in others if r.group == others[0].group]
     except Exception:
         return []
 
 
 def _other_precision_count(arch, precision) -> int:
-    if arch is None or not arch.supports_precision or not precision or store.keep_precisions():
+    if arch is None or not precision or store.keep_precisions():
         return 0
     try:
         return sum(1 for r in store.engines(arch.id) if r.precision != precision)
@@ -221,7 +229,7 @@ def _plan(profiles: list, records, mode, precision=None, *, force: bool = False)
     if force:
         todo = list(range(len(profiles))) if profiles else []
     else:
-        built = {r.engine_key for r in records if not r.retry_speed_hacks and not r.stale_graph}
+        built = {r.engine_key for r in records if not r.retry_speed_hacks}
         if mode == store.MERGED:
             todo = list(range(len(profiles))) if profiles and not wanted <= built else []
         else:
@@ -283,120 +291,83 @@ def _requant_tip(ckpt_info, prec_label: str, supported: tuple, *, markdown: bool
     )
 
 
+def _fourbit_ckpt_advice(*, markdown: bool = False) -> str:
+    q = (lambda s: f"`{s}`") if markdown else (lambda s: s)
+    end = f"on PyTorch with {q('SD Unet: None')})." if markdown else "and set SD Unet to None)."
+    return (
+        f"a native {q('NVFP4')} checkpoint on RTX 50-series for lossless TensorRT pass-through, "
+        f"or a GGUF quant such as {q('Q4_K_M')} / {q('Q6_K')} {end}"
+    )
+
+
 def quant_warning_state(*, sm: tuple = None, total_vram: int = None) -> dict:
     # State for GET /trt/quant-warning (global top-of-UI banner, visible only for active on-the-fly 4-bit execution).
+    global _quant_warn_cache
     hidden = {"visible": False, "title": "", "tooltip": "", "reason": ""}
     try:
         from . import runtime
 
-        if runtime.setting() not in (runtime.AUTOMATIC, runtime.SPEED_HACKS):
+        setting = runtime.setting()
+        if setting not in (runtime.AUTOMATIC, runtime.SPEED_HACKS):
             return hidden
         sd_model = arch_mod.loaded_model()
         if sd_model is None:
             return hidden
         patcher = arch_mod.unet_patcher(sd_model)
         arch = arch_mod.detect(patcher) if patcher is not None else None
-        if arch is None or not arch.supports_precision:
+        if arch is None:
             return hidden
+        cache_key = None
+        if sm is None and total_vram is None:
+            dm = getattr(getattr(patcher, "model", None), "diffusion_model", None)
+            ckpt_title = getattr(getattr(sd_model, "sd_checkpoint_info", None), "title", None)
+            cache_key = (setting, common.generation, arch.id, ckpt_title, id(dm), id(patcher), len(getattr(patcher, "backup", None) or ()), store.saved_precision(arch.id), _ui_epoch)
+            cached_key, cached_val = _quant_warn_cache
+            if cached_key == cache_key and cached_val is not None:
+                return dict(cached_val)
         records, saved, target, effective = store.resolve_runtime_engines(arch, patcher, sm=sm, total_vram=total_vram)
-        if not records or effective not in (quant.INT4, quant.FP4):
-            return hidden
-        ckpt_info = quant.checkpoint_quant_info(patcher, arch=arch)
-        if ckpt_info.is_native_passthrough(effective):
-            return hidden
-        prec_label = _prec_label(effective)
-        if ckpt_info.is_non_native_quantized_for(effective):
-            tag, reason = "Re-Quantization", "requant_checkpoint"
-            tip = _requant_tip(ckpt_info, prec_label, quant.supported_precisions_for(arch, sm))
-        elif saved != quant.AUTO:
-            tag, reason = "Quant Selected", "manual_selected"
-            tip = (
-                f"Engine precision is manually set to {prec_label} in the TensorRT tab (Advanced), which quantizes "
-                f"{arch.name} on the fly and noticeably degrades image quality. Switch Engine precision back to Auto "
-                "(or BF16/FP8) if your GPU has enough VRAM, or download a dedicated quantized checkpoint."
-            )
-        elif target not in (quant.INT4, quant.FP4):
-            target_label = _prec_label(target)
-            tag, reason = "Quant Active", "fallback_built_4bit"
-            tip = (
-                f"Your GPU has enough VRAM to run {arch.name} in {target_label}, but only {prec_label} engines are "
-                f"built, so TensorRT is quantizing weights on the fly to 4-bit. Open the TensorRT tab to build "
-                f"{target_label} engines, or use a dedicated quantized checkpoint."
-            )
-        else:
-            tag, reason = "Quant Required", "vram_required"
-            tip = (
-                f"{arch.name} doesn't fit in VRAM at 16-bit or 8-bit, so TensorRT is quantizing it on the fly to "
-                f"{prec_label}, which noticeably degrades image quality. For better quality, download a dedicated "
-                "quantized checkpoint (a native NVFP4 checkpoint on RTX 50-series for lossless TensorRT pass-through, "
-                "or a GGUF quant such as Q4_K_M / Q6_K and set SD Unet to None)."
-            )
-        return {"visible": True, "title": f"Low-Quality 4-Bit {tag} ({prec_label})", "tooltip": tip, "reason": reason}
+        result = hidden
+        if records and effective in (quant.INT4, quant.FP4):
+            ckpt_info = quant.checkpoint_quant_info(patcher, arch=arch)
+            if not ckpt_info.is_native_passthrough(effective):
+                prec_label = _prec_label(effective)
+                if ckpt_info.is_non_native_quantized_for(effective):
+                    tag, reason = "Re-Quantization", "requant_checkpoint"
+                    tip = _requant_tip(ckpt_info, prec_label, quant.supported_precisions_for(arch, sm))
+                elif saved != quant.AUTO:
+                    tag, reason = "Quant Selected", "manual_selected"
+                    tip = (
+                        f"Engine precision is manually set to {prec_label} in the TensorRT tab (Advanced), which quantizes "
+                        f"{arch.name} on the fly and noticeably degrades image quality. Switch Engine precision back to Auto "
+                        "(or BF16/FP8) if your GPU has enough VRAM, or download a dedicated quantized checkpoint."
+                    )
+                elif target not in (quant.INT4, quant.FP4):
+                    target_label = _prec_label(target)
+                    tag, reason = "Quant Active", "fallback_built_4bit"
+                    tip = (
+                        f"Your GPU has enough VRAM to run {arch.name} in {target_label}, but only {prec_label} engines are "
+                        f"built, so TensorRT is quantizing weights on the fly to 4-bit. Open the TensorRT tab to build "
+                        f"{target_label} engines, or use a dedicated quantized checkpoint."
+                    )
+                else:
+                    tag, reason = "Quant Required", "vram_required"
+                    tip = (
+                        f"{arch.name} doesn't fit in VRAM at 16-bit or 8-bit, so TensorRT is quantizing it on the fly to "
+                        f"{prec_label}, which noticeably degrades image quality. For better quality, download a dedicated "
+                        f"quantized checkpoint ({_fourbit_ckpt_advice()}"
+                    )
+                result = {"visible": True, "title": f"Low-Quality 4-Bit {tag} ({prec_label})", "tooltip": tip, "reason": reason}
+        if cache_key is not None:
+            _quant_warn_cache = (cache_key, result)
+        return dict(result)
     except Exception:
         return hidden
 
 
-def _timing_cache_bytes() -> int:
-    fn = getattr(store, "timing_cache_bytes", None)
-    if callable(fn):
-        with contextlib.suppress(Exception):
-            return int(fn())
-    try:
-        import os
-
-        p = store.timing_cache_path()
-        return int(os.path.getsize(p)) if os.path.isfile(p) else 0
-    except Exception:
-        return 0
-
-
-def _clear_timing_cache_files() -> int:
-    fn = getattr(store, "clear_timing_cache", None)
-    if callable(fn):
-        return int(fn())
-    import os
-
-    freed = 0
-    base = store.timing_cache_path()
-    for p in (base, base + ".tmp"):
-        if os.path.isfile(p):
-            with contextlib.suppress(OSError):
-                freed += int(os.path.getsize(p))
-                os.remove(p)
-    return freed
-
-
-def _runtime_memory_snapshot() -> dict:
-    from . import runtime
-
-    fn = getattr(runtime, "memory_snapshot", None)
-    if callable(fn):
-        with contextlib.suppress(Exception):
-            return fn()
-    return {
-        "unet_engines": [],
-        "vae_engines": [],
-        "vram_engines_bytes": 0,
-        "vram_arena_bytes": 0,
-        "vram_free_bytes": 0,
-        "vram_total_bytes": 0,
-        "ram_cache": {"count": 0, "logical_bytes": 0, "resident_bytes": 0, "pending_fills": 0, "entries": []},
-        "pinned_host_bytes": 0,
-    }
-
-
-def _runtime_last_run() -> dict:
-    from . import runtime
-
-    fn = getattr(runtime, "last_run_snapshot", None)
-    if callable(fn):
-        with contextlib.suppress(Exception):
-            return fn()
-    return {}
-
-
 def _last_run_line() -> str:
-    snap = _runtime_last_run()
+    from . import runtime
+
+    snap = runtime.last_run_snapshot()
     if not snap:
         return ""
     parts = []
@@ -411,8 +382,7 @@ def _last_run_line() -> str:
                 meta.append(_prec_label(p["precision"]))
             if p.get("speed_hacks") == "active":
                 meta.append("Speed Hacks")
-            calls_t = p.get("calls_trt")
-            if calls_t:
+            if (calls_t := p.get("calls_trt")):
                 meta.append(f"{calls_t} steps")
             parts.append(f"{head} → TensorRT" + (f" ({', '.join(meta)})" if meta else ""))
         elif backend == "mixed":
@@ -443,19 +413,15 @@ def _last_run_line() -> str:
 
 
 def _memory_view() -> str:
-    mem = _runtime_memory_snapshot()
+    from . import runtime
+
+    mem = runtime.memory_snapshot()
     unets = mem.get("unet_engines") or []
     vaes = mem.get("vae_engines") or []
     ram = mem.get("ram_cache") or {}
     lines = ["#### Memory & Cache"]
-    if unets:
-        u_desc = ", ".join(f"{e.get('label', 'engine')} ({common.gib(e.get('bytes', 0))})" for e in unets)
-    else:
-        u_desc = "none loaded"
-    if vaes:
-        v_desc = ", ".join(f"{e.get('label', 'VAE')} ({common.gib(e.get('bytes', 0))})" for e in vaes)
-    else:
-        v_desc = "none loaded"
+    u_desc = ", ".join(f"{e.get('label', 'engine')} ({common.gib(e.get('bytes', 0))})" for e in unets) or "none loaded"
+    v_desc = ", ".join(f"{e.get('label', 'VAE')} ({common.gib(e.get('bytes', 0))})" for e in vaes) or "none loaded"
     arena_b = mem.get("vram_arena_bytes", 0)
     lines.append(f"- **VRAM engines:** UNet/DiT: {u_desc} · VAE: {v_desc}" + (f" · arena {common.gib(arena_b)}" if arena_b else ""))
     vf, vt = mem.get("vram_free_bytes", 0), mem.get("vram_total_bytes", 0)
@@ -490,12 +456,9 @@ def unload_memory(*, clear_ram_cache: bool = True) -> dict:
     try:
         if BUILDING.is_set():
             return {"ok": False, "busy": True, "error": "A TensorRT build is currently running."}
-        before = _runtime_memory_snapshot()
-        try:
-            runtime.release_all(clear_ram_cache=clear_ram_cache)
-        except TypeError:
-            runtime.release_all()
-        after = _runtime_memory_snapshot()
+        before = runtime.memory_snapshot()
+        runtime.release_all(clear_ram_cache=clear_ram_cache)
+        after = runtime.memory_snapshot()
         freed_vram = max(0, int(after.get("vram_free_bytes", 0)) - int(before.get("vram_free_bytes", 0)))
         freed_ram = max(
             0,
@@ -517,7 +480,7 @@ def status_snapshot() -> dict:
     """Lock-free JSON status snapshot for GET /trt/status."""
     from . import runtime
 
-    sd_model, patcher, arch, records, precision = _current()
+    sd_model, _, arch, records, precision = _current()
     trt_ver = None
     with contextlib.suppress(Exception):
         trt_ver = common.trt_version()
@@ -537,7 +500,7 @@ def status_snapshot() -> dict:
                 "precision": r.precision,
                 "merged": bool(r.merged),
                 "loadable": bool(r.loadable),
-                "stale_graph": bool(r.stale_graph),
+                "outdated": bool(r.outdated),
                 "disk_bytes": int(r.disk_bytes),
                 "weight_bytes": int(r.weight_bytes),
                 "created": r.meta.get("created"),
@@ -555,7 +518,6 @@ def status_snapshot() -> dict:
             "label": arch.label,
             "kind": arch.kind,
             "is_dit": bool(arch.is_dit),
-            "supports_precision": bool(arch.supports_precision),
             "supported_precisions": list(quant.supported_precisions_for(arch)),
         } if arch is not None else None,
         "precision": {
@@ -565,10 +527,10 @@ def status_snapshot() -> dict:
         },
         "active_engines_count": len(records),
         "disk_engines": disk_engines,
-        "timing_cache_bytes": _timing_cache_bytes(),
-        "memory": _runtime_memory_snapshot(),
+        "timing_cache_bytes": store.timing_cache_bytes(),
+        "memory": runtime.memory_snapshot(),
         "build": build_state_snapshot(),
-        "last_run": _runtime_last_run(),
+        "last_run": runtime.last_run_snapshot(),
     }
 
 
@@ -586,21 +548,14 @@ def _check_api_auth(request):
         return None
     hdr = request.headers.get("authorization") or "" if request is not None else ""
     if hdr.lower().startswith("basic "):
-        try:
-            decoded = base64.b64decode(hdr[6:].strip()).decode("utf-8")
-            u, pw = decoded.split(":", 1)
+        with contextlib.suppress(Exception):
+            u, pw = base64.b64decode(hdr[6:].strip()).decode("utf-8").split(":", 1)
             expected = creds.get(u)
             if expected is not None and hmac.compare_digest(pw.encode("utf-8"), expected.encode("utf-8")):
                 return None
-        except Exception:
-            pass
     from starlette.responses import JSONResponse
 
-    return JSONResponse(
-        {"detail": "Incorrect username or password"},
-        status_code=401,
-        headers={"WWW-Authenticate": "Basic"},
-    )
+    return JSONResponse({"detail": "Incorrect username or password"}, status_code=401, headers={"WWW-Authenticate": "Basic"})
 
 
 def on_app_started(demo, app):
@@ -617,58 +572,47 @@ def on_app_started(demo, app):
         return
 
     if "/trt/status" not in existing:
-        def _api_status():
-            return JSONResponse(status_snapshot())
+        app.add_api_route("/trt/status", lambda: JSONResponse(status_snapshot()), methods=["GET"])
 
-        app.add_api_route("/trt/status", _api_status, methods=["GET"])
+    def _add_post(path: str, handler, *, with_payload: bool = False):
+        if path in existing:
+            return
+        if with_payload:
+            def _ep(request: Request, payload: dict = Body(default=None)):
+                denied = _check_api_auth(request)
+                return denied if denied is not None else handler(payload if isinstance(payload, dict) else {})
+        else:
+            def _ep(request: Request):
+                denied = _check_api_auth(request)
+                return denied if denied is not None else handler()
+        app.add_api_route(path, _ep, methods=["POST"])
 
-    if "/trt/unload" not in existing:
-        def _api_unload(request: Request, payload: dict = Body(default=None)):
-            denied = _check_api_auth(request)
-            if denied is not None:
-                return denied
-            data = payload if isinstance(payload, dict) else {}
-            res = unload_memory(clear_ram_cache=bool(data.get("clear_ram_cache", True)))
-            return JSONResponse(res, status_code=409 if res.get("busy") else 200)
+    def _unload(data):
+        res = unload_memory(clear_ram_cache=bool(data.get("clear_ram_cache", True)))
+        return JSONResponse(res, status_code=409 if res.get("busy") else 200)
 
-        app.add_api_route("/trt/unload", _api_unload, methods=["POST"])
+    def _build(data):
+        res, code = start_api_build(data)
+        return JSONResponse(res, status_code=code)
 
-    if "/trt/build" not in existing:
-        def _api_build(request: Request, payload: dict = Body(default=None)):
-            denied = _check_api_auth(request)
-            if denied is not None:
-                return denied
-            data = payload if isinstance(payload, dict) else {}
-            res, code = start_api_build(data)
-            return JSONResponse(res, status_code=code)
+    def _cancel():
+        cancel_build()
+        return JSONResponse({"ok": True, "build": build_state_snapshot()})
 
-        app.add_api_route("/trt/build", _api_build, methods=["POST"])
+    def _clear_tc():
+        if BUILDING.is_set() or not _BUILD_LOCK.acquire(blocking=False):
+            return JSONResponse({"ok": False, "busy": True, "error": "Cannot clear timing cache while a build is running."}, status_code=409)
+        try:
+            freed = store.clear_timing_cache()
+            remaining = store.timing_cache_bytes()
+        finally:
+            _BUILD_LOCK.release()
+        return JSONResponse({"ok": True, "freed_bytes": freed, "timing_cache_bytes": remaining})
 
-    if "/trt/build/cancel" not in existing:
-        def _api_build_cancel(request: Request):
-            denied = _check_api_auth(request)
-            if denied is not None:
-                return denied
-            cancel_build()
-            return JSONResponse({"ok": True, "build": build_state_snapshot()})
-
-        app.add_api_route("/trt/build/cancel", _api_build_cancel, methods=["POST"])
-
-    if "/trt/timing-cache/clear" not in existing:
-        def _api_clear_timing_cache(request: Request):
-            denied = _check_api_auth(request)
-            if denied is not None:
-                return denied
-            if BUILDING.is_set() or not _BUILD_LOCK.acquire(blocking=False):
-                return JSONResponse({"ok": False, "busy": True, "error": "Cannot clear timing cache while a build is running."}, status_code=409)
-            try:
-                freed = _clear_timing_cache_files()
-                remaining = _timing_cache_bytes()
-            finally:
-                _BUILD_LOCK.release()
-            return JSONResponse({"ok": True, "freed_bytes": freed, "timing_cache_bytes": remaining})
-
-        app.add_api_route("/trt/timing-cache/clear", _api_clear_timing_cache, methods=["POST"])
+    _add_post("/trt/unload", _unload, with_payload=True)
+    _add_post("/trt/build", _build, with_payload=True)
+    _add_post("/trt/build/cancel", _cancel)
+    _add_post("/trt/timing-cache/clear", _clear_tc)
 
 
 _UNSET = object()
@@ -693,18 +637,17 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
     if arch is None:
         base = f"`{name}` isn't a model TensorRT engines can run (SD 1.x, SD 2.x, SDXL, Mugen, Flux.1, Flux.2, Chroma, Lumina2 / Z-Image, Anima, MOSS-Image, Qwen-Image, Krea 2, and PixelDiT architectures are supported)."
         return f"{base}\n\n{pending_note}" if pending_note else base
-    ckpt_info = quant.checkpoint_quant_info(patcher, arch=arch) if (arch.supports_precision and patcher is not None) else quant.CheckpointQuantInfo()
-    native_pt = bool(arch.supports_precision and precision and ckpt_info.is_native_passthrough(precision))
+    ckpt_info = quant.checkpoint_quant_info(patcher, arch=arch) if patcher is not None else quant.CheckpointQuantInfo()
+    native_pt = bool(precision and ckpt_info.is_native_passthrough(precision))
     prec_label = _prec_label(precision)
-    prec_badge = f" · **Precision:** {prec_label}" + (" (native pass-through)" if native_pt else "") if arch.supports_precision and precision else ""
+    prec_badge = f" · **Precision:** {prec_label}" + (" (native pass-through)" if native_pt else "") if precision else ""
     lines = [f"**Checkpoint:** `{name}` · **Architecture:** {arch.label}{prec_badge} · **TensorRT** {version}"]
     if pending_note:
         lines.append(pending_note)
     if not records:
         other_precs = []
-        if arch.supports_precision:
-            with contextlib.suppress(Exception):
-                other_precs = sorted({_prec_label(r.precision) for r in store.engines(arch.id)})
+        with contextlib.suppress(Exception):
+            other_precs = sorted({_prec_label(r.precision) for r in store.engines(arch.id)})
         if other_precs:
             lines.append(
                 f"There are no {prec_label} engines for this architecture yet "
@@ -713,10 +656,10 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
         else:
             stale = _stale(arch)
             if stale:
-                if _same_env(stale[0]):
+                if stale[0].same_env:
                     lines.append(
-                        f"**The engines for this architecture were built for an older incompatible {arch.name} graph format, "
-                        "so they can't load here.** Build them again; their profiles are below."
+                        f"**The engines for this architecture are outdated for the current {arch.name} format and must be rebuilt.** "
+                        "Build them again; their profiles are below."
                     )
                 else:
                     lines.append(
@@ -728,7 +671,7 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
                     "There are no engines for this architecture yet. "
                     + ("Choose the engine mode below, then build them." if asking else "The profiles below cover every common size: build them.")
                 )
-        if arch.supports_precision and precision in (quant.INT4, quant.FP4) and not native_pt:
+        if precision in (quant.INT4, quant.FP4) and not native_pt:
             if ckpt_info.is_non_native_quantized_for(precision):
                 tip = _requant_tip(ckpt_info, prec_label, quant.supported_precisions_for(arch), markdown=True)
                 lines.append(f"**Warning (Low-Quality 4-Bit Re-Quantization):** {tip}")
@@ -736,11 +679,9 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
                 lines.append(
                     f"**Warning (Low-Quality 4-Bit Quant):** Building `{prec_label}` engines quantizes weights on the fly "
                     f"to 4-bit, which noticeably degrades image quality. For better quality, consider downloading a dedicated "
-                    f"quantized checkpoint (a native `NVFP4` checkpoint on RTX 50-series for lossless TensorRT pass-through, "
-                    f"or a GGUF quant such as `Q4_K_M` / `Q6_K` on PyTorch with `SD Unet: None`)."
+                    f"quantized checkpoint ({_fourbit_ckpt_advice(markdown=True)}"
                 )
-        last_line = _last_run_line()
-        if last_line:
+        if (last_line := _last_run_line()):
             lines.append(last_line)
         return "\n\n".join(lines)
     held, created = len(store.slots(records)), max(r.meta["created"] for r in records)
@@ -755,29 +696,14 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
         lines.append(f"`SD Unet` is `{setting}`, so every {arch.name} checkpoint runs on them{suffix}.{extra}")
     else:
         lines.append(f"**`SD Unet` is `{setting}`, so generations don't use these engines.** Set it to `Automatic` or `Speed Hacks` in Settings, Stable Diffusion.")
-    vae_engines = _vae_status(arch)
-    if vae_engines:
+    if (vae_engines := _vae_status(arch)):
         lines.append(vae_engines)
-    old_graph = [r for r in records if r.stale_graph]
-    if old_graph:
-        n = len(old_graph)
-        if arch.is_dit:
-            what = f"{arch.name} graph.**"
-        elif any(not common.is_int(g := (r.meta or {}).get("graph", 0)) or g < 3 for r in old_graph):
-            what = "UNet graph** (fixes TensorRT 11 GroupNorm artifacts and adds ControlNet/T2I-Adapter support)."
-        else:
-            what = "UNet graph** (adds ControlNet/T2I-Adapter support)."
-        lines.append(f"**{_n(n, 'engine')} {'needs' if n == 1 else 'need'} rebuilding for an updated {what} Building again updates {'it' if n == 1 else 'them'}.")
-    stale = [r for r in records if r.stale_speed_hacks]
-    if stale:
-        lines.append(f"Speed Hacks are off for {_n(len(stale), 'engine')}: their Speed Hacks part is from another version of this extension. Building again rebuilds them.")
-    failed = [r for r in records if not r.supports_speed_hacks and not r.stale_speed_hacks]
+    failed = [r for r in records if not r.supports_speed_hacks]
     if failed:
         retry = "building again retries once" if any(r.retry_speed_hacks for r in failed) else "to try again, delete them and build again"
         reason = failed[0].meta.get("speed_hacks_error") or "not built"
         lines.append(f"Speed Hacks couldn't be built for {_n(len(failed), 'engine')} (`{reason}`), so they run without them; {retry}.")
-    last_line = _last_run_line()
-    if last_line:
+    if (last_line := _last_run_line()):
         lines.append(last_line)
     return "\n\n".join(lines)
 
@@ -792,7 +718,7 @@ def _vae_status(arch) -> str:
         record = vae_mod.record_for(arch.id, vae, ignore_circular=True) if vae is not None and not vae_mod.unsupported(vae) else None
         if record is None:
             return ""
-        text = f"**VAE engines:** {vae_mod.precisions(record.dtype, record.strips_dtype)}; {_reach_phrase('decodes', record.reach())}"
+        text = f"**VAE engines:** {vae_mod.precision_label(record.dtype)}; {_reach_phrase('decodes', record.reach())}"
         if record.encoder is not None:
             text += f"; {_reach_phrase('encodes', record.encode_reach())}"
         return text + "."
@@ -802,10 +728,7 @@ def _vae_status(arch) -> str:
 
 
 def _vae_part(profiles: list, arch=None, *, force: bool = False) -> str:
-    try:
-        return vae_mod.needs_build(arch if arch is not None else arch_mod.detect(), profiles, force=force)
-    except TypeError:
-        return vae_mod.needs_build(arch if arch is not None else arch_mod.detect(), profiles)
+    return vae_mod.needs_build(arch if arch is not None else arch_mod.detect(), profiles, force=force)
 
 
 def _vae_line(part: str, arch=None) -> str:
@@ -830,10 +753,7 @@ def _draft_view(profiles: list, records, mode, vae_part: str = "", precision=Non
     for i, (p, key) in enumerate(zip(profiles, _keys(profiles, precision))):
         rec = by_key.get(merged_key or key)
         if i in todo:
-            if force and rec is not None and not rec.stale_graph and not rec.retry_speed_hacks:
-                why = "forced"
-            else:
-                why = "graph update" if rec is not None and rec.stale_graph else "Speed Hacks"
+            why = "forced" if (force and rec is not None and not rec.retry_speed_hacks) else "Speed Hacks"
             state = f"**to rebuild** ({why})" if rec is not None else "**to build**"
         else:
             state = "built"
@@ -891,7 +811,7 @@ def _draft_outputs(draft, records, select=None, arch=None, precision=None, sync_
 
 
 def _group_parts(r) -> tuple:
-    label = f"{r.arch.label} [{_prec_label(r.precision)}]" if (r.arch.supports_precision and r.precision) else r.arch.label
+    label = f"{r.arch.label} [{_prec_label(r.precision)}]" if r.precision else r.arch.label
     return label, f"{r.meta['gpu_name']}, TensorRT {r.meta['trt']}"
 
 
@@ -900,13 +820,6 @@ def _groups() -> dict:
     for r in store.records():
         by_group.setdefault(r.group, []).append(r)
     return {" · ".join(_group_parts(rs[-1])): rs for rs in by_group.values()}
-
-
-def _same_env(r) -> bool:
-    try:
-        return r.meta["gpu"] == common.gpu_tag() and common.trt_tag(r.meta["trt"]) == common.trt_tag()
-    except Exception:
-        return False
 
 
 def _engines_view(arch, precision=None, groups=None) -> str:
@@ -919,14 +832,14 @@ def _engines_view(arch, precision=None, groups=None) -> str:
         label, built_for = _group_parts(r)
         any_loadable = any(e.loadable for e in group)
         all_loadable = all(e.loadable for e in group)
-        is_current = any_loadable and arch is not None and r.arch.id == arch.id and (not arch.supports_precision or r.precision == precision)
+        is_current = any_loadable and arch is not None and r.arch.id == arch.id and r.precision == precision
         name = f"**{label}** · current" if is_current else label
         if all_loadable:
             built = built_for
         elif any_loadable:
             built = built_for + " · **needs rebuild (partial)**"
         else:
-            built = built_for + (" · **older graph, rebuild**" if _same_env(r) else " · **can't load here**")
+            built = built_for + (" · **outdated, rebuild**" if r.same_env else " · **can't load here**")
         held = f"{len(store.slots(group))}" + (" (merged)" if any(e.merged for e in group) else "")
         rows.append(f"| {name} | {held} | {common.gib(r.weight_bytes)} | {built} |")
     return "\n".join(rows)
@@ -936,7 +849,7 @@ def _baseline_draft(arch, records):
     saved = store.load_draft(arch.id)
     if saved is not None:
         return [p.to_dict() for p in saved]
-    other_built = store.engines(arch.id) if arch.supports_precision and not records else []
+    other_built = store.engines(arch.id) if not records else []
     if other_built:
         other_built = [r for r in other_built if r.group == other_built[0].group]
     source = records or other_built or _stale(arch)
@@ -965,7 +878,7 @@ def refresh(draft=None, draft_arch=None, selected=None, *, force_rebuild: bool =
     prec_vis = _precision_visible(arch)
     prec_choices, prec_value = _precision_choices(arch, patcher)
     preset_choices = list(_preset_values()) if arch is None else list(presets_for(arch))
-    tc_bytes = _timing_cache_bytes()
+    tc_bytes = store.timing_cache_bytes()
     tc_label = f"Clear timing cache ({common.gib(tc_bytes)})" if tc_bytes else "Clear timing cache (empty)"
     busy = BUILDING.is_set()
     return (
@@ -977,7 +890,7 @@ def refresh(draft=None, draft_arch=None, selected=None, *, force_rebuild: bool =
         gr.update(choices=preset_choices, value=None),
         _engines_view(arch, precision=precision, groups=groups),
         gr.update(choices=engines, value=None, visible=bool(engines)),
-        gr.update(visible=bool(engines)),
+        gr.update(visible=bool(engines), interactive=not busy),
         gr.update(visible=busy),
         *mode_outputs,
         gr.update(visible=pending is not None and not busy),
@@ -1035,7 +948,7 @@ def change_mode(label, draft, draft_arch):
 def change_precision(label, draft, draft_arch):
     if not BUILDING.is_set():
         _, _, arch, old_records, _ = _current()
-        if arch is not None and arch.supports_precision:
+        if arch is not None:
             new_prec = _precision_of(label)
             saved = store.saved_precision(arch.id)
             supported = quant.supported_precisions_for(arch)
@@ -1043,6 +956,7 @@ def change_precision(label, draft, draft_arch):
                 unmodified = draft is None or draft_arch != arch.id or draft == _baseline_draft(arch, old_records)
                 try:
                     store.set_precision(arch.id, new_prec)
+                    _bump_ui_epoch()
                 except Exception as e:
                     common.logger.warning(f"Couldn't change the engine precision: {e}")
                 else:
@@ -1185,7 +1099,7 @@ def _outcome(arch, todo: int, deleted: int, result, mode, *, vae_only: bool = Fa
         else:
             tail = "decodes run on them whenever there can be room."
         dec_desc = "covering no sizes" if dec_reach == "no sizes" else f"for decodes up to {dec_reach}"
-        message += f"\n\nBuilt the VAE's engines, in {vae_mod.precisions(vae_record.dtype, vae_record.strips_dtype)}, {dec_desc}: {tail}"
+        message += f"\n\nBuilt the VAE's engines, in {vae_mod.precision_label(vae_record.dtype)}, {dec_desc}: {tail}"
         if vae_record.meta.get("strips_error"):
             message += f" Its engines for decoding in strips couldn't be built (`{vae_record.meta['strips_error']}`), so larger decodes run on PyTorch."
         if vae_record.encoder is not None:
@@ -1249,7 +1163,7 @@ def _run_build_locked(
             _, patcher, arch, records, prec = _current()
             if arch is None:
                 raise RuntimeError("Load a checkpoint TensorRT engines can run first.")
-            if precision_override is not None and arch.supports_precision:
+            if precision_override is not None:
                 prec = store.active_precision(arch, patcher, requested=precision_override)
                 records = store.engines(arch.id, precision=prec)
             if check_arch and arch.id != draft_arch:
@@ -1261,27 +1175,19 @@ def _run_build_locked(
                 if not draft:
                     raise RuntimeError("Add at least one profile.")
                 mode = store.mode()
-                profile_list = [Profile.from_dict(d) if isinstance(d, dict) else d for d in draft]
-                profile_list = [p.validated_for(arch) for p in profile_list]
-                if vae_only:
-                    todo = []
-                    vae_part = _vae_part(profile_list, arch, force=bool(force_rebuild))
-                else:
-                    todo, _ = _plan(profile_list, records, mode, precision=prec, force=bool(force_rebuild))
-                    vae_part = _vae_part(profile_list, arch, force=bool(force_rebuild))
+                profile_list = [(Profile.from_dict(d) if isinstance(d, dict) else d).validated_for(arch) for d in draft]
+                todo = [] if vae_only else _plan(profile_list, records, mode, precision=prec, force=bool(force_rebuild))[0]
+                vae_part = _vae_part(profile_list, arch, force=bool(force_rebuild))
                 if export.CANCEL.is_set():
                     result = {"ok": False, "error": "cancelled", "records": []}
                 else:
                     _release_engines()
                     result = {"ok": True, "records": []}
                     if todo or vae_part:
-                        build_kwargs = {"profiles": profile_list, "precision": prec}
-                        if force_rebuild or vae_only:
-                            build_kwargs["force"] = bool(force_rebuild)
-                            build_kwargs["vae_only"] = bool(vae_only)
                         result = export.build(
                             arch, patcher, [(i, profile_list[i]) for i in todo], int(optimization_level),
-                            _on_progress, mode, **build_kwargs,
+                            _on_progress, mode, profiles=profile_list, precision=prec,
+                            force=bool(force_rebuild), vae_only=bool(vae_only),
                         )
                 deleted = 0
                 if vae_only:
@@ -1316,52 +1222,38 @@ def _run_build_locked(
     finally:
         BUILDING.clear()
         export.CANCEL.clear()
-        _set_build_state(
-            building=False,
-            cancelling=False,
-            fraction=1.0 if summary.get("ok") else build_state_snapshot().get("fraction", 0.0),
-            stage="done" if summary.get("ok") else (summary.get("error") or "failed"),
-            finished_at=time.time(),
-            last_result=dict(summary),
-        )
+        _bump_ui_epoch()
+        with _BUILD_STATE_LOCK:
+            _build_state.update(
+                building=False,
+                cancelling=False,
+                fraction=1.0 if summary.get("ok") else _build_state.get("fraction", 0.0),
+                stage="done" if summary.get("ok") else (summary.get("error") or "failed"),
+                finished_at=time.time(),
+                last_result=dict(summary),
+            )
         _BUILD_LOCK.release()
     return message, draft, summary
 
 
-def build(draft, draft_arch, optimization_level, force_rebuild=False, progress=gr.Progress()):
+def _ui_build(draft, draft_arch, optimization_level, *, force_rebuild: bool, vae_only: bool, progress):
     opt_level = int(optimization_level)
     cb = (lambda f, t: progress(f, desc=t)) if progress is not None else None
     if not _BUILD_LOCK.acquire(blocking=False):
         return "### A build is already running\nWait for it to finish or cancel it.", draft
     BUILDING.set()
     msg, out_draft, _ = _run_build_locked(
-        draft,
-        draft_arch,
-        opt_level,
-        force_rebuild=bool(force_rebuild),
-        vae_only=False,
-        progress_cb=cb,
-        check_arch=True,
+        draft, draft_arch, opt_level, force_rebuild=force_rebuild, vae_only=vae_only, progress_cb=cb, check_arch=True,
     )
     return msg, out_draft
+
+
+def build(draft, draft_arch, optimization_level, force_rebuild=False, progress=gr.Progress()):
+    return _ui_build(draft, draft_arch, optimization_level, force_rebuild=bool(force_rebuild), vae_only=False, progress=progress)
 
 
 def rebuild_vae(draft, draft_arch, optimization_level, progress=gr.Progress()):
-    opt_level = int(optimization_level)
-    cb = (lambda f, t: progress(f, desc=t)) if progress is not None else None
-    if not _BUILD_LOCK.acquire(blocking=False):
-        return "### A build is already running\nWait for it to finish or cancel it.", draft
-    BUILDING.set()
-    msg, out_draft, _ = _run_build_locked(
-        draft,
-        draft_arch,
-        opt_level,
-        force_rebuild=True,
-        vae_only=True,
-        progress_cb=cb,
-        check_arch=True,
-    )
-    return msg, out_draft
+    return _ui_build(draft, draft_arch, optimization_level, force_rebuild=True, vae_only=True, progress=progress)
 
 
 def start_api_build(data: dict) -> tuple:
@@ -1414,31 +1306,13 @@ def start_api_build(data: dict) -> tuple:
         force=force,
     )
 
+    kwargs = dict(force_rebuild=force, vae_only=vae_only, precision_override=prec_override, check_arch=False)
     if wait:
-        _, _, summary = _run_build_locked(
-            draft,
-            None,
-            opt_level,
-            force_rebuild=force,
-            vae_only=vae_only,
-            precision_override=prec_override,
-            check_arch=False,
-        )
+        _, _, summary = _run_build_locked(draft, None, opt_level, **kwargs)
         return {"ok": bool(summary.get("ok")), "result": summary, "build": build_state_snapshot()}, (200 if summary.get("ok") else 500)
 
-    def _worker():
-        _run_build_locked(
-            draft,
-            None,
-            opt_level,
-            force_rebuild=force,
-            vae_only=vae_only,
-            precision_override=prec_override,
-            check_arch=False,
-        )
-
     try:
-        threading.Thread(target=_worker, name="trt-api-build", daemon=True).start()
+        threading.Thread(target=_run_build_locked, args=(draft, None, opt_level), kwargs=kwargs, name="trt-api-build", daemon=True).start()
     except BaseException:
         BUILDING.clear()
         export.CANCEL.clear()
@@ -1453,7 +1327,7 @@ def _build_started():
 
     if not BUILDING.is_set() and not _BUILD_LOCK.locked():
         export.CANCEL.clear()
-    return (gr.update(interactive=False), gr.update(visible=True), "", *(gr.update(interactive=False),) * 7)
+    return (gr.update(interactive=False), gr.update(visible=True), "", *(gr.update(interactive=False),) * 8)
 
 
 def cancel_build():
@@ -1470,7 +1344,7 @@ def clear_timing_cache_action(draft, draft_arch):
         note = "### Timing cache unchanged\nCannot clear the timing cache while a build is running."
     else:
         try:
-            freed = _clear_timing_cache_files()
+            freed = store.clear_timing_cache()
         finally:
             _BUILD_LOCK.release()
         note = f"### Timing cache cleared\nFreed {common.gib(freed)}." if freed else "### Timing cache\nTiming cache is already empty."
@@ -1495,17 +1369,21 @@ def unload_action(draft, draft_arch):
 def delete_engine(choice, draft, draft_arch):
     from modules.call_queue import queue_lock
 
-    if choice:
-        with queue_lock:
-            group = _groups().get(choice)
-            if group:
-                _release_engines()
-                dropped = {r.key for r in group}
-                base_group = group[0].group[:3]
-                if not any(r.group[:3] == base_group for r in store.records() if r.key not in dropped):
-                    vae_mod.delete_for(group[0].meta["arch"]["id"], group[0].meta["gpu"], group[0].meta["trt"])
-                store.delete(group)
-                common.logger.info(f"Deleted {_n(len(group), 'engine')}: {choice}.")
+    if choice and not BUILDING.is_set() and _BUILD_LOCK.acquire(blocking=False):
+        try:
+            with queue_lock:
+                group = _groups().get(choice)
+                if group:
+                    _release_engines()
+                    dropped = {r.key for r in group}
+                    base_group = group[0].group[:3]
+                    if not any(r.group[:3] == base_group for r in store.records() if r.key not in dropped):
+                        vae_mod.delete_for(group[0].meta["arch"]["id"], group[0].meta["gpu"], group[0].meta["trt"])
+                    store.delete(group)
+                    _bump_ui_epoch()
+                    common.logger.info(f"Deleted {_n(len(group), 'engine')}: {choice}.")
+        finally:
+            _BUILD_LOCK.release()
     return refresh(draft, draft_arch)
 
 
@@ -1544,18 +1422,20 @@ def add_xyz_axes():
             xyz.axis_options.append(xyz.AxisOption(label, kind, xyz.apply_override(key)))
     if "[TensorRT] Engine precision" not in labels:
         def _prec_choices():
-            return ["Auto"] + [quant.LABELS[p] for p in quant.supported_precisions()]
+            _, _, arch, _, _ = _current()
+            precs = quant.supported_precisions_for(arch) if arch is not None else quant.supported_precisions()
+            return ["Auto"] + [quant.LABELS[p] for p in precs]
 
         def _prec_confirm(p, xs):
-            supported = set(quant.supported_precisions())
             _, _, arch, _, _ = _current()
+            supported = set(quant.supported_precisions_for(arch) if arch is not None else quant.supported_precisions())
             built = {r.precision for r in store.engines(arch.id)} if arch is not None else None
             for x in xs:
                 canon = _canonical_precision(x)
                 if canon is None:
                     raise RuntimeError(f"Unknown TensorRT engine precision: {x!r}")
                 if canon != quant.AUTO and canon not in supported:
-                    raise RuntimeError(f"TensorRT engine precision {x!r} is not supported on this GPU.")
+                    raise RuntimeError(f"TensorRT engine precision {x!r} is not supported on this GPU/architecture.")
                 if built is not None and canon != quant.AUTO and canon not in built:
                     common.logger.info(
                         f"XYZ Plot: {arch.name} has no built {_prec_label(canon)} engines yet; those cells will fall back to another built precision or PyTorch."
@@ -1684,7 +1564,7 @@ def on_ui_tabs():
         remove_button.click(remove_profile, [draft, draft_arch, selector, force_rebuild_cb], [*draft_outputs, note], **quiet)
         build_started_outputs = [
             build_button, cancel_button, result, mode_radio, precision_dropdown, keep_precisions_cb,
-            force_rebuild_cb, rebuild_vae_button, clear_cache_button, unload_button,
+            force_rebuild_cb, rebuild_vae_button, clear_cache_button, unload_button, delete_button,
         ]
         build_button.click(
             _build_started, None, build_started_outputs, queue=False, **quiet,

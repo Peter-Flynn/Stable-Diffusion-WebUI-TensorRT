@@ -5,6 +5,7 @@
 # hold no weights: they're refitted from the loaded checkpoint. The mode applies to every engine and can only change
 # while none exist (models/Unet-trt/settings.json).
 import contextlib
+import functools
 import glob
 import hashlib
 import json
@@ -19,15 +20,7 @@ from .profiles import Profile
 PER_PROFILE, MERGED = "per_profile", "merged"
 SHALLOW = ".shallow.plan"
 MODES = (PER_PROFILE, MERGED)
-GRAPH_VERSION = 5  # 3: FP32 GroupNorm; 4: horizontal Linear fusion; 5: single-engine ControlNet/T2I-Adapter residual inputs
-DIT_GRAPH_VERSION = 4  # 2: FP32-fused Q/K RMSNorm->RoPE; 3: sibling fusion; 4: single-engine DiT Edit Mode
-_ARCH_GRAPH_VERSIONS = {"anima": 5}  # 5: Anima flat_tokens Edit Mode
-
-
-def graph_version(arch: Arch = None) -> int:
-    if arch is None or not arch.is_dit:
-        return GRAPH_VERSION
-    return _ARCH_GRAPH_VERSIONS.get(arch.kind, DIT_GRAPH_VERSION)
+ENGINE_VERSION = 6  # Single current engine format version; older versions require rebuild.
 
 
 def root() -> str:
@@ -45,13 +38,16 @@ def timing_cache_path() -> str:
 def timing_cache_bytes() -> int:
     try:
         return os.path.getsize(timing_cache_path())
-    except OSError:
+    except Exception:
         return 0
 
 
 def clear_timing_cache() -> int:
+    try:
+        base = timing_cache_path()
+    except Exception:
+        return 0
     freed = 0
-    base = timing_cache_path()
     for path in (base, base + ".tmp"):
         try:
             sz = os.path.getsize(path)
@@ -80,17 +76,14 @@ def _settings_path() -> str:
 
 def _read_settings() -> dict:
     try:
-        with open(_settings_path(), encoding="utf-8") as f:
-            data = json.load(f)
+        data = common.read_json(_settings_path())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def _update_settings(key: str, value):
-    data = _read_settings()
-    data[key] = value
-    common.write_json(_settings_path(), data)
+    common.write_json(_settings_path(), {**_read_settings(), key: value})
 
 
 def mode() -> str:
@@ -130,17 +123,13 @@ def saved_precision(arch_id: str) -> str:
 def set_precision(arch_id: str, precision: str):
     if precision not in quant.ALL_PRECISIONS:
         raise ValueError(f"Unknown engine precision {precision!r}")
-    data = _read_settings()
-    prefs = data.get("precision")
-    data["precision"] = {**(prefs if isinstance(prefs, dict) else {}), arch_id: precision}
-    common.write_json(_settings_path(), data)
+    prefs = _read_settings().get("precision")
+    _update_settings("precision", {**(prefs if isinstance(prefs, dict) else {}), arch_id: precision})
 
 
 def active_precision(arch: Arch, patcher=None, requested: str = None) -> str:
     if arch is None:
         return quant.FP16
-    if not arch.supports_precision:
-        return quant.BF16 if arch.is_dit else quant.FP16
     req = requested if requested is not None else saved_precision(arch.id)
     return quant.resolve_precision(arch, patcher, requested=req)
 
@@ -167,12 +156,34 @@ def _prefix(arch_id: str) -> str:
     return os.path.join(root(), arch_id, f"{common.gpu_tag()}-{common.trt_tag()}")
 
 
+def _parse_ctrl_slots(raw) -> tuple:
+    if not isinstance(raw, list) or not raw:
+        return ()
+    parsed = []
+    for s in raw:
+        if not isinstance(s, dict):
+            return ()
+        name, kind = s.get("name"), s.get("kind")
+        idx, ch, sc = s.get("index"), s.get("channels"), s.get("scale")
+        if (
+            not isinstance(name, str)
+            or not name.startswith("ctrl_")
+            or kind not in ("input", "middle", "output")
+            or not common.is_int(idx, 0)
+            or not common.is_int(ch, 1)
+            or not common.is_int(sc, 1)
+        ):
+            return ()
+        parsed.append((name, kind, int(idx), int(ch), int(sc)))
+    return tuple(parsed)
+
+
 @dataclass
 class Record:
     plan: str
     meta: dict = field(repr=False)
 
-    @property
+    @functools.cached_property
     def arch(self) -> Arch:
         return Arch.from_dict(self.meta["arch"])
 
@@ -187,11 +198,9 @@ class Record:
     @property
     def precision(self) -> str:
         p = self.meta.get("precision")
-        if p in quant.EXPLICIT_PRECISIONS:
-            return p
-        return quant.BF16 if self.arch.is_dit else quant.FP16
+        return p if p in quant.EXPLICIT_PRECISIONS else (quant.BF16 if self.arch.is_dit else quant.FP16)
 
-    @property
+    @functools.cached_property
     def profiles(self) -> list:
         return [Profile.from_dict(d) for d in (self.meta["profiles"] if self.merged else [self.meta["profile"]])]
 
@@ -199,7 +208,7 @@ class Record:
     def profile_shapes(self) -> list:
         return self.meta["shapes"] if self.merged else [self.meta["shapes"]]
 
-    @property
+    @functools.cached_property
     def indexes(self) -> list:
         return [int(i) for i in self.meta["indexes"]] if self.merged else [int(self.meta["index"])]
 
@@ -207,10 +216,10 @@ class Record:
     def index(self) -> int:
         return min(self.indexes)
 
-    @property
+    @functools.cached_property
     def engine_key(self) -> str:
         base = merged_key(self.profiles) if self.merged else profile_key(self.profiles[0])
-        return f"{self.precision}-{base}" if self.arch.supports_precision else base
+        return f"{self.precision}-{base}"
 
     @property
     def shallow_plan(self):
@@ -229,33 +238,40 @@ class Record:
         return True if self.arch.is_dit else self.speed_hacks is not None
 
     @property
-    def stale_graph(self) -> bool:
-        want = graph_version(self.arch)
-        g = self.meta.get("graph", 0)
-        if not common.is_int(g) or g != want:
-            return True
-        if self.arch.is_dit:
-            from . import dit_specs
-
-            spec = dit_specs.spec_for(self.arch.kind)
-            if spec is not None and spec.skip_blocks and not all("skip" in s for s in self.profile_shapes):
-                return True
-        return False
-
-    @property
-    def stale_speed_hacks(self) -> bool:  # built with another fresh.SIGNATURE: a different shallow graph
-        return False if self.arch.is_dit else (self.speed_hacks is None and "speed_hacks" in self.meta)
-
-    @property
     def retry_speed_hacks(self) -> bool:
-        if self.arch.is_dit:
-            return False
-        return self.speed_hacks is None and (self.stale_speed_hacks or not self.meta.get("speed_hacks_retried"))
+        return not self.arch.is_dit and self.speed_hacks is None and not self.meta.get("speed_hacks_retried")
+
+    @functools.cached_property
+    def ctrl_slots(self) -> tuple:
+        return () if self.arch.is_dit else _parse_ctrl_slots(self.meta.get("ctrl_slots"))
+
+    @property
+    def skip_count(self) -> int:
+        if not self.arch.is_dit:
+            return 0
+        from . import dit_specs
+
+        spec = dit_specs.spec_for(self.arch.kind)
+        if spec is None or not spec.skip_blocks:
+            return 0
+        bounds = self.profile_shapes[0].get("skip")
+        return int(bounds[0][0]) if bounds and bounds[0] else 0
+
+    @property
+    def outdated(self) -> bool:
+        g = self.meta.get("graph")
+        if not common.is_int(g) or g != ENGINE_VERSION:
+            return True
+        if self.meta.get("precision") not in quant.EXPLICIT_PRECISIONS:
+            return True
+        if not self.arch.is_dit and "speed_hacks" in self.meta and self.speed_hacks is None:
+            return True
+        return False
 
     @property
     def label(self) -> str:
         n = len(self.indexes)
-        prec = f" [{quant.LABELS.get(self.precision, self.precision)}]" if self.arch.supports_precision else ""
+        prec = f" [{quant.LABELS.get(self.precision, self.precision)}]"
         return (
             f"merged engine ({n} profile{'' if n == 1 else 's'}){prec}"
             if self.merged
@@ -275,23 +291,18 @@ class Record:
 
     @property
     def group(self) -> tuple:
-        base = (self.meta["arch"]["id"], self.meta["gpu"], common.trt_tag(self.meta["trt"]))
-        return (*base, self.precision) if self.arch.supports_precision else base
+        return (self.meta["arch"]["id"], self.meta["gpu"], common.trt_tag(self.meta["trt"]), self.precision)
+
+    @property
+    def same_env(self) -> bool:
+        try:
+            return self.meta["gpu"] == common.gpu_tag() and common.trt_tag(self.meta["trt"]) == common.trt_tag()
+        except Exception:
+            return False
 
     @property
     def loadable(self) -> bool:
-        try:
-            if self.meta["gpu"] != common.gpu_tag() or common.trt_tag(self.meta["trt"]) != common.trt_tag():
-                return False
-            if self.arch.is_dit:
-                from . import dit_specs
-
-                spec = dit_specs.spec_for(self.arch.kind)
-                if spec is not None and spec.edit_mode == "flat_tokens" and any(len(s["sample"][0]) != 3 for s in self.profile_shapes):
-                    return False
-            return True
-        except Exception:
-            return False
+        return self.same_env and not self.outdated
 
     @property
     def disk_bytes(self) -> int:
@@ -306,32 +317,26 @@ def _safe_tag(s) -> bool:
     return common.plain_name(s) and not any(c in s for c in "*?[")
 
 
-def _valid_shapes(shapes, arch: Arch = None, *, graph_version=None) -> bool:
+def _valid_shapes(shapes, arch: Arch = None) -> bool:
     if not isinstance(shapes, dict):
         return False
     from . import dit_specs
 
     spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
     ctx_ndim = spec.context_ndim if spec is not None else 3
-    legacy_flat = (
-        spec is not None
-        and spec.edit_mode == "flat_tokens"
-        and graph_version is not None
-        and common.is_int(graph_version)
-        and int(graph_version) < globals()["graph_version"](arch)
-    )
-    if legacy_flat:
-        sample_dims = (3, arch.latent_ndim)
-    elif spec is not None and spec.edit_mode == "flat_tokens":
-        sample_dims = 3
-    else:
-        sample_dims = arch.latent_ndim if arch is not None else 4
+    sample_dims = 3 if (spec is not None and spec.edit_mode == "flat_tokens") else (arch.latent_ndim if arch is not None else 4)
     checks = [("sample", sample_dims), ("encoder_hidden_states", ctx_ndim)]
-    extra_ranks = spec.extra_input_ranks if spec is not None else {"y": 2, "rope": (5, 6), "rope_img": (5, 6), "rope_txt": 5}
+    extra_ranks = spec.extra_input_ranks if spec is not None else {"y": 2}
+    required_extras = set()
+    if spec is not None:
+        if spec.skip_blocks:
+            required_extras.add("skip")
+        if spec.edit_mode == "ref_kv":
+            required_extras.add("ref_kv")
+        elif spec.edit_mode == "prefix_gather":
+            required_extras.update(("ref_tokens", "prefix_gather", "prefix_mask"))
     for opt_name, opt_dims in extra_ranks.items():
-        if opt_name in shapes:
-            if legacy_flat and opt_name in ("rope_img", "rope"):
-                opt_dims = (5, 6)
+        if opt_name in shapes or opt_name in required_extras:
             checks.append((opt_name, opt_dims))
     if arch is None or not arch.is_dit:
         for opt_name in shapes:
@@ -382,26 +387,32 @@ def _read(meta_path: str):
         profs, shapes, indexes = record.profiles, record.profile_shapes, record.indexes
         if not isinstance(shapes, list) or not profs or len(indexes) != len(profs) or len(shapes) != len(profs):
             raise ValueError("mismatched profiles, indexes, or shapes")
-        if not all(_valid_shapes(s, arch, graph_version=record.meta.get("graph", 0)) for s in shapes):
-            raise ValueError("invalid profile shapes")
-        if record.speed_hacks is not None:
-            if record.shallow_plan is None:
-                raise ValueError("missing shallow engine plan")
-            if not common.is_int(record.speed_hacks["weight_bytes"], 0):
-                raise ValueError("invalid shallow weight_bytes")
+        if not record.outdated:
+            if not all(_valid_shapes(s, arch) for s in shapes):
+                raise ValueError("invalid profile shapes")
+            if not arch.is_dit and "ctrl_slots" in record.meta:
+                parsed = record.ctrl_slots
+                if not parsed or any(name not in s for s in shapes for name, _, _, _, _ in parsed):
+                    raise ValueError("invalid ctrl_slots metadata")
+            if record.speed_hacks is not None:
+                if record.shallow_plan is None:
+                    raise ValueError("missing shallow engine plan")
+                if not common.is_int(record.speed_hacks["weight_bytes"], 0):
+                    raise ValueError("invalid shallow weight_bytes")
         return record
     except Exception as e:
         common.notify(f"Ignoring {meta_path}, which couldn't be read: {e}")
     return None
 
 
-def records() -> list:
-    found = [r for r in (_read(p) for p in glob.glob(os.path.join(glob.escape(root()), "*", "*.json"))) if r is not None]
+def records(arch_id: str = None) -> list:
+    folder = glob.escape(arch_id) if arch_id is not None else "*"
+    found = [r for r in (_read(p) for p in glob.glob(os.path.join(glob.escape(root()), folder, "*.json"))) if r is not None]
     return sorted(found, key=lambda r: (r.group, r.index))
 
 
 def engines(arch_id: str, precision: str = None) -> list:
-    return [r for r in records() if r.meta["arch"]["id"] == arch_id and r.loadable and (precision is None or r.precision == precision)]
+    return [r for r in records(arch_id) if r.loadable and (precision is None or r.precision == precision)]
 
 
 def slots(records: list) -> list:
@@ -452,23 +463,13 @@ def keep_only(arch_id: str, profiles: list, mode_: str, *, precision: str = None
         base = path[: -len(".plan")]
         key = base[len(prefix) + 1 :]
         record = _read(base + ".json")
-        keep_legacy = (
-            record is not None
-            and record.engine_key in wanted
-            and record.engine_key != key
-            and not os.path.isfile(f"{prefix}-{record.engine_key}.plan")
-        )
-        if key in wanted or keep_legacy:
-            if record is not None:
-                indexes = [position[profile_key(p)] for p in record.profiles]
-                if indexes != record.indexes:
-                    common.write_json(base + ".json", record.renumbered(indexes))
+        if key in wanted and record is not None and record.loadable:
+            indexes = [position[profile_key(p)] for p in record.profiles]
+            if indexes != record.indexes:
+                common.write_json(base + ".json", record.renumbered(indexes))
             continue
         if prec_prefix is not None and keep_others and not key.startswith(prec_prefix):
-            other_prec = (
-                (record is not None and record.precision != precision)
-                or (record is None and any(key.startswith(f"{p}-") for p in quant.EXPLICIT_PRECISIONS if p != precision))
-            )
+            other_prec = record is not None and record.loadable and record.precision != precision
             if other_prec:
                 continue
         _remove_engine(base)

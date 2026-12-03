@@ -230,44 +230,34 @@ class _LinuxMemory(_Memory):
         words, saved = self._words(), self._saved
         n_pages = self.size // PAGE
         workers = _fill_workers() if n_pages >= 4096 else 1
+        aborted = [False]
+
+        def take_span(span) -> bool:
+            a, b = span
+            for s in range(a, b, _TAKE_STEP):
+                if aborted[0]:
+                    return False
+                e = min(s + _TAKE_STEP, b)
+                w, sv = words[s:e], saved[s:e]
+                # Check & restore word 0 (takes page back from kernel), then word 1 (catches reclaim between check & write).
+                if not (w[:, 0] == _MARKS[0]).all():
+                    aborted[0] = True
+                    return False
+                w[:, 0] = sv[:, 0]
+                if not (w[:, 1] == _MARKS[1]).all():
+                    aborted[0] = True
+                    return False
+                w[:, 1] = sv[:, 1]
+            return True
+
         try:
             if workers <= 1:
-                for s in range(0, n_pages, _TAKE_STEP):
-                    e = min(s + _TAKE_STEP, n_pages)
-                    w, sv = words[s:e], saved[s:e]
-                    # Check & restore word 0 (takes page back from kernel), then word 1 (catches reclaim between check & write).
-                    if not (w[:, 0] == _MARKS[0]).all():
-                        return False
-                    w[:, 0] = sv[:, 0]
-                    if not (w[:, 1] == _MARKS[1]).all():
-                        return False
-                    w[:, 1] = sv[:, 1]
-                return True
-            aborted = [False]
+                return take_span((0, n_pages))
             chunk = (n_pages + workers - 1) // workers
-            spans = [(a, min(a + chunk, n_pages)) for a in range(0, n_pages, chunk)]
-
-            def take_span(span) -> bool:
-                a, b = span
-                for s in range(a, b, _TAKE_STEP):
-                    if aborted[0]:
-                        return False
-                    e = min(s + _TAKE_STEP, b)
-                    w, sv = words[s:e], saved[s:e]
-                    if not (w[:, 0] == _MARKS[0]).all():
-                        aborted[0] = True
-                        return False
-                    w[:, 0] = sv[:, 0]
-                    if not (w[:, 1] == _MARKS[1]).all():
-                        aborted[0] = True
-                        return False
-                    w[:, 1] = sv[:, 1]
-                return True
-
             fs = []
             try:
-                for span in spans:
-                    fs.append(_work_pool().submit(take_span, span))
+                for a in range(0, n_pages, chunk):
+                    fs.append(_work_pool().submit(take_span, (a, min(a + chunk, n_pages))))
                 return all(f.result() for f in fs)
             finally:
                 aborted[0] = True
@@ -280,36 +270,32 @@ class _LinuxMemory(_Memory):
         words = self._words()
         n_pages = self.size // PAGE
         workers = _fill_workers() if n_pages >= 4096 else 1
+
+        def mark(span) -> bool:
+            a, b = span
+            for s in range(a, b, _TAKE_STEP):
+                if self._doomed:
+                    return False
+                w = words[s : min(s + _TAKE_STEP, b)]
+                w[:, 0], w[:, 1] = _MARKS
+            return True
+
         try:
             if self._doomed:
                 return False
-            if workers > 1:
+            if workers <= 1:
+                ok = mark((0, n_pages))
+            else:
                 chunk = (n_pages + workers - 1) // workers
-                spans = [(a, min(a + chunk, n_pages)) for a in range(0, n_pages, chunk)]
-
-                def mark(span) -> bool:
-                    a, b = span
-                    for s in range(a, b, _TAKE_STEP):
-                        if self._doomed:
-                            return False
-                        w = words[s : min(s + _TAKE_STEP, b)]
-                        w[:, 0] = _MARKS[0]
-                        w[:, 1] = _MARKS[1]
-                    return True
-
                 fs = []
                 try:
-                    for span in spans:
-                        fs.append(_work_pool().submit(mark, span))
+                    for a in range(0, n_pages, chunk):
+                        fs.append(_work_pool().submit(mark, (a, min(a + chunk, n_pages))))
                     ok = all(f.result() for f in fs)
                 finally:
                     if fs:
                         concurrent.futures.wait(fs)
-                if not ok:
-                    return False
-            else:
-                words[:, 0], words[:, 1] = _MARKS
-            if self._doomed:
+            if not ok or self._doomed:
                 return False
             self._map.madvise(_MADV_FREE)
             return True
@@ -567,17 +553,19 @@ def memory() -> tuple:
 
 
 def explain() -> str:
-    if "unsupported" in _last:
-        return _last["unsupported"]
-    if not _last:
+    with _lock:
+        last = dict(_last)
+    if "unsupported" in last:
+        return last["unsupported"]
+    if not last:
         return "nothing weighed"
-    floor = f", and {gib(_last['floor'])} must stay free" if _last["floor"] else ""
-    others = f"; engines kept that could make way hold {gib(_last['others'])}" if _last["others"] else ""
+    floor = f", and {gib(last['floor'])} must stay free" if last["floor"] else ""
+    others = f"; engines kept that could make way hold {gib(last['others'])}" if last["others"] else ""
     commit = ""
-    if "commit" in _last:
-        available, limit = _last["commit"]
+    if "commit" in last:
+        available, limit = last["commit"]
         commit = f"; {gib(available)} of the commit limit ({gib(limit)}) is left, and {gib(FLOOR * limit)} must stay so"
-    return f"keeping it takes {gib(_last['need'])} for a while, {gib(_last['supply'])} is free{floor}{others}{commit}"
+    return f"keeping it takes {gib(last['need'])} for a while, {gib(last['supply'])} is free{floor}{others}{commit}"
 
 
 def _give_back():
@@ -629,18 +617,7 @@ def _schedule_give(memory: _Memory):
     try:
         executor.submit(_run)
     except BaseException:
-        with _lock:
-            _pending_fills.discard(memory)
-        ok = False
-        try:
-            if not memory._doomed and not memory._freed:
-                ok = memory._give()
-        except Exception:
-            ok = False
-        with memory._state:
-            if memory._doomed or not ok:
-                memory._release()
-            memory._give_done.set()
+        _run()
 
 
 def store_async(source, on_error=None):
@@ -774,11 +751,12 @@ def _may_go(k: str, key: str) -> bool:
 
 def room(nbytes: int, key: str = None) -> bool:
     _wait_pending()
-    _last.clear()
     kind, why = _supported()
-    if kind is None:
-        _last["unsupported"] = why
-        return False
+    with _lock:
+        _last.clear()
+        if kind is None:
+            _last["unsupported"] = why
+            return False
     try:
         supply, _, total = _measure(READS)
         commit = _commit()

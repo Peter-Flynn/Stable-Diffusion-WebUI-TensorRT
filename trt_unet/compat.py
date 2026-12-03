@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import math
 import sys
+import threading
 
 import torch
 
@@ -107,14 +108,6 @@ def dit_class(kind: str):
 
     spec = dit_specs.spec_for(kind)
     return _import_attr(spec.cls_path, default=None) if spec is not None else None
-
-
-def anima_class():
-    return dit_class("anima")
-
-
-def moss_class():
-    return dit_class("moss_image")
 
 
 def materialize_shared(model: torch.nn.Module, device) -> torch.nn.Module:
@@ -449,7 +442,6 @@ def is_online_lora_patch(obj) -> bool:
 
 
 _lora_control_cls = None
-_lora_control_scan = None
 
 
 def _lora_control_mapping() -> dict:
@@ -460,8 +452,7 @@ def _lora_control_mapping() -> dict:
     try:
         from modules import script_callbacks
 
-        cbs = (getattr(script_callbacks, "callback_map", None) or {}).get("callbacks_cfg_denoiser") or ()
-        for cb in cbs:
+        for cb in (getattr(script_callbacks, "callback_map", None) or {}).get("callbacks_cfg_denoiser") or ():
             owner = getattr(getattr(cb, "callback", None), "__self__", None)
             if isinstance(owner, type) and owner.__name__ == "LoRAControl":
                 m = getattr(owner, "mapping", None)
@@ -499,19 +490,22 @@ def _eval_lora_schedule(schedule, t: float):
     return None
 
 
+def _iter_online_loras(patcher, names=None):
+    for k, ws in (getattr(patcher, "weight_wrapper_patches", None) or {}).items():
+        if not k.startswith("diffusion_model.") or not ws:
+            continue
+        for w in ws:
+            if is_online_lora_patch(w) and (names is None or getattr(w, "name", None) in names):
+                yield k, w
+
+
 def scheduled_lora_matches(patcher=None) -> dict:
     mapping = _lora_control_mapping()
     if not mapping:
         return {}
     if patcher is None:
         return dict(mapping)
-    names = {
-        getattr(w, "name", None)
-        for k, v in (getattr(patcher, "weight_wrapper_patches", None) or {}).items()
-        if k.startswith("diffusion_model.") and v
-        for w in v
-        if is_online_lora_patch(w)
-    }
+    names = {getattr(w, "name", None) for _, w in _iter_online_loras(patcher)}
     return {n: sched for n, sched in mapping.items() if n in names}
 
 
@@ -546,15 +540,12 @@ def scheduled_lora_handles(patcher) -> list:
     if not matches:
         return []
     handles, seen = [], set()
-    for k, ws in (getattr(patcher, "weight_wrapper_patches", None) or {}).items():
-        if not k.startswith("diffusion_model.") or not ws:
-            continue
-        for w in ws:
-            if is_online_lora_patch(w) and getattr(w, "name", None) in matches and w.patch:
-                entry = w.patch[0]
-                if isinstance(entry, (list, tuple)) and len(entry) >= 1 and id(entry) not in seen:
-                    seen.add(id(entry))
-                    handles.append(entry)
+    for _, w in _iter_online_loras(patcher, matches):
+        if w.patch:
+            entry = w.patch[0]
+            if isinstance(entry, (list, tuple)) and len(entry) >= 1 and id(entry) not in seen:
+                seen.add(id(entry))
+                handles.append(entry)
     return handles
 
 
@@ -564,21 +555,14 @@ def apply_scheduled_lora_step0(patcher, t: float = 0.0) -> bool:
         return False
     w0_by_name = {n: _eval_lora_schedule(sched, t) for n, sched in matches.items()}
     changed = False
-    for k, ws in (getattr(patcher, "weight_wrapper_patches", None) or {}).items():
-        if not k.startswith("diffusion_model.") or not ws:
-            continue
-        for w in ws:
-            name = getattr(w, "name", None)
-            if is_online_lora_patch(w) and name in w0_by_name and w0_by_name[name] is not None and w.patch:
-                entry = w.patch[0]
-                if isinstance(entry, list) and len(entry) >= 1 and entry[0] != w0_by_name[name]:
-                    entry[0] = w0_by_name[name]
-                    changed = True
+    for _, w in _iter_online_loras(patcher, w0_by_name):
+        w0 = w0_by_name[getattr(w, "name", None)]
+        if w0 is not None and w.patch:
+            entry = w.patch[0]
+            if isinstance(entry, list) and len(entry) >= 1 and entry[0] != w0:
+                entry[0] = w0
+                changed = True
     return changed
-
-
-def has_scheduled_lora(patcher=None) -> bool:
-    return bool(scheduled_lora_matches(patcher))
 
 
 def scheduled_lora_cost(patcher) -> tuple:
@@ -590,34 +574,28 @@ def scheduled_lora_cost(patcher) -> tuple:
     params = module_params(dm) if dm is not None else {}
     backup = getattr(patcher, "backup", None) or {}
     plen = len("diffusion_model.")
-    n_tensors = total_bytes = 0
-    for k, ws in (getattr(patcher, "weight_wrapper_patches", None) or {}).items():
-        if not k.startswith("diffusion_model.") or not ws:
+    seen_k = set()
+    total_bytes = 0
+    for k, _ in _iter_online_loras(patcher, matches):
+        if k in seen_k:
             continue
-        if not any(is_online_lora_patch(w) and getattr(w, "name", None) in matches for w in ws):
-            continue
-        bn = k[plen:]
+        seen_k.add(k)
         b_entry = backup.get(k)
-        src = getattr(b_entry, "weight", b_entry) if b_entry is not None else params.get(bn)
-        n_tensors += 1
+        src = getattr(b_entry, "weight", b_entry) if b_entry is not None else params.get(k[plen:])
         if src is not None:
-            shape = logical_shape(src)
-            n_el = 1
-            for d in shape:
-                n_el *= int(d)
             esize = int(src.element_size()) if type(src) in (torch.Tensor, torch.nn.Parameter) else 2
-            total_bytes += n_el * max(1, esize)
-    return n_tensors, total_bytes
+            total_bytes += math.prod(int(d) for d in logical_shape(src)) * max(1, esize)
+    return len(seen_k), total_bytes
 
 
 _FP8_E4M3 = getattr(torch, "float8_e4m3fn", None)
 _FP8_E5M2 = getattr(torch, "float8_e5m2", None)
 _E8M0 = getattr(torch, "float8_e8m0fnu", None)
-_PLAIN_FP8_DTYPES = tuple(dt for dt in (_FP8_E4M3, _FP8_E5M2) if dt is not None)
+_PLAIN_FP8_DTYPES = tuple(d for d in (_FP8_E4M3, _FP8_E5M2) if d is not None)
 
 
 def is_plain_fp8_tensor(t) -> bool:
-    return bool(_PLAIN_FP8_DTYPES) and type(t) is torch.Tensor and t.dtype in _PLAIN_FP8_DTYPES
+    return type(t) is torch.Tensor and t.dtype in _PLAIN_FP8_DTYPES
 
 
 def _is_bnb_4bit(t) -> bool:
@@ -821,24 +799,15 @@ def staged_views(tensors, offsets, gbuf) -> list:
     return [t if s is None else gbuf[s[0] : s[0] + s[1]].view(s[2]).view(s[3]) for t, s in zip(tensors, offsets)]
 
 
-_PIN_POOL_LOCK = None
+_PIN_POOL_LOCK = threading.Lock()
 _PIN_POOL = []
 _PIN_POOL_IDLE = 0
 _PIN_POOL_CAP = 160 << 20
 
 
-def _pin_lock():
-    global _PIN_POOL_LOCK
-    if _PIN_POOL_LOCK is None:
-        import threading
-
-        _PIN_POOL_LOCK = threading.Lock()
-    return _PIN_POOL_LOCK
-
-
-def _acquire_pins(pin_nb: int) -> list:
+def acquire_pins(pin_nb: int) -> list:
     global _PIN_POOL_IDLE
-    with _pin_lock():
+    with _PIN_POOL_LOCK:
         _PIN_POOL_IDLE = 0
         if len(_PIN_POOL) == 2 and _PIN_POOL[0].numel() >= pin_nb and _PIN_POOL[1].numel() >= pin_nb:
             slabs = list(_PIN_POOL)
@@ -849,11 +818,11 @@ def _acquire_pins(pin_nb: int) -> list:
     return [torch.empty(pin_nb, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
 
 
-def _release_pins(slabs):
+def release_pins(slabs):
     global _PIN_POOL_IDLE
     if not slabs or len(slabs) != 2 or any(s.numel() > _PIN_POOL_CAP for s in slabs):
         return
-    with _pin_lock():
+    with _PIN_POOL_LOCK:
         if not _PIN_POOL or slabs[0].numel() > _PIN_POOL[0].numel():
             _PIN_POOL[:] = slabs
             _PIN_POOL_IDLE = 0
@@ -861,7 +830,7 @@ def _release_pins(slabs):
 
 def trim_pin_pool(force: bool = False):
     global _PIN_POOL_IDLE
-    with _pin_lock():
+    with _PIN_POOL_LOCK:
         if not _PIN_POOL:
             _PIN_POOL_IDLE = 0
             return
@@ -872,14 +841,14 @@ def trim_pin_pool(force: bool = False):
 
 
 def pin_pool_bytes() -> int:
-    with _pin_lock():
+    with _PIN_POOL_LOCK:
         return int(sum(s.numel() * s.element_size() for s in _PIN_POOL))
 
 
 class WeightStager:
     """Reusable pinned-host + GPU staging buffers (single-stream or async double-buffered DMA)."""
 
-    def __init__(self, dev, gpu_size: int = 0, pin_size: int = 0, *, dual_gpu: bool = False):
+    def __init__(self, dev, gpu_size: int = 0, pin_size: int = 0, *, dual_gpu: bool = False, dma: bool = False):
         self.dev = torch.device(dev)
         self.dual = bool(dual_gpu)
         self.buf_nb = self.pin_nb = 0
@@ -887,7 +856,7 @@ class WeightStager:
         self.slot_used = [False, False]
         self.slot = 0
         self._keep_pinned = []
-        if self.dev.type != "cuda" or (gpu_size < (256 << 10) and pin_size < (1 << 20)):
+        if self.dev.type != "cuda" or (not dma and gpu_size < (256 << 10) and pin_size < (1 << 20)):
             return
         use_gpu = gpu_size >= (256 << 10)
         pin_nb = min(_PIN_POOL_CAP, max(0, pin_size))
@@ -897,7 +866,7 @@ class WeightStager:
                 if use_gpu:
                     self.gpu_bufs = [torch.empty(gpu_size, dtype=torch.uint8, device=self.dev) for _ in range(2 if self.dual else 1)]
                 if pin_nb > 0:
-                    acquired_pins = _acquire_pins(pin_nb)
+                    acquired_pins = acquire_pins(pin_nb)
                     self._pin_backing = acquired_pins
                     self.pins = [s[:pin_nb] for s in acquired_pins]
                 if self.dual or pin_nb > 0:
@@ -912,35 +881,42 @@ class WeightStager:
             self.buf_nb, self.pin_nb = (gpu_size if use_gpu else 0), pin_nb
         except RuntimeError:
             if acquired_pins is not None:
-                _release_pins(acquired_pins)
+                release_pins(acquired_pins)
             self.pins = self._pin_backing = self.gpu_bufs = self.copy_stream = self.compute_stream = self.ev_copy = self.ev_use = None
             self.buf_nb = self.pin_nb = 0
 
     def copy_to_gpu(self, raw: torch.Tensor):
         """Double-buffered pinned H2D DMA into a fresh GPU tensor; returns None if ineligible or on OOM."""
-        if self.pins is None or self.copy_stream is None or not self.dual or raw.is_cuda:
+        if self.copy_stream is None or not self.dual or raw.is_cuda:
             return None
         nb = raw.numel() * raw.element_size()
-        if nb < (1 << 20) or nb > self.pin_nb:
+        raw_c = raw if raw.is_contiguous() else raw.contiguous()
+        already_pinned = raw_c.is_pinned()
+        if nb < (1 << 20) or (not already_pinned and (self.pins is None or nb > self.pin_nb)):
             return None
-        raw_c = raw.contiguous()
-        slot = self.slot
         try:
             g = torch.empty(raw_c.shape, dtype=raw_c.dtype, device=self.dev)
         except (torch.cuda.OutOfMemoryError, RuntimeError):
             return None
-        self.slot = slot ^ 1
+        slot = self.slot
         self.ev_use[slot].record(self.compute_stream)
-        if self.slot_used[slot]:
-            self.ev_copy[slot].synchronize()
-        pv = self.pins[slot][:nb]
-        pv.copy_(raw_c.reshape(-1).view(torch.uint8))
+        if already_pinned:
+            self._keep_pinned.append(raw_c)
+            src_u8 = raw_c.reshape(-1).view(torch.uint8)
+        else:
+            self.slot = slot ^ 1
+            if self.slot_used[slot]:
+                self.ev_copy[slot].synchronize()
+            src_u8 = self.pins[slot][:nb]
+            src_u8.copy_(raw_c.reshape(-1).view(torch.uint8))
         with torch.cuda.stream(self.copy_stream):
             self.copy_stream.wait_event(self.ev_use[slot])
-            g.reshape(-1).view(torch.uint8).copy_(pv, non_blocking=True)
-            self.ev_copy[slot].record(self.copy_stream)
+            g.reshape(-1).view(torch.uint8).copy_(src_u8, non_blocking=True)
+            if not already_pinned:
+                self.ev_copy[slot].record(self.copy_stream)
             g.record_stream(self.copy_stream)
-        self.slot_used[slot] = True
+        if not already_pinned:
+            self.slot_used[slot] = True
         return g
 
     def stage(self, base, lora_items=None):
@@ -1037,7 +1013,7 @@ class WeightStager:
         self.pins = self._pin_backing = self.gpu_bufs = self.copy_stream = self.compute_stream = self.ev_copy = self.ev_use = None
         self.buf_nb = self.pin_nb = 0
         if synced and backing is not None:
-            _release_pins(backing)
+            release_pins(backing)
 
 
 def _fp8_scale_compatible(scale, shape) -> bool:
@@ -1154,15 +1130,13 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
                         or (scale.ndim == 1 and scale.shape[0] == orig[0])
                         or (scale.ndim == len(orig) and all(a == b or b == 1 for a, b in zip(orig, scale.shape)))
                     )
-                    if scale_matches_orig:
+                    attempts = (True, False) if scale_matches_orig else (False, True)
+                    for i, slice_first in enumerate(attempts):
                         try:
-                            return _dequant_fp8_tensor(q[slices], scale)
+                            return _dequant_fp8_tensor(q[slices], scale) if slice_first else _dequant_fp8_tensor(q, scale)[slices].contiguous()
                         except ValueError:
-                            return _dequant_fp8_tensor(q, scale)[slices].contiguous()
-                    try:
-                        return _dequant_fp8_tensor(q, scale)[slices].contiguous()
-                    except ValueError:
-                        return _dequant_fp8_tensor(q[slices], scale)
+                            if i:
+                                raise
                 return _dequant_fp8_tensor(q, scale)
         # Ensure all extra layout parameter tensors live on the same device as _qdata before dequantizing.
         if isinstance(qdata, torch.Tensor) and params is not None:
@@ -1263,12 +1237,12 @@ def layer_quant_format(weight, module=None) -> tuple:
         return f"other:{layout_s}", layout_s
     raw = weight.data if isinstance(weight, torch.nn.Parameter) else weight
     if isinstance(raw, torch.Tensor):
-        if _FP8_E4M3 is not None and raw.dtype == _FP8_E4M3:
+        if raw.dtype == _FP8_E4M3:
             if _is_custom_fp8(module):
                 return "other:fp8_custom", "FP8"
             sw = getattr(module, "scale_weight", None) if module is not None else None
             return ("fp8", "FP8") if _fp8_scale_compatible(sw, raw.shape) else _fp8_incompat_format(sw)
-        if _FP8_E5M2 is not None and raw.dtype == _FP8_E5M2:
+        if raw.dtype == _FP8_E5M2:
             return "fp8_e5m2", "FP8 E5M2"
     return None, None
 
@@ -1281,15 +1255,20 @@ def _passthrough_per_channel(qdata: torch.Tensor, scale, kind: str, scale_dtype:
     if not isinstance(scale, torch.Tensor):
         return None
     if scale.numel() == 1:
-        s_f = scale.to(device=dev, dtype=torch.float32).reshape(1).expand(rows)
+        shape_ok = 1
     elif tuple(scale.shape) in ((rows,), (rows, 1)):
-        s_f = scale.to(device=dev, dtype=torch.float32).reshape(rows)
+        shape_ok = rows
     else:
         return None
     if scale_dtype == torch.float16:
-        nonzero_fin = torch.isfinite(s_f) & (s_f != 0)
-        if bool((nonzero_fin & ((s_f.abs() < 1e-4) | (s_f.abs() > 65504.0))).any()):
+        # Check FP16 representability on CPU before moving to GPU when scale is CPU-resident to avoid per-layer sync stalls.
+        chk = scale.detach().float()
+        nonzero_fin = torch.isfinite(chk) & (chk != 0)
+        if bool((nonzero_fin & ((chk.abs() < 1e-4) | (chk.abs() > 65504.0))).any()):
             return None
+    s_f = scale.to(device=dev, dtype=torch.float32).reshape(shape_ok)
+    if shape_ok == 1:
+        s_f = s_f.expand(rows)
     safe_s, bad, neg = sanitize_float_scale(s_f, scale_dtype)
     if kind == "fp8":
         q_u8 = qdata.contiguous().view(torch.uint8)
@@ -1327,7 +1306,7 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
             return None
         layout_s = _layout_name(layout)
         if kind == quant.FP4 and layout_s == "TensorCoreNVFP4Layout":
-            if _FP8_E4M3 is None or cols % quant.FP4_BLOCK_SIZE != 0 or qdata.dtype != torch.uint8 or qdata.shape[1] < cols // 2:
+            if cols % quant.FP4_BLOCK_SIZE != 0 or qdata.dtype != torch.uint8 or qdata.shape[1] < cols // 2:
                 return None
             block_scale, gscale = getattr(params, "block_scale", None), getattr(params, "scale", None)
             if not isinstance(block_scale, torch.Tensor) or not isinstance(gscale, torch.Tensor) or gscale.numel() != 1:
@@ -1343,7 +1322,7 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
                 quant.swap_fp4_nibbles(qdata[:rows, : cols // 2]), w_sf, rows, cols, gscale, gscale_dtype=gscale_dtype
             )
         if kind == quant.MXFP8 and layout_s == "TensorCoreMXFP8Layout":
-            if _FP8_E4M3 is None or cols % quant.MXFP8_BLOCK_SIZE != 0 or qdata.dtype != _FP8_E4M3 or qdata.shape[1] < cols:
+            if cols % quant.MXFP8_BLOCK_SIZE != 0 or qdata.dtype != _FP8_E4M3 or qdata.shape[1] < cols:
                 return None
             block_scale = getattr(params, "scale", None)
             allowed_sdt = (_E8M0, torch.uint8) if _E8M0 is not None else (torch.uint8,)
@@ -1352,7 +1331,7 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
             w_sf = quant.unswizzle_nvfp4_scales(block_scale.to(device=qdata.device).contiguous().view(torch.uint8), rows, cols // quant.MXFP8_BLOCK_SIZE)
             return None if w_sf is None else quant.sanitize_mxfp8_block_scales(qdata[:rows, :cols], w_sf, rows, cols)
         if kind == quant.FP8 and layout_s in ("TensorCoreFP8E4M3Layout", "TensorCoreFP8Layout"):
-            if _FP8_E4M3 is None or qdata.dtype != _FP8_E4M3 or qdata.shape[1] < cols:
+            if qdata.dtype != _FP8_E4M3 or qdata.shape[1] < cols:
                 return None
             return _passthrough_per_channel(qdata[:rows, :cols], getattr(params, "scale", None), quant.FP8, scale_dtype)
         if kind == quant.INT8 and layout_s == "TensorWiseINT8Layout" and not getattr(params, "convrot", False):
@@ -1362,7 +1341,7 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
         return None
 
     raw = gpu_base.data if isinstance(gpu_base, torch.nn.Parameter) else gpu_base
-    if kind == quant.FP8 and _FP8_E4M3 is not None and isinstance(raw, torch.Tensor) and raw.dtype == _FP8_E4M3 and raw.ndim == 2:
+    if kind == quant.FP8 and isinstance(raw, torch.Tensor) and raw.dtype == _FP8_E4M3 and raw.ndim == 2:
         if _is_custom_fp8(module):
             return None
         return _passthrough_per_channel(raw, getattr(module, "scale_weight", None) if module is not None else None, quant.FP8, scale_dtype)

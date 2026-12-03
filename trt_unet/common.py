@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import sys
+import threading
 
 import torch
 
@@ -89,6 +90,30 @@ def device() -> torch.device:
     return compat.device(mm())
 
 
+def device_index(dev=None) -> int:
+    if isinstance(dev, str):
+        dev = torch.device(dev)
+    if isinstance(dev, torch.device) and dev.index is not None:
+        return dev.index
+    if isinstance(dev, int) and not isinstance(dev, bool):
+        return dev
+    try:
+        return torch.cuda.current_device()
+    except Exception:
+        return 0
+
+
+def same_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return a is b or (a.device == b.device and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr())
+
+
+def same_tensor(a: torch.Tensor, b: torch.Tensor, ref_ver) -> bool:
+    if ref_ver is None or a.device != b.device or a.dtype != b.dtype or a.shape != b.shape or a.stride() != b.stride() or a.data_ptr() != b.data_ptr():
+        return False
+    ver = tensor_version(a)
+    return ver is not None and ver == ref_ver
+
+
 def on_device(dev=None):
     # Binds the calling thread's CUDA context for libraries (TensorRT, cudart) that read the active thread device.
     dev = torch.device(dev) if dev is not None else device()
@@ -116,9 +141,48 @@ def tensor_version(t):
         return None
 
 
+_gpu_sm_cache = {}
+_gpu_vram_cache = {}
+
+
+def gpu_sm(dev=None) -> tuple:
+    try:
+        d = dev if dev is not None else device()
+        idx = device_index(d)
+        cached = _gpu_sm_cache.get(idx)
+        if cached is not None:
+            return cached
+        major, minor = torch.cuda.get_device_capability(d)
+        sm = (int(major), int(minor))
+        _gpu_sm_cache[idx] = sm
+        return sm
+    except Exception:
+        return (8, 0)
+
+
+def gpu_vram(dev=None) -> int:
+    try:
+        d = dev if dev is not None else device()
+        idx = device_index(d)
+        cached = _gpu_vram_cache.get(idx)
+        if cached is not None:
+            return cached
+        total = int(torch.cuda.get_device_properties(d).total_memory)
+        if total > 0:
+            _gpu_vram_cache[idx] = total
+        return total
+    except Exception:
+        return 0
+
+
 def gpu_tag() -> str:
-    major, minor = torch.cuda.get_device_capability(device())
-    return f"sm{major}{minor}"
+    d = device()
+    idx = device_index(d)
+    cached = _gpu_sm_cache.get(idx)
+    if cached is None:
+        major, minor = torch.cuda.get_device_capability(d)
+        cached = _gpu_sm_cache[idx] = (int(major), int(minor))
+    return f"sm{cached[0]}{cached[1]}"
 
 
 MIN_TRT = 11
@@ -156,9 +220,46 @@ def write_json(path: str, data, indent=1):
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(path + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=indent)
-    os.replace(path + ".tmp", path)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=indent)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
+class ManagedModel:
+    # Shared ModelPatcher stubs for reForge/Neo's LoadedModel manager (inherited by TrtModel and VaeModel).
+    parent = None
+    evicted_last = True
+
+    def loaded_size(self):
+        return self.model_size() if self.loaded else 0
+
+    def current_loaded_device(self):
+        return self.load_device if self.loaded else self.offload_device
+
+    @property
+    def current_device(self):
+        return self.current_loaded_device()
+
+    def model_patches_to(self, *args):
+        pass
+
+    def model_patches_models(self):
+        return []
+
+    def lowvram_patch_counter(self):
+        return 0
+
+    def is_clone(self, other):
+        return other is self
+
+    def partially_unload(self, device, memory_to_free=0):
+        return 0
 
 
 def is_int(v, lo=None) -> bool:
@@ -334,7 +435,7 @@ def _ram() -> str:
         left = refits.resident()
         still = f", {gib(left)} of it still there" if left < nbytes else ""
         parts.append(f"{count} engine{'s' if count > 1 else ''} kept ({gib(nbytes)}{still}), counted as free")
-    pinned = strips.host_memory()
+    pinned = strips.pinned_bytes()
     if pinned:
         parts.append(f"{gib(pinned)} for VAE strips")
     if sys.platform.startswith("linux"):

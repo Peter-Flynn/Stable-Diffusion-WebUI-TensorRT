@@ -4,6 +4,9 @@ from trt_unet import runtime, ui
 from trt_unet.common import logger
 
 
+_INSTALLED = False
+
+
 class TensorRT(scripts.Script):
     def title(self):
         return "TensorRT"
@@ -12,18 +15,22 @@ class TensorRT(scripts.Script):
         return scripts.AlwaysVisible
 
     def process(self, p, *args):
-        runtime.new_generation(p)
+        if _INSTALLED:
+            runtime.new_generation(p)
 
     def before_process_batch(self, p, *args, **kwargs):
-        runtime.new_batch()
+        if _INSTALLED:
+            runtime.new_batch()
 
 
 try:
     runtime.install_hooks()
 except Exception as e:
     logger.error(f"This extension needs reForge or Forge Neo: {e}")
-script_callbacks.on_list_unets(runtime.list_unets)
-script_callbacks.on_ui_tabs(ui.on_ui_tabs)
-script_callbacks.on_ui_settings(ui.on_ui_settings)
-script_callbacks.on_before_ui(ui.add_xyz_axes)
-script_callbacks.on_app_started(ui.on_app_started)
+else:
+    _INSTALLED = True
+    script_callbacks.on_list_unets(runtime.list_unets)
+    script_callbacks.on_ui_tabs(ui.on_ui_tabs)
+    script_callbacks.on_ui_settings(ui.on_ui_settings)
+    script_callbacks.on_before_ui(ui.add_xyz_axes)
+    script_callbacks.on_app_started(ui.on_app_started)

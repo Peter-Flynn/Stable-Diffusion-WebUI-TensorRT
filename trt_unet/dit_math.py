@@ -1,10 +1,11 @@
 # Stateless DiT Speed Hacks math: spectral filtering, predictor transforms, Hermite/FreqCa/VDE forecasters, and policy.
+import functools
 import math
 
 import torch
 
 DEFAULT_METHOD = "auto"  # "auto" | "vde" | "freqca"
-HISTORY_LEN = 5
+HISTORY_LEN = 3  # Order-2 Hermite only reads the last 3 points (us[-1], us[-2], us[-3])
 MIN_STEPS = 10
 # Canonical scaled physicist Hermite point: 2*sigma^2 == 1 (exact linear reproduction, zero 2nd-diff noise at s == 1).
 HERMITE_SIGMA = 1.0 / math.sqrt(2.0)
@@ -13,50 +14,29 @@ KALMAN_Q = 0.05
 KALMAN_R = 0.05
 MAX_CONSECUTIVE_CAP = 6
 
-_RADIAL_CACHE = {}
-_LF_MASK_CACHE = {}
-_PARSEVAL_CACHE = {}
 
-
+@functools.lru_cache(maxsize=32)
 def _radial_freq_grid(h: int, w: int, device) -> torch.Tensor:
-    key = (h, w, str(device))
-    grid = _RADIAL_CACHE.get(key)
-    if grid is None:
-        if len(_RADIAL_CACHE) >= 32:
-            _RADIAL_CACHE.clear()
-        fy = torch.fft.fftfreq(h, device=device, dtype=torch.float32) * 2.0
-        fx = torch.fft.rfftfreq(w, device=device, dtype=torch.float32) * 2.0
-        grid = torch.sqrt(fy[:, None] ** 2 + fx[None, :] ** 2).detach()
-        _RADIAL_CACHE[key] = grid
-    return grid
+    fy = torch.fft.fftfreq(h, device=device, dtype=torch.float32) * 2.0
+    fx = torch.fft.rfftfreq(w, device=device, dtype=torch.float32) * 2.0
+    return torch.sqrt(fy[:, None] ** 2 + fx[None, :] ** 2).detach()
 
 
+@functools.lru_cache(maxsize=32)
 def _lf_mask(h: int, w: int, cutoff: float, device) -> torch.Tensor:
-    key = (h, w, float(cutoff), str(device))
-    mask = _LF_MASK_CACHE.get(key)
-    if mask is None:
-        if len(_LF_MASK_CACHE) >= 32:
-            _LF_MASK_CACHE.clear()
-        r = _radial_freq_grid(h, w, device)
-        lo, hi = cutoff * 0.8, cutoff * 1.2
-        t = ((r - lo) / max(1e-6, hi - lo)).clamp(0.0, 1.0)
-        mask = (0.5 * (1.0 + torch.cos(math.pi * t))).detach()
-        _LF_MASK_CACHE[key] = mask
-    return mask
+    r = _radial_freq_grid(h, w, device)
+    lo, hi = cutoff * 0.8, cutoff * 1.2
+    t = ((r - lo) / max(1e-6, hi - lo)).clamp(0.0, 1.0)
+    return (0.5 * (1.0 + torch.cos(math.pi * t))).detach()
 
 
+@functools.lru_cache(maxsize=32)
 def _parseval_weights(w: int, device) -> torch.Tensor:
-    key = (w, str(device))
-    weights = _PARSEVAL_CACHE.get(key)
-    if weights is None:
-        if len(_PARSEVAL_CACHE) >= 32:
-            _PARSEVAL_CACHE.clear()
-        rw = w // 2 + 1
-        weights = torch.full((rw,), 2.0, device=device, dtype=torch.float32)
-        weights[0] = 1.0
-        if w % 2 == 0 and rw > 1:
-            weights[-1] = 1.0
-        _PARSEVAL_CACHE[key] = weights
+    rw = w // 2 + 1
+    weights = torch.full((rw,), 2.0, device=device, dtype=torch.float32)
+    weights[0] = 1.0
+    if w % 2 == 0 and rw > 1:
+        weights[-1] = 1.0
     return weights
 
 
@@ -82,23 +62,11 @@ def wiener_spec_norm(spec: torch.Tensor, w_dim) -> torch.Tensor:
     if w_dim is None:
         return spec.norm()
     pw = _parseval_weights(w_dim, spec.device)
-    return ((spec.real.square() + spec.imag.square()) * pw).sum().sqrt()
+    return spec.real.square().add_(spec.imag.square()).mul_(pw).sum().sqrt()
 
 
 def wiener_spec_dist(a: torch.Tensor, b: torch.Tensor, w_dim) -> torch.Tensor:
-    if w_dim is None:
-        return torch.dist(a, b)
-    d = a - b
-    pw = _parseval_weights(w_dim, d.device)
-    return ((d.real.square() + d.imag.square()) * pw).sum().sqrt()
-
-
-def wiener_filter_latent(x: torch.Tensor, sigma: float) -> torch.Tensor:
-    """SeaCache 2D FFT Wiener filter isolating semantic drift from Gaussian noise."""
-    spec, w_dim = wiener_rfft_latent(x, sigma)
-    if w_dim is None:
-        return spec
-    return torch.fft.irfft2(spec, s=(x.shape[-2], w_dim))
+    return wiener_spec_norm(a - b, w_dim)
 
 
 def _broadcast_sigma(sigma, ref: torch.Tensor) -> torch.Tensor:
@@ -138,11 +106,11 @@ def vde_decompose(x: torch.Tensor, v: torch.Tensor) -> tuple:
     """Orthogonal velocity decomposition v = alpha * x + beta * ||x|| * u_dir (VDE)."""
     xf, vf = x.float(), v.float()
     dims = tuple(range(1, xf.ndim))
-    x_sq = (xf * xf).sum(dim=dims, keepdim=True).clamp_min(1e-12)
-    alpha = (vf * xf).sum(dim=dims, keepdim=True) / x_sq
+    x_norm = torch.linalg.vector_norm(xf, dim=dims, keepdim=True).clamp_min(1e-6)
+    alpha = (vf * xf).sum(dim=dims, keepdim=True) / (x_norm * x_norm)
     orth = vf - alpha * xf
-    orth_norm = (orth * orth).sum(dim=dims, keepdim=True).sqrt().clamp_min(1e-8)
-    return alpha, orth_norm / x_sq.sqrt(), orth / orth_norm
+    orth_norm = torch.linalg.vector_norm(orth, dim=dims, keepdim=True).clamp_min(1e-8)
+    return alpha, orth_norm / x_norm, orth / orth_norm
 
 
 def vde_predict(vde_us: list, vde_alphas: list, vde_betas: list, vde_dir: torch.Tensor, x_now: torch.Tensor, u_now: float) -> torch.Tensor:
@@ -153,7 +121,7 @@ def vde_predict(vde_us: list, vde_alphas: list, vde_betas: list, vde_dir: torch.
     a_hat = a_last + s * (a_last - vde_alphas[-2])
     b_hat = (b_last + s * (b_last - vde_betas[-2])).clamp_min(0.0).minimum((b_last * 2.5).clamp_min(1e-4))
     xf = x_now.float()
-    x_norm = (xf * xf).sum(dim=tuple(range(1, xf.ndim)), keepdim=True).sqrt()
+    x_norm = torch.linalg.vector_norm(xf, dim=tuple(range(1, xf.ndim)), keepdim=True)
     return a_hat * xf + b_hat * x_norm * vde_dir
 
 
