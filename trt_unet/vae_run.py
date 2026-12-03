@@ -276,11 +276,11 @@ class VaeModel(common.ManagedModel):
         return free
 
     def free_all(self):
-        from . import runtime
+        from . import trt_model
 
         self.decoder.drop(self.using)
         self.encoder.drop(self.using)
-        with runtime._evictable():
+        with trt_model.evictable():
             common.inference_mode(common.mm().free_memory)(sys.maxsize // 2, self.load_device, keep_loaded=self._keep())
         common.trim()
 
@@ -623,9 +623,9 @@ def _find_strips(vae, record: Record, encoding: bool, c: int, h: int, w: int):
 
 
 def _note_vae(encoding: bool, mode: str, *, precision: str = None, evicted_unet: bool = False, seconds: float = None, reason: str = None, size: str = None):
-    from . import runtime
+    from . import diagnostics
 
-    runtime.record_vae_event("encode" if encoding else "decode", mode, precision=precision, evicted_unet=evicted_unet, seconds=seconds, reason=reason, size=size)
+    diagnostics.record_vae_event("encode" if encoding else "decode", mode, precision=precision, evicted_unet=evicted_unet, seconds=seconds, reason=reason, size=size)
 
 
 def _start(vae, record: Record, encoding: bool, size: tuple, whole: bool, found, data):
