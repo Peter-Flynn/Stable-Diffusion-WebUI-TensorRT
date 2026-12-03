@@ -19,7 +19,7 @@ from .profiles import Profile
 PER_PROFILE, MERGED = "per_profile", "merged"
 SHALLOW = ".shallow.plan"
 MODES = (PER_PROFILE, MERGED)
-GRAPH_VERSION = 4  # 3: FP32 GroupNorm; 4: horizontal Linear fusion (Q/K/V and sibling projections)
+GRAPH_VERSION = 5  # 3: FP32 GroupNorm; 4: horizontal Linear fusion; 5: single-engine ControlNet/T2I-Adapter residual inputs
 DIT_GRAPH_VERSION = 4  # 2: FP32-fused Q/K RMSNorm->RoPE; 3: sibling fusion; 4: single-engine DiT Edit Mode
 _ARCH_GRAPH_VERSIONS = {"anima": 5}  # 5: Anima flat_tokens Edit Mode
 
@@ -333,6 +333,10 @@ def _valid_shapes(shapes, arch: Arch = None, *, graph_version=None) -> bool:
             if legacy_flat and opt_name in ("rope_img", "rope"):
                 opt_dims = (5, 6)
             checks.append((opt_name, opt_dims))
+    if arch is None or not arch.is_dit:
+        for opt_name in shapes:
+            if isinstance(opt_name, str) and opt_name.startswith("ctrl_"):
+                checks.append((opt_name, 4))
     for name, dims in checks:
         bounds = shapes.get(name)
         if not isinstance(bounds, list) or len(bounds) != 3:

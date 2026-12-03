@@ -82,8 +82,8 @@ class Profile:
         )
         return f"{size}, batch {span(self.batch)}, {span(self.tokens)} tokens{' (fixed size)' if self.fixed_size else ''}"
 
-    def engine_shapes(self, arch, module=None) -> dict:
-        from . import dit_specs
+    def engine_shapes(self, arch, module=None, ctrl_slots=None) -> dict:
+        from . import dit_specs, speed
 
         # Cond+uncond make 2 rows per image (min stays 1 for CFG-1 samplers); LLM/joint-attn DiTs default opt=opt
         # because cond/uncond often have distinct lengths or CFG=1, while max=2*hi covers batched CFG.
@@ -105,6 +105,16 @@ class Profile:
         if not is_dit:
             if arch.adm_channels:
                 shapes["y"] = [[b, arch.adm_channels] for b in batch]
+            slots = ctrl_slots if ctrl_slots is not None else speed.control_slots_from_unet(module)
+            if slots:
+                lh = tuple(v // down for v in self.height)
+                lw = tuple(v // down for v in self.width)
+                for slot in slots:
+                    ch, sc = int(slot["channels"]), max(1, int(slot["scale"]))
+                    shapes[slot["name"]] = [
+                        [b, ch, max(1, math.ceil(h_i / sc)), max(1, math.ceil(w_i / sc))]
+                        for b, h_i, w_i in zip(batch, lh, lw)
+                    ]
             return shapes
         if spec is None:
             raise ValueError(f"Unsupported architecture kind {kind!r}")

@@ -256,7 +256,9 @@ def obtainable(device, keep=(), engines: bool = True, trim: bool = True, at_leas
     held = sum(
         lm.model_loaded_memory()
         for lm in m.current_loaded_models
-        if lm.device == device and lm.model is not None and not any(lm.model is k for k in keep)
+        if lm.device == device
+        and lm.model is not None
+        and not any(lm.model is k or (callable(getattr(k, "is_clone", None)) and k.is_clone(lm.model)) for k in keep)
         and (engines or not getattr(lm.model, "evicted_last", False))
     )
     want = None if at_least is None else max(0, at_least - held)

@@ -463,21 +463,101 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
     logger.info(f"Exporting the {arch.name} UNet to ONNX{prec_note}.")
     shallow = True
     unet_model = shallow_model = None
+    ctrl_slots = []
+    full_names = list(names)
     with _traceable_attention(), fast_weightless_export(), quiet_warnings():
         try:
-            deep = speed.full_forward(unet, *inputs)[1]
+            deep, ctrl_slots = speed.probe_control_slots(unet, *inputs)
             scale = inputs[0].shape[2] // deep.shape[2]
             axes["deep"] = {0: "batch", 2: "height", 3: "width"} if scale == 1 else {0: "batch", 2: "deep_height", 3: "deep_width"}
             info = {"channels": int(deep.shape[1]), "scale": int(scale), "branch": speed.BRANCH, "latent_channels": int(unet.out_channels)}
-            unet.forward = types.MethodType(speed.full_forward, unet)  # on the UNet itself so the weights keep their names
-            unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent", "deep"], dynamic_axes=axes, **ONNX_KWARGS)
         except Exception as e:
             logger.warning(f"Couldn't export the UNet for Speed Hacks, so these engines are built without them: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-            shallow, deep, info = False, None, None
+            shallow, deep, info, ctrl_slots = False, None, None, []
+            axes.pop("deep", None)
+
+        ctrl_inputs = []
+        full_axes = dict(axes)
+        if ctrl_slots:
+            base_h, base_w = int(inputs[0].shape[2]), int(inputs[0].shape[3])
+            for slot in ctrl_slots:
+                cname = slot["name"]
+                sc = max(1, int(slot["scale"]))
+                ch = int(slot["channels"])
+                ctrl_inputs.append(torch.randn(2, ch, max(1, math.ceil(base_h / sc)), max(1, math.ceil(base_w / sc)), dtype=act_dtype, device=device))
+                full_axes[cname] = (
+                    {0: "batch", 2: "height", 3: "width"}
+                    if sc == 1
+                    else {0: "batch", 2: f"ctrl_h_{sc}", 3: f"ctrl_w_{sc}"}
+                )
+            full_names = names + [s["name"] for s in ctrl_slots]
+
+        def _make_full_forward(with_deep: bool):
+            has_y = bool(arch.adm_channels)
+            slots_tuple = tuple((s["kind"], int(s["index"])) for s in ctrl_slots)
+
+            def _fwd(self, x, timesteps, context, *rest):
+                if has_y:
+                    y, ctrl_args = rest[0], rest[1:]
+                else:
+                    y, ctrl_args = None, rest
+                c_in = c_out = None
+                c_mid = None
+                if ctrl_args:
+                    c_in, c_out = {}, {}
+                    for (kind, idx), tensor in zip(slots_tuple, ctrl_args):
+                        if kind == "input":
+                            c_in[idx] = tensor
+                        elif kind == "middle":
+                            c_mid = tensor
+                        elif kind == "output":
+                            c_out[idx] = tensor
+                out, d = speed.full_forward(self, x, timesteps, context, y, ctrl_in=c_in, ctrl_mid=c_mid, ctrl_out=c_out)
+                return (out, d) if with_deep else out
+
+            return _fwd
+
+        if not shallow and not ctrl_slots:
             with contextlib.suppress(AttributeError):
                 del unet.forward
-            axes.pop("deep", None)
             unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
+        else:
+            try:
+                if shallow:
+                    unet.forward = types.MethodType(_make_full_forward(True), unet)  # on the UNet itself so the weights keep their names
+                    unet_model = _export_onnx_mem(
+                        unet, (*inputs, *ctrl_inputs), input_names=full_names, output_names=["latent", "deep"], dynamic_axes=full_axes, **ONNX_KWARGS
+                    )
+                else:
+                    unet.forward = types.MethodType(_make_full_forward(False), unet)
+                    unet_model = _export_onnx_mem(
+                        unet, (*inputs, *ctrl_inputs), input_names=full_names, output_names=["latent"], dynamic_axes=full_axes, **ONNX_KWARGS
+                    )
+            except Exception as e:
+                if shallow:
+                    logger.warning(f"Couldn't export the UNet for Speed Hacks, so these engines are built without them: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                    shallow, deep, info = False, None, None
+                    axes.pop("deep", None)
+                    full_axes.pop("deep", None)
+                    with contextlib.suppress(AttributeError):
+                        del unet.forward
+                    try:
+                        unet.forward = types.MethodType(_make_full_forward(False), unet)
+                        unet_model = _export_onnx_mem(
+                            unet, (*inputs, *ctrl_inputs), input_names=full_names, output_names=["latent"], dynamic_axes=full_axes, **ONNX_KWARGS
+                        )
+                    except Exception as e2:
+                        logger.warning(f"Couldn't export ControlNet residual inputs for this UNet, falling back to plain export: {e2}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                        ctrl_slots, ctrl_inputs, full_names = [], [], list(names)
+                        with contextlib.suppress(AttributeError):
+                            del unet.forward
+                        unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
+                else:
+                    logger.warning(f"Couldn't export ControlNet residual inputs for this UNet, falling back to plain export: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                    ctrl_slots, ctrl_inputs, full_names = [], [], list(names)
+                    with contextlib.suppress(AttributeError):
+                        del unet.forward
+                    unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
         try:
             if shallow:
                 unet.forward = types.MethodType(_as_shallow, unet)
@@ -492,17 +572,18 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, dtype=torch.float
             with contextlib.suppress(AttributeError):
                 del unet.forward
     exported = _finish_export(unet)
-    del unet, inputs, deep
+    del unet, inputs, deep, ctrl_inputs
     _release_export_memory()
     loaded = _loaded_shapes(patcher)
     wb_unet = []
     result = {
         "unet": _weightless_graph(
-            paths["unet"], names, (exported, loaded),
+            paths["unet"], full_names, (exported, loaded),
             quantize_precision=q_prec, act_dtype=act_dtype, weight_bytes_out=wb_unet, arch=arch, model=unet_model, fuse_linears=True,
         ),
         "shallow": None,
         "deep": info,
+        "ctrl_slots": ctrl_slots,
         "weight_bytes": wb_unet[0] if wb_unet else None,
         "precision": prec,
     }
@@ -1000,7 +1081,7 @@ def build(
                     share = 1 - SHALLOW_SHARE if graphs["shallow"] is not None else 1
                     step = lambda f, t, n=n, title=title, share=share: progress((n + share * f) / total, f"{title}: {t}")
                     shallow_step = lambda f, t, n=n, title=title: progress((n + 1 - SHALLOW_SHARE + SHALLOW_SHARE * f) / total, f"{title}, Speed Hacks part: {t}")
-                unet_shapes = [p.engine_shapes(arch, module) for _, p in group]
+                unet_shapes = [p.engine_shapes(arch, module, ctrl_slots=graphs.get("ctrl_slots")) for _, p in group]
                 unet_opt = optimization_level
                 if unet_opt is None and not arch.is_dit and not os.environ.get("TRT_EXTENSION_OPT_LEVEL", "").strip():
                     unet_opt = 2
@@ -1079,6 +1160,8 @@ def build(
                 })
                 if arch.supports_precision and prec:
                     meta["precision"] = prec
+                if not arch.is_dit and graphs.get("ctrl_slots"):
+                    meta["ctrl_slots"] = graphs["ctrl_slots"]
                 if hacks:
                     meta["speed_hacks"] = hacks
                 elif expect_shallow:

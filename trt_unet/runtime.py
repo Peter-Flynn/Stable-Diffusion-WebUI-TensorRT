@@ -85,7 +85,7 @@ def _padded_hw(arch, h: int, w: int) -> tuple:
     return h, w
 
 
-def _took_key(model, x, unet_batch: int = None) -> tuple:
+def _took_key(model, x, unet_batch: int = None, *, has_control: bool = False) -> tuple:
     arch = model.record.arch
     shape = x.shape if hasattr(x, "shape") else x
     b, _, h, w = arch.spatial(shape)
@@ -99,6 +99,8 @@ def _took_key(model, x, unet_batch: int = None) -> tuple:
             for r in refs
         )
         return (batch, h, w, area)
+    if has_control and not arch.is_dit:
+        return (batch, h, w, "ctrl")
     return (batch, h, w)
 
 
@@ -108,9 +110,11 @@ def _call_bytes_for(arch, patcher, batch: int, h: int, w: int, precision=None) -
 
 
 def _call_vram(model, patcher, x, unet_batch: int = None, *, with_took: bool = True) -> int:
-    key = _took_key(model, x, unet_batch=unet_batch)
-    cb = _call_bytes_for(model.record.arch, patcher, *key[:3], model.record.precision)
-    if len(key) > 3 and key[1] * key[2] > 0:
+    arch = model.record.arch
+    has_ctrl = not arch.is_dit and getattr(patcher, "controlnet_linked_list", None) is not None
+    key = _took_key(model, x, unet_batch=unet_batch, has_control=has_ctrl)
+    cb = _call_bytes_for(arch, patcher, *key[:3], model.record.precision)
+    if len(key) > 3 and isinstance(key[3], int) and key[1] * key[2] > 0:
         cb = int(cb * (key[1] * key[2] + key[3]) / (key[1] * key[2]))
     return max(cb, model.took.get(key, 0)) if with_took else cb
 
@@ -1088,9 +1092,82 @@ def _moss_ref_kv_bytes(arch, module, refs, dtype=torch.bfloat16) -> int:
     return b_ref * n_layers * 2 * n_ref * hidden_dim * dtype.itemsize
 
 
+def _controlnet_slots(records) -> tuple:
+    if not records:
+        return ()
+    ref = None
+    for r in records:
+        raw = (getattr(r, "meta", None) or {}).get("ctrl_slots")
+        if not isinstance(raw, list) or not raw:
+            return ()
+        parsed = []
+        for s in raw:
+            if not isinstance(s, dict):
+                return ()
+            name, kind = s.get("name"), s.get("kind")
+            idx, ch, sc = s.get("index"), s.get("channels"), s.get("scale")
+            if (
+                not isinstance(name, str)
+                or not name.startswith("ctrl_")
+                or kind not in ("input", "middle", "output")
+                or not common.is_int(idx, 0)
+                or not common.is_int(ch, 1)
+                or not common.is_int(sc, 1)
+            ):
+                return ()
+            parsed.append((name, kind, int(idx), int(ch), int(sc)))
+        t = tuple(parsed)
+        if ref is None:
+            ref = t
+        elif t != ref:
+            return ()
+        for ps in r.profile_shapes:
+            if any(name not in ps for name, _, _, _, _ in t):
+                return ()
+    return ref or ()
+
+
+def _controlnet_models(patcher) -> list:
+    cnet = getattr(patcher, "controlnet_linked_list", None)
+    if cnet is None or not callable(getattr(cnet, "get_models", None)):
+        return []
+    try:
+        return [m for m in (cnet.get_models() or ()) if m is not None]
+    except Exception:
+        return []
+
+
+def _controlnet_infer_bytes(patcher) -> int:
+    cnet = getattr(patcher, "controlnet_linked_list", None)
+    if cnet is None or not callable(getattr(cnet, "inference_memory_requirements", None)):
+        return 0
+    try:
+        return max(0, int(cnet.inference_memory_requirements(patcher.model_dtype())))
+    except Exception:
+        return 0
+
+
+def _has_control_lora(patcher) -> bool:
+    c = getattr(patcher, "controlnet_linked_list", None)
+    seen = set()
+    while c is not None and id(c) not in seen:
+        seen.add(id(c))
+        if type(c).__name__ == "ControlLora":
+            return True
+        c = getattr(c, "previous_controlnet", None)
+    return False
+
+
 def _unsupported(patcher, arch=None, records=(), *, x=None) -> str:
     if getattr(patcher, "controlnet_linked_list", None) is not None:
-        return "ControlNet"
+        if arch is not None and arch.is_dit:
+            return "ControlNet"
+        if _has_control_lora(patcher):
+            return "Control-LoRA"
+        if not _controlnet_slots(records):
+            if records:
+                return "ControlNet with older engines (build them again in the TensorRT tab to enable it)"
+            return "ControlNet"
     extra_cc = getattr(patcher, "extra_concat_condition", None)
     if extra_cc is not None:
         kmodel_mc = compat.model_config(patcher)
@@ -1273,8 +1350,11 @@ def _load_torch_unet(patcher, shape):
             )
         except Exception:
             pass
+    cnet_models = _controlnet_models(patcher)
+    if cnet_models:
+        required += _controlnet_infer_bytes(patcher)
     with _evictable():
-        common.mm().load_models_gpu([patcher], memory_required=required)
+        common.mm().load_models_gpu([patcher, *cnet_models], memory_required=required)
 
 
 _MISSING = object()
@@ -1303,6 +1383,10 @@ def _wraps_unet(patcher, x=None) -> bool:
 
 
 class Pass:
+    _ctrl_slots = ()
+    _ctrl_zero_slab = None
+    _cnet_models = ()
+
     def __init__(self, records: list, patcher, x, hacks: bool = False):
         self.patcher = patcher
         model = patcher.model
@@ -1316,6 +1400,9 @@ class Pass:
         self._apply_sigma = None
         if hacks and _is_spectrum_wrapper(patcher):
             logger.debug("Disabled TensorRT Speed Hacks while Spectrum wrapper is active.")
+            hacks = False
+        if hacks and not arch.is_dit and getattr(patcher, "controlnet_linked_list", None) is not None:
+            logger.debug("Disabled TensorRT Speed Hacks while ControlNet is active.")
             hacks = False
         if hacks and arch.is_dit and _uses_context_windows(x):
             logger.debug("Disabled TensorRT Speed Hacks while context windows are active.")
@@ -1348,6 +1435,9 @@ class Pass:
         self._dit_spec = dit_specs.spec_for(arch.kind) if arch.is_dit else None
         self.skip_count = _skip_count(records) if (self._dit_spec is not None and self._dit_spec.skip_blocks) else 0
         self._skip_masks = {}
+        self._ctrl_slots = _controlnet_slots(records) if not arch.is_dit else ()
+        self._ctrl_zero_slab = None
+        self._cnet_models = _controlnet_models(patcher) if not arch.is_dit else []
         self.channels, self.context_dim = arch.in_channels, arch.context_dim
         self._x_shape = tuple(x.shape)
         self.shape = (x.shape[0] * 2, *x.shape[1:])
@@ -1392,12 +1482,15 @@ class Pass:
 
     def _need_for(self, model: TrtModel, want_shallow: bool, call_shape: tuple = None, min_calls: int = 0) -> int:
         load_need = _load_bytes(model, want_shallow, self.weights)
+        has_ctrl = not model.record.arch.is_dit and getattr(self.patcher, "controlnet_linked_list", None) is not None
         if call_shape is not None:
             cb = _call_bytes_for(model.record.arch, self.patcher, *call_shape, model.record.precision)
-            calls = max(cb, model.took.get(call_shape, 0))
+            tkey = (*call_shape, "ctrl") if has_ctrl else call_shape
+            calls = max(cb, model.took.get(tkey, 0))
         else:
             calls = _call_vram(model, self.patcher, self._x_shape)
-        return common.padded(load_need + max(calls, min_calls))
+        cnet_extra = _controlnet_infer_bytes(self.patcher) if has_ctrl else 0
+        return common.padded(load_need + max(calls, min_calls) + cnet_extra)
 
     def _snapshot_torch_cpu(self):
         # Hold references to the UNet's existing CPU weights before partially_load moves them to VRAM so unloading
@@ -1850,7 +1943,7 @@ class Pass:
             if other is not target and other.record.key not in active and other.loaded and other.load_device == target.load_device
         )
         act_bytes = _arena_bytes(self.model)
-        avail = _obtainable(target.load_device, keep=[target], engines=False, at_least=need - other_engines - act_bytes) + other_engines + act_bytes
+        avail = _obtainable(target.load_device, keep=[target, *self._cnet_models], engines=False, at_least=need - other_engines - act_bytes) + other_engines + act_bytes
         return avail < need
 
     def _torch_act_bytes(self, shape: tuple) -> int:
@@ -1879,7 +1972,7 @@ class Pass:
         headroom = max(common.padded(self._anchor_act_bytes()), common.padded(self._torch_act_bytes(shape)), 1024 << 20)
         missing = 0 if self._torch_partial else max(0, self.patcher.model_size() - self.patcher.loaded_size())
         want = headroom + missing
-        return _obtainable(dev, keep=[self.patcher], engines=False, at_least=want) >= want, headroom, missing
+        return _obtainable(dev, keep=[self.patcher, *self._cnet_models], engines=False, at_least=want) >= want, headroom, missing
 
     def _ensure_torch_loaded(self, dev, act_room: int, missing: int, keep, *, partial_ok: bool, err_msg: str):
         if not self._torch_partial and missing > 0:
@@ -1920,7 +2013,7 @@ class Pass:
                 self._torch_logged = True
                 logger.info(f"Running side calls on PyTorch while keeping the {self.model.name} in VRAM ({why}).")
             self._ensure_torch_loaded(
-                dev, headroom, missing, _loaded_entries(self.patcher, engines=True),
+                dev, headroom, missing, _loaded_entries(self.patcher, *self._cnet_models, engines=True),
                 partial_ok=False, err_msg=f"Couldn't run a side call beside the {self.model.name}",
             )
             raise _CallTorch()
@@ -1937,7 +2030,7 @@ class Pass:
             self.schedule._missed.clear()
         if self.dit_speed is not None:
             self.dit_speed.release()
-        self._hold(self.patcher)
+        self._hold(self.patcher, *self._cnet_models)
         for m in list(_models.values()):
             if m.loaded or m.opened:
                 _unload(m, keep=m.loaded)
@@ -1955,7 +2048,7 @@ class Pass:
         sb, _, sh, sw = self.arch.spatial(self.shape)
         act_room = common.padded(max(self._torch_act_bytes((sb, sh, sw, 0)), self._torch_act_bytes(shape)))
         self._ensure_torch_loaded(
-            dev, act_room, missing, _loaded_entries(self.patcher),
+            dev, act_room, missing, _loaded_entries(self.patcher, *self._cnet_models),
             partial_ok=True, err_msg=f"Couldn't run PyTorch while {name} was paused",
         )
 
@@ -2049,18 +2142,18 @@ class Pass:
             if need_room and others:
                 while others:
                     need = cur_need()
-                    if need <= 0 or _obtainable(model.load_device, keep=[model, self.patcher], engines=False, at_least=need) >= need:
+                    if need <= 0 or _obtainable(model.load_device, keep=[model, self.patcher, *self._cnet_models], engines=False, at_least=need) >= need:
                         break
                     _unload(others.pop(0))
             need = cur_need()
             if was_loaded and need_room and need > 0 and common.free(model.load_device, at_least=need) < need:
-                common.make_room(need, model.load_device, _loaded_entries(model, self.patcher, engines=True))
+                common.make_room(need, model.load_device, _loaded_entries(model, self.patcher, *self._cnet_models, engines=True))
             model.weights = self.weights
             model.want_shallow = want_shallow
             model._keep_act_scales = self._lora_transitioned
             sync_before = getattr(model, "_sync_seq", 0)
             try:
-                with torch.inference_mode(), _keeping(self.patcher):
+                with torch.inference_mode(), _keeping(self.patcher, *self._cnet_models):
                     common.register(model)
             finally:
                 model._keep_act_scales = False
@@ -2068,7 +2161,7 @@ class Pass:
             if was_loaded and _use_order.get(record.key) != _use_tick:
                 refits.used(record.key)
             self.model = model
-            self._hold(model, self.patcher)
+            self._hold(model, self.patcher, *self._cnet_models)
         _last_used[self.arch_id] = record.key
         _use_tick += 1
         _use_order[record.key] = _use_tick
@@ -2197,6 +2290,7 @@ class Pass:
         self._torch_snap = self._torch_joint_key = self._apply_sigma = None
         self._rope_cache.clear()
         self._skip_masks.clear()
+        self._ctrl_zero_slab = None
         self._select_cache.clear()
         self._ctx_rep_cache = None
         self._moss_ref_kv_cache = None
@@ -2348,7 +2442,101 @@ class Pass:
             rkv = rkv.to(device=dev, dtype=dtype).contiguous()
         return {**extra_conds, "ref_kv": rkv}
 
-    def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int, extra_conds=None, skip_blocks: tuple = ()) -> dict:
+    def _ensure_ctrl_zero_slab(self, max_bytes: int, dev) -> torch.Tensor:
+        need = max(int(max_bytes), 16)
+        slab = self._ctrl_zero_slab
+        if slab is None or slab.device != dev or slab.numel() < need:
+            slab = torch.zeros((need,), dtype=torch.uint8, device=dev)
+            self._ctrl_zero_slab = slab
+        return slab
+
+    @staticmethod
+    def _ctrl_zero_view(slab: torch.Tensor, b: int, ch: int, th: int, tw: int, dtype: torch.dtype) -> torch.Tensor:
+        nbytes = b * ch * th * tw * dtype.itemsize
+        z = slab[:nbytes].view(dtype).view(b, ch, th, tw)
+        z._trt_static_zero = True
+        return z
+
+    def _populate_control_feed(self, feed: dict, control, b: int, padded: int, h: int, w: int, profile: int):
+        raw_slots = (getattr(self.model.record, "meta", None) or {}).get("ctrl_slots") if self.model is not None else None
+        if not raw_slots:
+            if control is not None:
+                self.fall_back("TensorRT engines can't apply ControlNet")
+            return
+        dev = self.model.load_device
+        dtype = self.model.model_dtype()
+        itemsize = dtype.itemsize
+        prof_shapes = self.model.record.profile_shapes[profile]
+        slot_dims = []
+        max_zero_bytes = 0
+        for slot in raw_slots:
+            cname = slot["name"]
+            ch = int(slot["channels"])
+            sc = max(1, int(slot["scale"]))
+            th, tw = max(1, math.ceil(h / sc)), max(1, math.ceil(w / sc))
+            bounds = prof_shapes.get(cname)
+            if bounds is not None and (
+                padded < bounds[0][0] or padded > bounds[2][0]
+                or th < bounds[0][2] or th > bounds[2][2]
+                or tw < bounds[0][3] or tw > bounds[2][3]
+            ):
+                self.fall_back(f"ControlNet tensor for {cname} ({padded}x{ch}x{th}x{tw}) is outside profile bounds")
+            slot_dims.append((slot, cname, ch, th, tw))
+            nbytes = padded * ch * th * tw * itemsize
+            if nbytes > max_zero_bytes:
+                max_zero_bytes = nbytes
+        if control is None:
+            slab = self._ensure_ctrl_zero_slab(max_zero_bytes, dev)
+            for _, cname, ch, th, tw in slot_dims:
+                feed[cname] = self._ctrl_zero_view(slab, padded, ch, th, tw, dtype)
+            return
+        if not isinstance(control, dict):
+            self.fall_back("Unsupported ControlNet payload")
+        in_list = control.get("input") or ()
+        mid_list = control.get("middle") or ()
+        out_list = control.get("output") or ()
+        n_in = len(getattr(self.module, "input_blocks", ()))
+        n_out = len(getattr(self.module, "output_blocks", ()))
+        supported_in = {int(s["index"]) for s in raw_slots if s["kind"] == "input"}
+        supported_out = {int(s["index"]) for s in raw_slots if s["kind"] == "output"}
+        has_mid_slot = any(s["kind"] == "middle" for s in raw_slots)
+        for idx in range(min(n_in, len(in_list))):
+            if in_list[len(in_list) - 1 - idx] is not None and idx not in supported_in:
+                self.fall_back(f"ControlNet input injection at block {idx} isn't supported by this engine")
+        if mid_list and mid_list[-1] is not None and not has_mid_slot:
+            self.fall_back("ControlNet middle injection isn't supported by this engine")
+        for idx in range(min(n_out, len(out_list))):
+            if out_list[len(out_list) - 1 - idx] is not None and idx not in supported_out:
+                self.fall_back(f"ControlNet output injection at block {idx} isn't supported by this engine")
+        slab = None
+        for slot, cname, ch, th, tw in slot_dims:
+            kind = slot["kind"]
+            idx = int(slot["index"])
+            if kind == "input":
+                raw = in_list[len(in_list) - 1 - idx] if idx < len(in_list) else None
+            elif kind == "middle":
+                raw = mid_list[-1] if mid_list else None
+            else:
+                raw = out_list[len(out_list) - 1 - idx] if idx < len(out_list) else None
+            if raw is None:
+                if slab is None:
+                    slab = self._ensure_ctrl_zero_slab(max_zero_bytes, dev)
+                feed[cname] = self._ctrl_zero_view(slab, padded, ch, th, tw, dtype)
+                continue
+            if not isinstance(raw, torch.Tensor) or raw.ndim != 4 or raw.shape[1] != ch or raw.shape[0] not in (1, b):
+                self.fall_back(f"ControlNet tensor for {cname} has shape {tuple(raw.shape) if isinstance(raw, torch.Tensor) else type(raw).__name__}")
+            if raw.shape[-2] != th or raw.shape[-1] != tw:
+                raw = torch.nn.functional.interpolate(raw.float(), size=(th, tw), mode="bicubic", align_corners=False)
+            t = raw.to(device=dev, dtype=dtype)
+            if t.shape[0] == 1 and padded > 1:
+                t = t.expand(padded, ch, th, tw).contiguous()
+            elif t.shape[0] < padded:
+                t = t.repeat(-(-padded // t.shape[0]), 1, 1, 1)[:padded].contiguous()
+            else:
+                t = t.contiguous()
+            feed[cname] = t
+
+    def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int, extra_conds=None, skip_blocks: tuple = (), profile: int = 0) -> dict:
         t = timesteps.reshape(-1)
         if repeats > 1:
             cver = common.tensor_version(context)
@@ -2373,6 +2561,8 @@ class Pass:
         spec = self._dit_spec
         if spec is not None and spec.runtime_extra_feed is not None:
             spec.runtime_extra_feed(self.arch, self.module, feed, h, w, self._rope_cache, self.model.load_device, extra_conds=extra_conds)
+        if not self.arch.is_dit:
+            self._populate_control_feed(feed, (extra_conds or {}).get("control"), b, padded, h, w, profile)
         if skip_blocks and self.skip_count > 0:
             dev = self.model.load_device
             mkey = (skip_blocks, str(dev))
@@ -2388,7 +2578,7 @@ class Pass:
             no_rep = spec.no_batch_repeat if spec is not None else frozenset()
             feed = {
                 k: v
-                if (k in no_rep or (k in ("ref_tokens", "ref_kv") and v.shape[0] == 1))
+                if (k in no_rep or (k.startswith("ctrl_") and v.shape[0] == padded) or (k in ("ref_tokens", "ref_kv") and v.shape[0] == 1))
                 else v.repeat(-(-padded // b), *([1] * (v.dim() - 1)))[:padded]
                 for k, v in feed.items()
             }
@@ -2504,7 +2694,7 @@ class Pass:
                         self._unload_torch_weights()
                     elif self._torch_partial:
                         need_t = max(0, self._need_for(target, want_shallow, (padded, h, w)) - _arena_bytes(target))
-                        if _obtainable(target.load_device, keep=[target, self.patcher], engines=False, at_least=need_t) < need_t:
+                        if _obtainable(target.load_device, keep=[target, self.patcher, *self._cnet_models], engines=False, at_least=need_t) < need_t:
                             self._no_coexist = True
                             self._unload_torch_weights()
                     self._activate(record, x, padded=padded, call_shape=(padded, h, w), fit=prev_model is None)
@@ -2692,9 +2882,13 @@ class Pass:
                                 return res
                             dit_plan = None
 
-        feed = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds, skip_blocks=skip_blocks)
+        control = (extra_conds or {}).get("control") if not self.arch.is_dit else None
+        feed = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds, skip_blocks=skip_blocks, profile=profile)
         hack = None
-        if self.schedule is not None and not self.schedule.idle and self.model.shallow_loaded:
+        if control is not None and self.schedule is not None:
+            self.schedule.deep.clear()
+            self.schedule.full_calls += 1
+        elif self.schedule is not None and not self.schedule.idle and self.model.shallow_loaded:
             if self.schedule.done:
                 self.schedule.full_calls += 1
             else:
@@ -2796,7 +2990,7 @@ class Pass:
             ]
             # Stage 1: evict non-engine models (CLIP/VAE) and stale engines while keeping active engines of this pass resident.
             if active_other:
-                freed = _free_all(dev, _loaded_entries(self.model, self.patcher, *active_other), soft=True)
+                freed = _free_all(dev, _loaded_entries(self.model, self.patcher, *self._cnet_models, *active_other), soft=True)
                 if unloaded_torch or freed or common.free(dev) > before_free:
                     try:
                         return self._infer(feed, profile, stream, hack, retry=False)
@@ -2804,7 +2998,7 @@ class Pass:
                         common.clear_traceback(e1)
                         self.model.engine.release_activations()
             active_before = {m.record.key: m for m in active_other if m.loaded}
-            _free_all(dev, _loaded_entries(self.model, self.patcher), soft=True)
+            _free_all(dev, _loaded_entries(self.model, self.patcher, *self._cnet_models), soft=True)
             evicted = [k for k, m in active_before.items() if not m.loaded]
             if evicted and self._anchor is not None and (self._eval_id - self._last_anchor_eval) <= 2:
                 self._note_evictions(evicted, self.model.record, vol)
@@ -2916,13 +3110,25 @@ def _engine_records(patcher, x):
         _new_pass_diag(arch, x, backend="pytorch", fallback_stage="preflight", fallback_category="profile_miss", fallback_reason=why)
         _write_infotext_pass(mode="PyTorch fallback", fallback=why)
         return None, False
-    stale_graph = sum(r.stale_graph for r in records)
-    if stale_graph:
-        detail = "an older graph" if arch.is_dit else "an older UNet graph that can produce artifacts on TensorRT 11"
+    stale_recs = [r for r in records if r.stale_graph]
+    if stale_recs:
+        stale_graph = len(stale_recs)
+        has_gn_bug = not arch.is_dit and any(
+            not common.is_int(g := (r.meta or {}).get("graph", 0)) or g < 3 for r in stale_recs
+        )
+        if arch.is_dit:
+            detail = "an older graph"
+        elif has_gn_bug:
+            detail = "an older UNet graph that can produce artifacts on TensorRT 11"
+        else:
+            detail = "an older UNet graph"
         notify(f"{stale_graph} of the {arch.name} engines were built with {detail}. Build again in the TensorRT tab to update them.")
     hacks = chosen == SPEED_HACKS and any(r.supports_speed_hacks for r in records)
     if hacks and _is_spectrum_wrapper(patcher):
         logger.debug("Disabled TensorRT Speed Hacks while Spectrum wrapper is active.")
+        hacks = False
+    if hacks and not arch.is_dit and getattr(patcher, "controlnet_linked_list", None) is not None:
+        logger.debug("Disabled TensorRT Speed Hacks while ControlNet is active.")
         hacks = False
     if hacks and arch.is_dit and _uses_context_windows(x):
         logger.debug("Disabled TensorRT Speed Hacks while context windows are active.")
@@ -2951,6 +3157,14 @@ def _begin(records, hacks, patcher, x, prepare):
         finally:
             _no_free -= 1
             mm.vram_state = prev_state
+        # Load any ControlNet encoders onto GPU under the restored VRAM state while keeping patcher & resident engines protected.
+        cnet_models = _controlnet_models(patcher)
+        if cnet_models:
+            try:
+                with _keeping(patcher):
+                    mm.load_models_gpu(cnet_models, memory_required=_controlnet_infer_bytes(patcher))
+            except Exception as e:
+                logger.debug(f"Couldn't pre-load ControlNet models onto GPU: {e}")
         # Pre-apply initial scheduled LoRA weights (at current progress during mid-generation refiner switches) to avoid double-refit.
         start_t = float(_denoiser_state[3]) / float(_denoiser_state[2]) if (_denoiser_state is not None and _denoiser_state[2]) else 0.0
         compat.apply_scheduled_lora_step0(patcher, start_t)
@@ -2965,7 +3179,7 @@ def _begin(records, hacks, patcher, x, prepare):
         if p._deferred:
             # Wrappers such as MultiDiffusion rewrite x into smaller tiles before the UNet runs: wait for the first
             # actual UNet call so we load the tile engine directly instead of loading and immediately evicting the canvas one.
-            p._hold(patcher)
+            p._hold(patcher, *p._cnet_models)
             return p
         record = None
         try:
@@ -3019,12 +3233,13 @@ def _fits(model: TrtModel, p: Pass, x, unet_batch: int = None):
     arch = model.record.arch
     refs = _get_edit_context()[0] if arch.is_dit else ()
     moss_kv = _moss_ref_kv_bytes(arch, p.module, refs, model.model_dtype()) if (refs and arch.kind == "moss_image") else 0
-    calls = _call_vram(model, p.patcher, x, unet_batch=unet_batch) + moss_kv
+    cnet_extra = _controlnet_infer_bytes(p.patcher) if not arch.is_dit else 0
+    calls = _call_vram(model, p.patcher, x, unet_batch=unet_batch) + moss_kv + cnet_extra
     held = model.loaded_size()
     load_need = _load_bytes(model, p._wants_shallow(model), p.weights)
     engine = held + load_need
     need = held + common.padded(load_need + calls)  # margin only on what isn't in VRAM yet
-    room = _obtainable(model.load_device, keep=[model], at_least=need - held) + held
+    room = _obtainable(model.load_device, keep=[model, *p._cnet_models], at_least=need - held) + held
     logger.info(
         f"The {model.name} at {_sizes(x, arch)} needs {common.gib(need)} of VRAM ({common.gib(engine)} for the engine, {common.gib(calls)} "
         f"to run it, {common.gib(need - engine - calls)} margin); {common.gib(room)} can be freed."
@@ -3035,9 +3250,10 @@ def _fits(model: TrtModel, p: Pass, x, unet_batch: int = None):
 
 def _make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = None):
     arch = model.record.arch
+    has_ctrl = not arch.is_dit and getattr(patcher, "controlnet_linked_list", None) is not None
     refs = _get_edit_context()[0] if arch.is_dit else ()
     try:
-        takes = _call_bytes(model, x, unet_batch=unet_batch, refs=refs)
+        takes = _call_bytes(model, x, unet_batch=unet_batch, has_control=has_ctrl, refs=refs)
     except Exception as e:
         logger.debug(f"Couldn't ask TensorRT what running the {model.name} takes: {e}")
         return
@@ -3049,10 +3265,12 @@ def _make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = No
         logger.debug(f"TensorRT takes {common.gib(takes)} to run the {model.name} at {_sizes(x, arch)}{most}, more than the {common.gib(counted)} estimated.")
     dm = getattr(getattr(patcher, "model", None), "diffusion_model", None)
     moss_kv = _moss_ref_kv_bytes(arch, dm, refs, model.model_dtype()) if (refs and arch.kind == "moss_image") else 0
-    need = common.padded(max(takes, counted) + moss_kv)
-    free = _make_room_evicting(need, model.load_device, _loaded_entries(model, patcher))
+    cnet_extra = _controlnet_infer_bytes(patcher) if not arch.is_dit else 0
+    need = common.padded(max(takes, counted) + moss_kv + cnet_extra)
+    cnet_models = _controlnet_models(patcher) if not arch.is_dit else []
+    free = _make_room_evicting(need, model.load_device, _loaded_entries(model, patcher, *cnet_models))
     if free < need:
-        model.took[_took_key(model, x, unet_batch=unet_batch)] = takes  # so _fits rejects these sizes before loading next time
+        model.took[_took_key(model, x, unet_batch=unet_batch, has_control=has_ctrl)] = takes  # so _fits rejects these sizes before loading next time
         raise RuntimeError(f"running it at {_sizes(x, arch)} needs {common.gib(need)} of VRAM besides the engine, and only {common.gib(free)} could be freed")
 
 
@@ -3092,6 +3310,21 @@ def _call_shapes(model: TrtModel, x, unet_batch: int = None, *, refs=None):
         shapes["y"] = (padded, s["y"][0][1])
     if "guidance" in s:
         shapes["guidance"] = (padded,)
+    if not arch.is_dit:
+        ctrl_slots = (getattr(model.record, "meta", None) or {}).get("ctrl_slots") or ()
+        if ctrl_slots:
+            for slot in ctrl_slots:
+                cname = slot["name"]
+                if cname not in s:
+                    continue
+                ch, sc = int(slot["channels"]), max(1, int(slot["scale"]))
+                bounds = s[cname]
+                th = max(bounds[0][2], min(bounds[2][2], max(1, math.ceil(h / sc))))
+                tw = max(bounds[0][3], min(bounds[2][3], max(1, math.ceil(w / sc))))
+                shapes[cname] = (max(bounds[0][0], min(bounds[2][0], padded)), ch, th, tw)
+        for k, v in s.items():
+            if k.startswith("ctrl_") and k not in shapes:
+                shapes[k] = tuple(v[1])
     if arch.is_dit and spec is not None and spec.call_extra_shapes is not None:
         dm = getattr(getattr(model, "weights", None), "module", None)
         extra = spec.call_extra_shapes(s, h, w, ctx_opt, dm, **edit_kw) if edit_kw else spec.call_extra_shapes(s, h, w, ctx_opt, dm)
@@ -3103,17 +3336,23 @@ def _call_shapes(model: TrtModel, x, unet_batch: int = None, *, refs=None):
     return profile, shapes
 
 
-def _call_bytes(model: TrtModel, x, unet_batch: int = None, *, refs=None) -> int:
+def _call_bytes(model: TrtModel, x, unet_batch: int = None, *, has_control: bool = False, refs=None) -> int:
     found = _call_shapes(model, x, unet_batch=unet_batch, refs=refs)
     if found is None:
         return 0
     profile, shapes = found
     cache = getattr(model, "_call_bytes_cache", None)
-    key = (profile, tuple(sorted(shapes.items())))
+    key = (profile, tuple(sorted(shapes.items())), bool(has_control))
     if cache is not None and key in cache:
         return cache[key]
     act = model.engine.estimate_activation_bytes(profile, shapes, torch.cuda.current_stream(model.load_device).cuda_stream)
-    total = act + sum(model.engine.io_bytes().values())
+    io = model.engine.io_bytes()
+    if has_control:
+        io_total = sum(io.values())
+    else:
+        ctrl_io = [v for k, v in io.items() if k.startswith("ctrl_")]
+        io_total = sum(v for k, v in io.items() if not k.startswith("ctrl_")) + max(ctrl_io, default=0)
+    total = act + io_total
     if cache is not None:
         if len(cache) >= 32:
             cache.clear()
@@ -3196,13 +3435,14 @@ def _dispatch_forward(module, x, transformer_options, run_args, orig_call, check
 def _wrap_forward(original):
     def forward(self, x, timesteps=None, context=None, y=None, control=None, transformer_options={}, **kwargs):
         def _check(p, opts):
-            if control is not None:
+            if control is not None and not p._ctrl_slots:
                 p.fall_back("TensorRT engines can't apply ControlNet")
             return _check_transformer_options(p, opts, "UNet")
 
         return _dispatch_forward(
             self, x, transformer_options, (x, timesteps, context, y),
             lambda: original(self, x, timesteps, context, y, control, transformer_options, **kwargs), _check,
+            extra_conds={"control": control} if control is not None else None,
         )
 
     return forward

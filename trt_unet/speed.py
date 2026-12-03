@@ -69,6 +69,17 @@ def deep_block(unet, branch: int = BRANCH) -> int:
     return len(unet.input_blocks) - 1 - branch
 
 
+def control_input_indices(unet) -> tuple:
+    # T2I-Adapter injects into specific encoder blocks (all other input slots are None in ControlNet/T2I-Adapter):
+    # 3-level UNets (SDXL/SSD-1B/Mugen, 9 input blocks): (3, 5, 8); 4-level UNets (SD1.5/2.x/Refiner, 12 blocks): (2, 5, 8, 11).
+    n = len(getattr(unet, "input_blocks", ()))
+    if n == 9:
+        return (3, 5, 8)
+    if n == 12:
+        return (2, 5, 8, 11)
+    return ()
+
+
 def _embedding(unet, x, timesteps, y):
     emb = unet.time_embed(compat.timestep_embedding(timesteps, unet.model_channels, repeat_only=False).to(x.dtype))
     if unet.num_classes is not None:
@@ -76,23 +87,109 @@ def _embedding(unet, x, timesteps, y):
     return emb
 
 
-# full_forward and shallow_forward mirror reForge/Neo's UNetModel._forward (without patches/ControlNet).
-def full_forward(unet, x, timesteps, context, y=None, branch: int = BRANCH):
+# full_forward and shallow_forward mirror reForge/Neo's UNetModel._forward (full_forward optionally adds ControlNet/T2I residuals).
+def full_forward(unet, x, timesteps, context, y=None, branch: int = BRANCH, ctrl_in: dict = None, ctrl_mid=None, ctrl_out: dict = None):
     options = {"original_shape": list(x.shape), "transformer_index": 0}
     emb = _embedding(unet, x, timesteps, y)
     hs, h = [], x
-    for module in unet.input_blocks:
+    for idx, module in enumerate(unet.input_blocks):
         h = compat.forward_block(module, h, emb, context, options)
+        if ctrl_in is not None and idx in ctrl_in:
+            h = h + ctrl_in[idx]
         hs.append(h)
     if unet.middle_block is not None:
         h = compat.forward_block(unet.middle_block, h, emb, context, options)
+    if ctrl_mid is not None:
+        h = h + ctrl_mid
     deep, at = None, deep_block(unet, branch)
     for i, module in enumerate(unet.output_blocks):
         if i == at:
             deep = h
-        h = torch.cat([h, hs.pop()], dim=1)
+        hsp = hs.pop()
+        if ctrl_out is not None and i in ctrl_out:
+            hsp = hsp + ctrl_out[i]
+        h = torch.cat([h, hsp], dim=1)
         h = compat.forward_block(module, h, emb, context, options, hs[-1].shape if hs else None)
     return unet.out(h.type(x.dtype)), deep
+
+
+def probe_control_slots(unet, x, timesteps, context, y=None, branch: int = BRANCH) -> tuple:
+    # Single trace pass returning (deep, ctrl_slots) where each slot describes an additive residual input
+    # {"name", "kind", "index", "channels", "scale"} matching Forge Neo / reForge apply_control LIFO order.
+    in_indices = set(control_input_indices(unet))
+    options = {"original_shape": list(x.shape), "transformer_index": 0}
+    emb = _embedding(unet, x, timesteps, y)
+    base_h = int(x.shape[2])
+    hs, h, slots = [], x, []
+    for idx, module in enumerate(unet.input_blocks):
+        h = compat.forward_block(module, h, emb, context, options)
+        if idx in in_indices:
+            slots.append({
+                "name": f"ctrl_in_{idx}",
+                "kind": "input",
+                "index": int(idx),
+                "channels": int(h.shape[1]),
+                "scale": max(1, base_h // int(h.shape[2])),
+            })
+        hs.append(h)
+    if unet.middle_block is not None:
+        h = compat.forward_block(unet.middle_block, h, emb, context, options)
+    slots.append({
+        "name": "ctrl_mid",
+        "kind": "middle",
+        "index": 0,
+        "channels": int(h.shape[1]),
+        "scale": max(1, base_h // int(h.shape[2])),
+    })
+    deep, at = None, deep_block(unet, branch)
+    for i, module in enumerate(unet.output_blocks):
+        if i == at:
+            deep = h
+        hsp = hs.pop()
+        slots.append({
+            "name": f"ctrl_out_{i}",
+            "kind": "output",
+            "index": int(i),
+            "channels": int(hsp.shape[1]),
+            "scale": max(1, base_h // int(hsp.shape[2])),
+        })
+        h = torch.cat([h, hsp], dim=1)
+        h = compat.forward_block(module, h, emb, context, options, hs[-1].shape if hs else None)
+    return deep, slots
+
+
+def control_slots_from_unet(unet) -> list:
+    # Pure metadata derivation for UNets (used when engine_shapes is called without probe_control_slots output).
+    if unet is None or not hasattr(unet, "input_blocks") or not hasattr(unet, "output_blocks"):
+        return []
+    in_indices = set(control_input_indices(unet))
+    model_ch = int(getattr(unet, "model_channels", 320))
+    ch_mult = list(getattr(unet, "channel_mult", (1, 2, 4)))
+    raw_res = getattr(unet, "num_res_blocks", 2)
+    num_res = list(raw_res) if isinstance(raw_res, (list, tuple)) else [int(raw_res)] * len(ch_mult)
+    if len(num_res) != len(ch_mult):
+        return []
+    # Mirror OpenAI UNetModel / IntegratedUNet2DConditionModel block channel/scale progression.
+    hs_meta = [(model_ch, 1)]  # input_blocks[0]: conv_in
+    scale = 1
+    for level, mult in enumerate(ch_mult):
+        ch = model_ch * int(mult)
+        for _ in range(int(num_res[level])):
+            hs_meta.append((ch, scale))
+        if level != len(ch_mult) - 1:
+            scale *= 2
+            hs_meta.append((ch, scale))
+    if len(hs_meta) != len(unet.input_blocks) or len(hs_meta) != len(unet.output_blocks):
+        return []
+    slots = []
+    for idx, (ch, sc) in enumerate(hs_meta):
+        if idx in in_indices:
+            slots.append({"name": f"ctrl_in_{idx}", "kind": "input", "index": idx, "channels": ch, "scale": sc})
+    mid_ch, mid_sc = hs_meta[-1]
+    slots.append({"name": "ctrl_mid", "kind": "middle", "index": 0, "channels": mid_ch, "scale": mid_sc})
+    for i, (ch, sc) in enumerate(reversed(hs_meta)):
+        slots.append({"name": f"ctrl_out_{i}", "kind": "output", "index": i, "channels": ch, "scale": sc})
+    return slots
 
 
 def shallow_forward(unet, x, timesteps, context, y, deep, branch: int = BRANCH):
@@ -111,7 +208,8 @@ def shallow_forward(unet, x, timesteps, context, y, deep, branch: int = BRANCH):
 
 def shallow_shapes(shapes: dict, deep: dict) -> dict:
     scale, channels = deep["scale"], deep["channels"]
-    return {**shapes, "deep": [[b, channels, h // scale, w // scale] for b, _, h, w in shapes["sample"]]}
+    base = {k: v for k, v in shapes.items() if not k.startswith("ctrl_")}
+    return {**base, "deep": [[b, channels, h // scale, w // scale] for b, _, h, w in shapes["sample"]]}
 
 
 class Schedule:

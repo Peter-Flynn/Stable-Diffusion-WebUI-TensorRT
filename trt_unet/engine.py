@@ -266,7 +266,8 @@ class Engine:
         self._graph_warmup_key = None
         self._graph_streams = set()
         self._graph_failed = set()
-        self._graph_static_zeros = set()
+        self._graph_static_zeros = frozenset()
+        self._graph_zero_slab = None
         self._bound_ptrs = {}
         self._zero_buf = None
         self._active_key = None
@@ -278,7 +279,8 @@ class Engine:
         self._graph_in = self._graph_out = None
         self._graph_warmup_key = None
         self._graph_streams.clear()
-        self._graph_static_zeros.clear()
+        self._graph_static_zeros = frozenset()
+        self._graph_zero_slab = None
         self._bound_ptrs.clear()
 
     def _drop_alt(self):
@@ -983,8 +985,11 @@ class Engine:
         for name, _ in self._outputs:
             if name not in out_shapes:
                 out_shapes[name] = tuple(ctx.get_tensor_shape(name))
+        static_zeros = frozenset(name for name, _ in self._inputs if getattr(feed[name], "_trt_static_zero", False))
+        z_max = max((math.prod(shapes[n]) * dt.itemsize for n, dt in self._inputs if n in static_zeros), default=0)
         io_need = (
-            sum(math.prod(shapes[n]) * dt.itemsize for n, dt in self._inputs)
+            sum(math.prod(shapes[n]) * dt.itemsize for n, dt in self._inputs if n not in static_zeros)
+            + z_max
             + sum(math.prod(out_shapes[n]) * dt.itemsize for n, dt in self._outputs)
         )
         try:
@@ -992,12 +997,20 @@ class Engine:
                 return None
         except Exception:
             return None
-        sin = sout = g = None
+        sin = sout = zslab = g = None
         try:
-            sin = {name: torch.empty(shapes[name], dtype=dtype, device=dev) for name, dtype in self._inputs}
+            if static_zeros and z_max > 0:
+                zslab = torch.zeros((z_max,), dtype=torch.uint8, device=dev)
+            sin = {}
+            for name, dtype in self._inputs:
+                if name in static_zeros and zslab is not None:
+                    nbytes = math.prod(shapes[name]) * dtype.itemsize
+                    sin[name] = zslab[:nbytes].view(dtype).view(shapes[name]) if nbytes else torch.empty(shapes[name], dtype=dtype, device=dev)
+                else:
+                    sin[name] = torch.empty(shapes[name], dtype=dtype, device=dev)
             sout = {name: torch.empty(out_shapes[name], dtype=dtype, device=dev) for name, dtype in self._outputs}
             for name, _ in self._inputs:
-                if sin[name].numel():
+                if sin[name].numel() and name not in static_zeros:
                     sin[name].copy_(feed[name])
                 ptr = self._tensor_ptr(sin[name], dev)
                 ctx.set_tensor_address(name, ptr)
@@ -1022,6 +1035,8 @@ class Engine:
                         for t in sout.values():
                             if t.is_cuda:
                                 t.record_stream(s_obj)
+                        if zslab is not None and zslab.is_cuda:
+                            zslab.record_stream(s_obj)
                         if self._zero_buf is not None and self._zero_buf.is_cuda:
                             self._zero_buf.record_stream(s_obj)
                         if self.arena.memory is not None and self.arena.memory.is_cuda:
@@ -1042,10 +1057,11 @@ class Engine:
                 g.replay()
             self._graph, self._graph_key, self._graph_arena_version = g, skey, self.arena.version
             self._graph_in, self._graph_out = sin, sout
-            self._graph_static_zeros = {name for name, _ in self._inputs if getattr(feed[name], "_trt_static_zero", False)}
+            self._graph_static_zeros = static_zeros
+            self._graph_zero_slab = zslab
             return self._copy_graph_outputs(dev, into)
         except Exception as e:
-            g = sin = sout = None
+            g = sin = sout = zslab = None
             if len(self._graph_failed) >= 16:
                 self._graph_failed.clear()
             self._graph_failed.add(skey)
@@ -1074,15 +1090,10 @@ class Engine:
             caller_s = torch.cuda.current_stream(dev)
             sz = self._graph_static_zeros
             for name, _ in self._inputs:
-                t = feed[name]
-                if not t.numel():
+                if name in sz:
                     continue
-                if getattr(t, "_trt_static_zero", False):
-                    if name not in sz:
-                        self._graph_in[name].copy_(t)
-                        sz.add(name)
-                else:
-                    sz.discard(name)
+                t = feed[name]
+                if t.numel():
                     self._graph_in[name].copy_(t)
             with _non_default_stream(dev, stream):
                 exec_s = torch.cuda.current_stream(dev)
@@ -1096,6 +1107,8 @@ class Engine:
                         for t in self._graph_out.values():
                             if t.is_cuda:
                                 t.record_stream(s_obj)
+                        if self._graph_zero_slab is not None and self._graph_zero_slab.is_cuda:
+                            self._graph_zero_slab.record_stream(s_obj)
                         if self._zero_buf is not None and self._zero_buf.is_cuda:
                             self._zero_buf.record_stream(s_obj)
                         if self.arena.memory is not None and self.arena.memory.is_cuda:
@@ -1145,6 +1158,18 @@ class Engine:
             if bound.get(name) != ptr:
                 ctx.set_tensor_address(name, ptr)
                 bound[name] = ptr
+        if not stream and dev.type == "cuda":
+            side = _exec_entry(dev)[0]
+            for t in feed.values():
+                if t.is_cuda:
+                    t.record_stream(side)
+            for t in outputs.values():
+                if t.is_cuda:
+                    t.record_stream(side)
+            if self._zero_buf is not None and self._zero_buf.is_cuda:
+                self._zero_buf.record_stream(side)
+            if self.arena.memory is not None and self.arena.memory.is_cuda:
+                self.arena.memory.record_stream(side)
         LOGGER.clear()
         with _non_default_stream(dev, stream) as run_stream, (
             contextlib.nullcontext() if self.ran else self._taking("as it first ran")
@@ -1168,14 +1193,21 @@ class Engine:
         with common.on_device(dev):
             side = None if stream else _exec_entry(dev)[0]
             shapes = {}
+            zmask = []
             for name, dtype in self._inputs:
                 t = feed[name]
+                is_zero = bool(getattr(t, "_trt_static_zero", False))
                 if t.dtype != dtype or t.device != dev or not t.is_contiguous():
                     t = feed[name] = t.to(device=dev, dtype=dtype).contiguous()
+                    if is_zero:
+                        t._trt_static_zero = True
                     if side is not None:
                         t.record_stream(side)
+                if is_zero:
+                    zmask.append(name)
                 shapes[name] = tuple(t.shape)
-            skey = (profile, tuple((name, shapes[name]) for name, _ in self._inputs))
+            shapes_key = tuple((name, shapes[name]) for name, _ in self._inputs)
+            skey = (profile, shapes_key, tuple(zmask)) if zmask else (profile, shapes_key)
 
             # Lazy twin IExecutionContext for rapid alternating shape pairs (A -> B -> A within a pass) such as MOSS
             # unequal-length CFG or batched B=2 <-> B=1 CFG shortcuts, without spawning across separate Hires. fix passes.

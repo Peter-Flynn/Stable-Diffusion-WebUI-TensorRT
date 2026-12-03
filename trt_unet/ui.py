@@ -42,7 +42,7 @@ MERGED_VRAM, MERGED_RAM = 24, 64
 HELP = """
 **Engines** are built per architecture, rather than per checkpoint. They hold no weights – those of the loaded checkpoint, and LoRAs are loaded into them, so every checkpoint of the same architecture (fine-tunes, merges, v-prediction models, and quantized checkpoints such as FP8, MXFP8, INT8, NVFP4, or GGUF) uses the same engines.
 
-**Profiles** set the resolutions, batch sizes, and prompt lengths the engines are built for. Each is tuned for its optimal values, and accepts anything from min to max – narrower ranges build faster, and can run slightly faster. Anything unsupported by the engines (ControlNet, model patches like FreeU, unsupported custom sampler hooks, or sizes outside every profile) is run on PyTorch instead, with a notice.
+**Profiles** set the resolutions, batch sizes, and prompt lengths the engines are built for. Each is tuned for its optimal values, and accepts anything from min to max – narrower ranges build faster, and can run slightly faster. UNet engines support ControlNet and T2I-Adapter directly in the same engine; anything unsupported (Control-LoRA, DiT ControlNet, model patches like FreeU, unsupported custom sampler hooks, or sizes outside every profile) is run on PyTorch instead, with a notice.
 
 **Engine precision** (in **Advanced**, for DiTs and for UNets on Ada/Hopper/Blackwell GPUs) chooses the execution precision. `Auto` matches dedicated `NVFP4`, `MXFP8` (Blackwell), and `FP8` (Ada/Hopper/Blackwell) checkpoints natively for zero re-quantization loss, and otherwise picks the highest-quality precision supported by your GPU that fits VRAM (`FP16` / `BF16`, `MXFP8` / `NVFP4` on Blackwell, `FP8`, `INT8`, `INT4`). On UNets, `FP8` / `MXFP8` quantizes SpatialTransformer Linear layers only (keeping Conv2d layers in 16-bit). Pre-quantized `NVFP4`, `GGUF NVFP4`, `MXFP8`, `FP8`, and standard `INT8` weights (and calibrated `input_scale`s) pass straight through into matching engines without re-quantizing; GPUs without hardware support for a checkpoint's format upcast automatically. **Keep engines for other precisions** retains previously built precisions on disk so you can switch between them without rebuilding; uncheck it to remove other precisions on the next build.
 
@@ -761,7 +761,12 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
     old_graph = [r for r in records if r.stale_graph]
     if old_graph:
         n = len(old_graph)
-        what = f"{arch.name} graph.**" if arch.is_dit else "UNet graph** (fixes TensorRT 11 GroupNorm artifacts)."
+        if arch.is_dit:
+            what = f"{arch.name} graph.**"
+        elif any(not common.is_int(g := (r.meta or {}).get("graph", 0)) or g < 3 for r in old_graph):
+            what = "UNet graph** (fixes TensorRT 11 GroupNorm artifacts and adds ControlNet/T2I-Adapter support)."
+        else:
+            what = "UNet graph** (adds ControlNet/T2I-Adapter support)."
         lines.append(f"**{_n(n, 'engine')} {'needs' if n == 1 else 'need'} rebuilding for an updated {what} Building again updates {'it' if n == 1 else 'them'}.")
     stale = [r for r in records if r.stale_speed_hacks]
     if stale:
