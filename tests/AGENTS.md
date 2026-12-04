@@ -11,7 +11,7 @@ Every test in this directory MUST obey all of the following rules:
 1. **Bare minimum only:** Include only the absolute bare minimum necessary to catch real regressions across the codebase. Do not add redundant, speculative, or low-signal tests.
 2. **Maximally simple & clean:** Keep every test minimal, direct, self-contained, and immediately readable for the exact invariant it verifies. No sprawling mocks or duplicate scaffolding.
 3. **Maximally performant (wall-clock time):** Every test added to the repository must be hillclimbed to be as fast as it can possibly be, measured in wall-clock time. Keep startup, shapes, and engine profiles as tight as possible while still exercising real regressions.
-4. **Branch discipline:** **Never add tests to `main`.** Tests belong on development branches (`speed-hacks`) and will move to a `staging` branch once one is established.
+4. **Branch discipline:** **Never add tests to `main`.** Tests belong on development branches (`staging`).
 
 ---
 
