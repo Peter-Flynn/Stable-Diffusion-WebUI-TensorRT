@@ -1,67 +1,77 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 358" width="880" height="358" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 412" width="880" height="412" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
 <defs>
 <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f8fafb"/><stop offset="1" stop-color="#f1f4f7"/></linearGradient>
 <filter id="s" x="-10%" y="-20%" width="120%" height="150%"><feDropShadow dx="0" dy="1" stdDeviation="1.4" flood-color="#1f2328" flood-opacity="0.10"/></filter>
 <marker id="hg" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="#8c959f" stroke="#8c959f" stroke-linejoin="round"/></marker>
 <marker id="ha" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="#bf8700" stroke="#bf8700" stroke-linejoin="round"/></marker>
+<marker id="hc" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="#1b7c83" stroke="#1b7c83" stroke-linejoin="round"/></marker>
 <marker id="hp" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M1 1L9 5L1 9z" fill="#8250df" stroke="#8250df" stroke-linejoin="round"/></marker>
 </defs>
-<rect x="0.5" y="1" width="427" height="355" rx="14" fill="url(#bg)" stroke="#d0d7de"/>
+<rect x="0.5" y="1" width="427" height="409" rx="14" fill="url(#bg)" stroke="#d0d7de"/>
 <circle cx="30" cy="33" r="5" fill="#8c959f"/>
 <text x="44" y="39" font-size="17" font-weight="600" fill="#1f2328">NVIDIA's extension</text>
 <line x1="1" y1="52" x2="427" y2="52" stroke="#e1e6eb"/>
 <rect x="24" y="66" width="130" height="40" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5" filter="url(#s)"/>
-<text x="89.0" y="91.0" font-size="14" text-anchor="middle" fill="#1f2328">Illustrious</text>
-<path d="M158 86.0 C190.0 86.0 190.0 86.0 222 86.0" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
+<text x="89" y="91" font-size="14" text-anchor="middle" fill="#1f2328">Illustrious</text>
+<path d="M158 86 L222 86" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
 <rect x="228" y="66" width="176" height="40" rx="9" fill="#e9f6d6" stroke="#5a8f00" stroke-width="1.5" filter="url(#s)"/>
-<text x="316.0" y="91.0" font-size="14" text-anchor="middle" fill="#1f2328">UNet engine</text>
+<text x="316" y="91" font-size="14" text-anchor="middle" fill="#1f2328">UNet engine</text>
 <rect x="24" y="120" width="130" height="40" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5" filter="url(#s)"/>
-<text x="89.0" y="145.0" font-size="14" text-anchor="middle" fill="#1f2328">NoobAI</text>
-<path d="M158 140.0 C190.0 140.0 190.0 140.0 222 140.0" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
+<text x="89" y="145" font-size="14" text-anchor="middle" fill="#1f2328">NoobAI</text>
+<path d="M158 140 L222 140" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
 <rect x="228" y="120" width="176" height="40" rx="9" fill="#e9f6d6" stroke="#5a8f00" stroke-width="1.5" filter="url(#s)"/>
-<text x="316.0" y="145.0" font-size="14" text-anchor="middle" fill="#1f2328">UNet engine</text>
+<text x="316" y="145" font-size="14" text-anchor="middle" fill="#1f2328">UNet engine</text>
 <rect x="24" y="174" width="130" height="40" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5" filter="url(#s)"/>
-<text x="89.0" y="199.0" font-size="14" text-anchor="middle" fill="#1f2328">Pony</text>
-<path d="M158 194.0 C190.0 194.0 190.0 194.0 222 194.0" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
+<text x="89" y="199" font-size="14" text-anchor="middle" fill="#1f2328">Pony</text>
+<path d="M158 194 L222 194" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
 <rect x="228" y="174" width="176" height="40" rx="9" fill="#e9f6d6" stroke="#5a8f00" stroke-width="1.5" filter="url(#s)"/>
-<text x="316.0" y="199.0" font-size="14" text-anchor="middle" fill="#1f2328">UNet engine</text>
+<text x="316" y="199" font-size="14" text-anchor="middle" fill="#1f2328">UNet engine</text>
 <rect x="24" y="236" width="130" height="40" rx="9" fill="#fff8c5" stroke="#bf8700" stroke-width="1.5" filter="url(#s)"/>
-<text x="89.0" y="261.0" font-size="14" text-anchor="middle" fill="#1f2328">LoRA</text>
-<path d="M158 256.0 C190.0 256.0 190.0 256.0 222 256.0" fill="none" stroke="#bf8700" stroke-width="1.75" stroke-linecap="round" marker-end="url(#ha)"/>
+<text x="89" y="261" font-size="14" text-anchor="middle" fill="#1f2328">LoRA</text>
+<path d="M158 256 L222 256" fill="none" stroke="#bf8700" stroke-width="1.75" stroke-linecap="round" marker-end="url(#ha)"/>
 <rect x="228" y="236" width="176" height="40" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5" filter="url(#s)"/>
-<text x="316.0" y="261.0" font-size="14" text-anchor="middle" fill="#1f2328">Converted LoRA</text>
-<rect x="24" y="290" width="130" height="40" rx="9" fill="#f6efff" stroke="#8250df" stroke-width="1.5" filter="url(#s)"/>
-<text x="89.0" y="315.0" font-size="14" text-anchor="middle" fill="#1f2328">VAE</text>
-<path d="M158 310.0 C190.0 310.0 190.0 310.0 222 310.0" fill="none" stroke="#8250df" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hp)"/>
+<text x="316" y="261" font-size="14" text-anchor="middle" fill="#1f2328">Converted LoRA</text>
+<rect x="24" y="290" width="130" height="40" rx="9" fill="#e6f7f8" stroke="#1b7c83" stroke-width="1.5" filter="url(#s)"/>
+<text x="89" y="315" font-size="14" text-anchor="middle" fill="#1f2328">ControlNet</text>
+<path d="M158 310 L222 310" fill="none" stroke="#1b7c83" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hc)"/>
 <rect x="228" y="290" width="176" height="40" rx="9" fill="#fff1e5" stroke="#d1662b" stroke-width="1.5" filter="url(#s)"/>
-<text x="316.0" y="315.0" font-size="14" text-anchor="middle" fill="#1f2328">PyTorch</text>
-<rect x="452.5" y="1" width="427" height="355" rx="14" fill="url(#bg)" stroke="#d0d7de"/>
+<text x="316" y="315" font-size="14" text-anchor="middle" fill="#1f2328">PyTorch</text>
+<rect x="24" y="344" width="130" height="40" rx="9" fill="#f6efff" stroke="#8250df" stroke-width="1.5" filter="url(#s)"/>
+<text x="89" y="369" font-size="14" text-anchor="middle" fill="#1f2328">VAE</text>
+<path d="M158 364 L222 364" fill="none" stroke="#8250df" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hp)"/>
+<rect x="228" y="344" width="176" height="40" rx="9" fill="#fff1e5" stroke="#d1662b" stroke-width="1.5" filter="url(#s)"/>
+<text x="316" y="369" font-size="14" text-anchor="middle" fill="#1f2328">PyTorch</text>
+<rect x="452.5" y="1" width="427" height="409" rx="14" fill="url(#bg)" stroke="#d0d7de"/>
 <circle cx="482" cy="33" r="5" fill="#5a8f00"/>
 <text x="496" y="39" font-size="17" font-weight="600" fill="#1f2328">This fork</text>
 <line x1="453" y1="52" x2="879" y2="52" stroke="#e1e6eb"/>
-<rect x="680" y="66" width="176" height="264" rx="12" fill="#f3faea" stroke="#8fc23a" stroke-width="1.5" stroke-dasharray="5 4"/>
-<text x="768.0" y="93" font-size="15" font-weight="600" text-anchor="middle" fill="#1f2328">SDXL engines</text>
-<rect x="706.0" y="132" width="132" height="52" rx="9" fill="#e9f6d6" stroke="#5a8f00" stroke-width="1.5" opacity="0.45"/>
-<rect x="702.0" y="136" width="132" height="52" rx="9" fill="#e9f6d6" stroke="#5a8f00" stroke-width="1.5" opacity="0.7"/>
-<rect x="698.0" y="140" width="132" height="52" rx="9" fill="#e9f6d6" stroke="#5a8f00" stroke-width="1.5" filter="url(#s)"/>
-<text x="764.0" y="171.0" font-size="14" font-weight="600" text-anchor="middle" fill="#1f2328">UNet</text>
-<rect x="706.0" y="252" width="132" height="52" rx="9" fill="#f6efff" stroke="#8250df" stroke-width="1.5" opacity="0.45"/>
-<rect x="702.0" y="256" width="132" height="52" rx="9" fill="#f6efff" stroke="#8250df" stroke-width="1.5" opacity="0.7"/>
-<rect x="698.0" y="260" width="132" height="52" rx="9" fill="#f6efff" stroke="#8250df" stroke-width="1.5" filter="url(#s)"/>
-<text x="764.0" y="291.0" font-size="14" font-weight="600" text-anchor="middle" fill="#1f2328">VAE</text>
+<rect x="680" y="66" width="176" height="318" rx="12" fill="#f3faea" stroke="#8fc23a" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="768" y="93" font-size="15" font-weight="600" text-anchor="middle" fill="#1f2328">SDXL engines</text>
+<text x="768" y="111" font-size="11.5" text-anchor="middle" fill="#57606a">one set per architecture</text>
+<rect x="706" y="158" width="132" height="58" rx="9" fill="#e9f6d6" stroke="#5a8f00" stroke-width="1.5" opacity="0.45"/>
+<rect x="702" y="162" width="132" height="58" rx="9" fill="#e9f6d6" stroke="#5a8f00" stroke-width="1.5" opacity="0.7"/>
+<rect x="698" y="166" width="132" height="58" rx="9" fill="#e9f6d6" stroke="#5a8f00" stroke-width="1.5" filter="url(#s)"/>
+<text x="764" y="200" font-size="14" font-weight="600" text-anchor="middle" fill="#1f2328">UNet</text>
+<rect x="706" y="302" width="132" height="54" rx="9" fill="#f6efff" stroke="#8250df" stroke-width="1.5" opacity="0.45"/>
+<rect x="702" y="306" width="132" height="54" rx="9" fill="#f6efff" stroke="#8250df" stroke-width="1.5" opacity="0.7"/>
+<rect x="698" y="310" width="132" height="54" rx="9" fill="#f6efff" stroke="#8250df" stroke-width="1.5" filter="url(#s)"/>
+<text x="764" y="342" font-size="14" font-weight="600" text-anchor="middle" fill="#1f2328">VAE</text>
 <rect x="476" y="66" width="130" height="40" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5" filter="url(#s)"/>
-<text x="541.0" y="91.0" font-size="14" text-anchor="middle" fill="#1f2328">Illustrious</text>
-<path d="M610 86.0 C651.0 86.0 651.0 152 692.0 152" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
+<text x="541" y="91" font-size="14" text-anchor="middle" fill="#1f2328">Illustrious</text>
+<path d="M610 86 C651 86 651 176 692 176" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
 <rect x="476" y="120" width="130" height="40" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5" filter="url(#s)"/>
-<text x="541.0" y="145.0" font-size="14" text-anchor="middle" fill="#1f2328">NoobAI</text>
-<path d="M610 140.0 C651.0 140.0 651.0 161 692.0 161" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
+<text x="541" y="145" font-size="14" text-anchor="middle" fill="#1f2328">NoobAI</text>
+<path d="M610 140 C651 140 651 185 692 185" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
 <rect x="476" y="174" width="130" height="40" rx="9" fill="#ffffff" stroke="#d0d7de" stroke-width="1.5" filter="url(#s)"/>
-<text x="541.0" y="199.0" font-size="14" text-anchor="middle" fill="#1f2328">Pony</text>
-<path d="M610 194.0 C651.0 194.0 651.0 170 692.0 170" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
+<text x="541" y="199" font-size="14" text-anchor="middle" fill="#1f2328">Pony</text>
+<path d="M610 194 C651 194 651 195 692 195" fill="none" stroke="#8c959f" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hg)"/>
 <rect x="476" y="236" width="130" height="40" rx="9" fill="#fff8c5" stroke="#bf8700" stroke-width="1.5" filter="url(#s)"/>
-<text x="541.0" y="261.0" font-size="14" text-anchor="middle" fill="#1f2328">LoRAs</text>
-<path d="M610 256.0 C651.0 256.0 651.0 180 692.0 180" fill="none" stroke="#bf8700" stroke-width="1.75" stroke-linecap="round" marker-end="url(#ha)"/>
-<rect x="476" y="290" width="130" height="40" rx="9" fill="#f6efff" stroke="#8250df" stroke-width="1.5" filter="url(#s)"/>
-<text x="541.0" y="315.0" font-size="14" text-anchor="middle" fill="#1f2328">VAE</text>
-<path d="M610 310.0 C651.0 310.0 651.0 286.0 692.0 286.0" fill="none" stroke="#8250df" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hp)"/>
+<text x="541" y="261" font-size="14" text-anchor="middle" fill="#1f2328">LoRAs</text>
+<path d="M610 256 C651 256 651 205 692 205" fill="none" stroke="#bf8700" stroke-width="1.75" stroke-linecap="round" marker-end="url(#ha)"/>
+<rect x="476" y="290" width="130" height="40" rx="9" fill="#e6f7f8" stroke="#1b7c83" stroke-width="1.5" filter="url(#s)"/>
+<text x="541" y="315" font-size="14" text-anchor="middle" fill="#1f2328">ControlNet</text>
+<path d="M610 310 C654 310 654 215 692 215" fill="none" stroke="#1b7c83" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hc)"/>
+<rect x="476" y="344" width="130" height="40" rx="9" fill="#f6efff" stroke="#8250df" stroke-width="1.5" filter="url(#s)"/>
+<text x="541" y="369" font-size="14" text-anchor="middle" fill="#1f2328">VAE</text>
+<path d="M610 364 C651 364 651 337 692 337" fill="none" stroke="#8250df" stroke-width="1.75" stroke-linecap="round" marker-end="url(#hp)"/>
 </svg>
