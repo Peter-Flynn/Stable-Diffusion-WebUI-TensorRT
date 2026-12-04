@@ -20,7 +20,7 @@ import warnings
 import torch
 import torch.nn.functional as F
 
-from . import common, compat, dit, fresh, quant, speed, store
+from . import common, compat, fresh, quant, speed, staging, store
 from .arch import Arch, unet_config
 from .common import duration, gib, logger
 
@@ -318,7 +318,7 @@ def _weightless_graph(
 
     scale_regions = []
     for elem_type, items in scale_groups.items():
-        region_base = compat.align16(end)
+        region_base = staging.align16(end)
         region_end = region_base
         for s_idx, (value, _) in enumerate(items):
             off = region_base + s_idx * PLACEHOLDER_STRIDE
@@ -351,7 +351,7 @@ def _weightless_graph(
 
 
 def _loaded_shapes(patcher) -> dict:
-    return {k: list(compat.logical_shape(v)) for k, v in compat.module_params(patcher.model.diffusion_model).items()}
+    return {k: list(staging.logical_shape(v)) for k, v in compat.module_params(patcher.model.diffusion_model).items()}
 
 
 def _finish_export(model) -> dict:

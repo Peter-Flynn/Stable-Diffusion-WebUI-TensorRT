@@ -10,7 +10,7 @@ import sys
 
 import torch
 
-from . import common, compat, diagnostics, dit_specs, guards, profiles, refits, sampling, strips, torch_fallback, trt_model, vae_run
+from . import common, compat, diagnostics, dit_specs, guards, profiles, refits, sampling, staging, strips, torch_fallback, trt_model, vae_run
 from .common import logger, notify
 from .diagnostics import (  # noqa: F401 — public re-exports for ui.py & scripts/tensorrt_extension.py
     AUTOMATIC,
@@ -19,22 +19,17 @@ from .diagnostics import (  # noqa: F401 — public re-exports for ui.py & scrip
     INFOTEXT,
     QUALITY,
     SPEED_HACKS,
-    TRT_INFOTEXT_KEYS,
-    SpeedHacksOption,
-    TrtUnet,
     last_run_snapshot,
     list_unets,
     record_vae_event,
     setting,
-    speed_settings,
 )
-from .sampling import Fallback, Pass, _CallTorch
+from .sampling import Fallback, Pass
+from .torch_fallback import _CallTorch
 from .trt_model import (  # noqa: F401 — public re-exports for ui.py & external callers
     DoesNotFit,
-    TensorRTUNet,
     TrtModel,
     memory_snapshot,
-    model_for,
 )
 
 _pass = None
@@ -612,7 +607,7 @@ def new_generation(p=None):
     else:
         refits.trim()
         strips.trim_pinned()
-        compat.trim_pin_pool()
+        staging.trim_pin_pool()
         vae_run.prewarm()
     try:
         install_hooks()

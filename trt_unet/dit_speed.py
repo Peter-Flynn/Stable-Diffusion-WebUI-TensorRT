@@ -14,7 +14,6 @@ from .dit_math import (
     freqca_forecast,
     from_x0,
     propagation_gain,
-    sigma_from_timesteps,  # noqa: F401 — used by sampling.py
     tier_policy,
     to_x0,
     vde_decompose,

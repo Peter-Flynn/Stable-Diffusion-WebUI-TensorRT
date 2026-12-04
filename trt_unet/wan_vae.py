@@ -231,10 +231,6 @@ def strip_bounds(cfg: dict, main_span, limit_h: int, *, encoding: bool = False) 
     return min_h, max_h, top_h, bot_h, max_h >= max(min_h, top_h + bot_h + 2)
 
 
-# ---------------------------------------------------------------------------
-# Pure-2D ONNX-traceable Wan2D & Wan22 modules (supports exact linear Scaled-FP16)
-# ---------------------------------------------------------------------------
-
 def _patchify_2d(x: torch.Tensor, ps: int) -> torch.Tensor:
     if ps <= 1:
         return x
@@ -536,10 +532,6 @@ def fresh_module(cfg: dict, device, dtype, *, encoding: bool = False, scale_expo
         return compat.materialize_shared(m.to(dtype=dtype), device)
     return m.to(device=device, dtype=dtype).eval()
 
-
-# ---------------------------------------------------------------------------
-# Weight mapping, canonical shapes/digest, & Scaled-FP16 bias policy
-# ---------------------------------------------------------------------------
 
 def _map_resblock(out: dict, dst_prefix: str, src_prefix: str, src_state: dict):
     out[f"{dst_prefix}.norm1.gamma"] = f"{src_prefix}.residual.0.gamma"

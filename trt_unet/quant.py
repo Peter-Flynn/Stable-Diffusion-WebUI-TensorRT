@@ -10,7 +10,7 @@ import types
 import torch
 import torch.nn.functional as F
 
-from . import common, compat
+from . import common, staging
 
 AUTO = "auto"
 BF16 = "bf16"
@@ -199,7 +199,7 @@ def param_count(module) -> int:
     for p in module.parameters():
         if id(p) not in seen:
             seen.add(id(p))
-            total += int(math.prod(compat.logical_shape(p)))
+            total += int(math.prod(staging.logical_shape(p)))
     return total
 
 
@@ -329,7 +329,7 @@ def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
         w_name = f"{mod_name}.weight" if mod_name else "weight"
         b_entry = backup.get("diffusion_model." + w_name)
         w = getattr(b_entry, "weight", b_entry) if b_entry is not None else w_param
-        shape = compat.logical_shape(w)
+        shape = staging.logical_shape(w)
         if len(shape) != 2 or shape[0] < MIN_QUANT_DIM or shape[1] < MIN_QUANT_DIM:
             continue
         entry = (w_name, w, mod, shape)
@@ -343,7 +343,7 @@ def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
     native_counts = {FP4: [0, 0], MXFP8: [0, 0], INT8: [0, 0]}
     int8_skips = _arch_opt(arch, "int8_skip_substrings")
     for w_name, w, mod, shape in entries:
-        fmt, lbl = compat.layer_quant_format(w, mod)
+        fmt, lbl = staging.layer_quant_format(w, mod)
         counts[fmt] = counts.get(fmt, 0) + 1
         if fmt is not None and lbl and fmt not in labels:
             labels[fmt] = lbl
@@ -781,7 +781,7 @@ def sanitize_fp4_block_scales(
         safe_gs = torch.ones((), device=dev, dtype=gs_dt)
         zero_all, flip_all = zero_blk, neg_blk
     else:
-        safe_gs, zero_gs, neg_gs = compat.sanitize_float_scale(gscale.to(device=dev, dtype=torch.float32).reshape(()), gs_dt)
+        safe_gs, zero_gs, neg_gs = staging.sanitize_float_scale(gscale.to(device=dev, dtype=torch.float32).reshape(()), gs_dt)
         safe_gs = safe_gs.reshape(())
         zero_all = zero_blk | zero_gs
         flip_all = neg_blk ^ neg_gs
@@ -851,7 +851,7 @@ def quantize_for_refit(
     # Guard against views aliasing caller storage (e.g. already-transposed view where .t().contiguous() is zero-copy).
     owned = (in_place and w.is_contiguous()) or not common.same_storage(w, weight_fp32)
     div = lambda t, s: t.div_(s) if owned else (t / s)
-    min_scale = compat.min_scale_for(scale_dtype)
+    min_scale = staging.min_scale_for(scale_dtype)
     reduce_dim = 0 if transposed else 1
     if kind == MXFP8:
         blocks, blk_dim = _blocks(w, MXFP8_BLOCK_SIZE, transposed, "MXFP8")
@@ -879,7 +879,7 @@ def quantize_for_refit(
         blocks, blk_dim = _blocks(w, FP4_BLOCK_SIZE, transposed, "FP4")
         gs_dt = gscale_dtype or torch.bfloat16
         blk_amax = _amax(blocks, blk_dim)
-        w_gs = (blk_amax.amax() / 2688.0).clamp_min(compat.min_scale_for(gs_dt)).to(gs_dt).reshape(())
+        w_gs = (blk_amax.amax() / 2688.0).clamp_min(staging.min_scale_for(gs_dt)).to(gs_dt).reshape(())
         gs_f = w_gs.float()
         w_sf = (blk_amax / (6.0 * gs_f)).clamp(_FP8_MIN_POS, 448.0).to(torch.float8_e4m3fn).contiguous()
         q_f = div(blocks, (w_sf.float() * gs_f).unsqueeze(blk_dim))
@@ -887,18 +887,18 @@ def quantize_for_refit(
     raise ValueError(f"Unsupported quantization kind {kind!r}")
 
 
-def _calib_stager(source, dev: torch.device) -> compat.WeightStager:
+def _calib_stager(source, dev: torch.device) -> staging.WeightStager:
     if dev.type != "cuda":
-        return compat.WeightStager(dev)
+        return staging.WeightStager(dev)
     max_cpu = max_unpinned = 0
     for name in source.params:
-        plan = compat.staging_plan(source.base(name))
-        packed = compat.plan_pack(plan[0], dev, dry=True) if plan is not None else None
+        plan = staging.staging_plan(source.base(name))
+        packed = staging.plan_pack(plan[0], dev, dry=True) if plan is not None else None
         if packed is not None:
             max_cpu = max(max_cpu, packed[1])
             max_unpinned = max(max_unpinned, packed[2])
     if max_cpu < (256 << 10):
-        return compat.WeightStager(dev)
+        return staging.WeightStager(dev)
     try:
         free_b = int(torch.cuda.mem_get_info(dev)[0])
     except Exception:
@@ -906,8 +906,8 @@ def _calib_stager(source, dev: torch.device) -> compat.WeightStager:
     vram_cap = max(0, free_b // 4) if free_b else (160 << 20)
     cap = min(max_cpu, 160 << 20, vram_cap)
     if vram_cap < (4 << 20) or cap < (256 << 10):
-        return compat.WeightStager(dev)
-    return compat.WeightStager(dev, cap, min(cap, max_unpinned), dual_gpu=False)
+        return staging.WeightStager(dev)
+    return staging.WeightStager(dev, cap, min(cap, max_unpinned), dual_gpu=False)
 
 
 def _calib_small_cache(source, dev: torch.device) -> dict:
@@ -919,7 +919,7 @@ def _calib_small_cache(source, dev: torch.device) -> dict:
         if source.is_patched(name):
             continue
         raw = source.base(name)
-        if type(raw) is torch.Tensor and raw.numel() <= 65536 and not compat.is_quantized_weight(raw) and not compat.is_plain_fp8_tensor(raw):
+        if type(raw) is torch.Tensor and raw.numel() <= 65536 and not staging.is_quantized_weight(raw) and not staging.is_plain_fp8_tensor(raw):
             if source.converters.get(name) is None and not source._has_module_scale(name):
                 out[name] = raw if raw.device == dev else raw.to(dev, non_blocking=True)
     return out
@@ -928,10 +928,10 @@ def _calib_small_cache(source, dev: torch.device) -> dict:
 class _CalibProxy:
     """Non-mutating layer-streaming proxy around a DiT module for 1-shot FP8/INT8/NVFP4 activation calibration."""
 
-    def __init__(self, mod, prefix: str, source, device=None, dtype: torch.dtype = None, stats: dict = None, staging: compat.WeightStager = None, small: dict = None, amax_memo: list = None):
+    def __init__(self, mod, prefix: str, source, device=None, dtype: torch.dtype = None, stats: dict = None, stager: staging.WeightStager = None, small: dict = None, amax_memo: list = None):
         self._mod = mod
         self._prefix = prefix
-        self._ctx = source if isinstance(source, tuple) else (source, device, dtype, stats, staging, small or {}, amax_memo if amax_memo is not None else [])
+        self._ctx = source if isinstance(source, tuple) else (source, device, dtype, stats, stager, small or {}, amax_memo if amax_memo is not None else [])
 
     def _child_prefix(self, key) -> str:
         return f"{self._prefix}.{key}" if self._prefix else str(key)
@@ -940,15 +940,15 @@ class _CalibProxy:
         return type(self)(child, self._child_prefix(key), self._ctx)
 
     def _load(self, p_name: str, dtype: torch.dtype, *, use_staging: bool = False, cast_plain: bool = True):
-        source, dev, _, _, staging, small, _ = self._ctx
+        source, dev, _, _, stager, small, _ = self._ctx
         cached = small.get(p_name)
         if cached is not None:
             return cached.to(dtype) if (cast_plain and cached.dtype != dtype) else cached
         base_t = source.base(p_name)
-        if use_staging and staging is not None:
-            t_dev = staging.stage(base_t)
+        if use_staging and stager is not None:
+            t_dev = stager.stage(base_t)
         else:
-            t_dev = base_t if (isinstance(base_t, torch.Tensor) and base_t.device == dev) else compat.move_weight(base_t, dev)
+            t_dev = base_t if (isinstance(base_t, torch.Tensor) and base_t.device == dev) else staging.move_weight(base_t, dev)
         if source.needs_gpu(p_name, dtype):
             return source.apply_on_gpu(p_name, t_dev, dtype, device=dev)
         return t_dev.to(dtype) if cast_plain else t_dev
@@ -1010,7 +1010,7 @@ class _CalibProxy:
         mod = self._mod
         if isinstance(mod, torch.nn.Linear) or (type(mod).__name__ == "Linear" and hasattr(mod, "weight") and hasattr(mod, "bias")):
             x = args[0]
-            source, dev, dtype, stats, staging, _, _ = self._ctx
+            source, dev, dtype, stats, stager, _, _ = self._ctx
             w_name = f"{self._prefix}.weight"
             if stats is not None and x.is_floating_point():
                 mx = self._x_amax(x)
@@ -1022,7 +1022,7 @@ class _CalibProxy:
             fast_items = source.fast_lora(w_name) if callable(getattr(source, "fast_lora", None)) else None
             if fast_items is not None:
                 base_t = source.base(w_name)
-                w_dev = staging.stage(base_t) if staging is not None else (base_t if base_t.device == dev else compat.move_weight(base_t, dev))
+                w_dev = stager.stage(base_t) if stager is not None else (base_t if base_t.device == dev else staging.move_weight(base_t, dev))
                 w = w_dev if w_dev.dtype == dtype else w_dev.to(dtype)
                 x_in = x if x.dtype == w.dtype else x.to(w.dtype)
                 out = F.linear(x_in, w, b)
@@ -1156,9 +1156,9 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
     dm, stats = source.module, {}
     sigmas, x_stds = (0.95, 0.50, 0.08), (1.0, 0.85, 0.70)
     with common.on_device(dev):
-        staging = _calib_stager(source, dev)
+        stager = _calib_stager(source, dev)
         small = _calib_small_cache(source, dev)
-        proxy = _CalibProxy(dm, "", source, dev, dtype, stats, staging=staging, small=small)
+        proxy = _CalibProxy(dm, "", source, dev, dtype, stats, stager=stager, small=small)
         gen = torch.Generator(device=dev).manual_seed(0)
         try:
             with torch.inference_mode():
@@ -1193,7 +1193,7 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
         finally:
             proxy._ctx[6].clear()
             small.clear()
-            staging.release()
+            stager.release()
 
     amaxes = {w_name: float(mx) for w_name, mx in zip(keys, vals) if math.isfinite(mx) and mx > 0.0}
     if amaxes:

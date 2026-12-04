@@ -51,10 +51,6 @@ class DitSpec:
             object.__setattr__(self, "input_names", lambda _a, _ks=ks: list(_ks))
 
 
-# ---------------------------------------------------------------------------
-# Shared helper builders & flat-token spec factory
-# ---------------------------------------------------------------------------
-
 def _base_axes(arch, *, flat: bool = False) -> dict:
     if flat:
         s_axes = {0: "batch", 1: "img_tokens"}
@@ -188,10 +184,6 @@ def _flat_ops(
     )
 
 
-# ---------------------------------------------------------------------------
-# 1. Anima
-# ---------------------------------------------------------------------------
-
 def _detect_anima(module, config, ratio):
     if ratio not in (None, 8):
         return None
@@ -221,10 +213,6 @@ def _anima_extract_call(module, arch, x, timesteps, context, fps=None, padding_m
         return None
     return x, timesteps, context, None, None, kwargs.get("transformer_options")
 
-
-# ---------------------------------------------------------------------------
-# 2. MOSS-Image
-# ---------------------------------------------------------------------------
 
 def _detect_moss(module, config, ratio):
     if ratio not in (None, 16):
@@ -311,10 +299,6 @@ def _moss_extract_call(module, arch, x, timestep, context, transformer_options={
     return x, timestep, context, None, None, transformer_options
 
 
-# ---------------------------------------------------------------------------
-# 3 & 4. Flux.1 & Flux.2 Klein (shared IntegratedFluxTransformer2DModel class)
-# ---------------------------------------------------------------------------
-
 def _detect_flux(module, config, ratio):
     ps = getattr(module, "patch_size", config.get("patch_size", 2))
     if ps != 2 or ratio not in (None, 8) or getattr(module, "global_modulation", False) or getattr(module, "txt_ids_dims", None) or not getattr(module, "double_blocks", None):
@@ -400,10 +384,6 @@ def _flux_extract_call(module, arch, x, timestep, context, y=None, guidance=None
     return x, timestep, context, y if arch.adm_channels else None, extra or None, transformer_options
 
 
-# ---------------------------------------------------------------------------
-# 5. Chroma
-# ---------------------------------------------------------------------------
-
 def _detect_chroma(module, config, ratio):
     ps = getattr(module, "patch_size", config.get("patch_size", 2))
     if ps != 2 or ratio not in (None, 8) or not getattr(module, "double_blocks", None) or not hasattr(module, "final_layer"):
@@ -453,10 +433,6 @@ def _chroma_extract_call(module, arch, x, timestep, context, guidance=None, cont
         return None
     return x, timestep, context, None, {"guidance": guidance if guidance is not None else torch.zeros_like(timestep)}, transformer_options
 
-
-# ---------------------------------------------------------------------------
-# 6. Lumina2 & Z-Image (NextDiT)
-# ---------------------------------------------------------------------------
 
 def _detect_lumina2(module, config, ratio):
     ps = getattr(module, "patch_size", config.get("patch_size", 2))
@@ -522,10 +498,6 @@ def _lumina2_extract_call(module, arch, x, timesteps, context, num_tokens=None, 
     return x, timesteps, context, None, None, transformer_options
 
 
-# ---------------------------------------------------------------------------
-# 7. Qwen-Image (20B)
-# ---------------------------------------------------------------------------
-
 def _detect_qwen(module, config, ratio):
     ps = getattr(module, "patch_size", config.get("patch_size", 2))
     if ps != 2 or ratio not in (None, 8) or not getattr(module, "transformer_blocks", None) or not (hasattr(module, "norm_out") and hasattr(module, "proj_out")):
@@ -550,10 +522,6 @@ def _qwen_extract_call(module, arch, x, timesteps, context, attention_mask=None,
     extra = {"ref_latents_method": kwargs["ref_latents_method"]} if kwargs.get("ref_latents_method") is not None else None
     return x, timesteps, context, None, extra, transformer_options
 
-
-# ---------------------------------------------------------------------------
-# 8. Qwen-Image 2.1 (7B)
-# ---------------------------------------------------------------------------
 
 def _detect_qwen21(module, config, ratio):
     if ratio not in (None, 16) or not getattr(module, "transformer_blocks", None):
@@ -640,10 +608,6 @@ def _qwen21_extract_call(module, arch, x, timesteps, context, ref_latents=None, 
     return x, timesteps, context, None, extra or None, transformer_options
 
 
-# ---------------------------------------------------------------------------
-# 9. Krea 2 (16B)
-# ---------------------------------------------------------------------------
-
 def _detect_krea2(module, config, ratio):
     ps = getattr(module, "patch", config.get("patch", 2))
     if ps != 2 or ratio not in (None, 8) or not getattr(module, "blocks", None) or not hasattr(module, "txtfusion"):
@@ -666,10 +630,6 @@ def _krea2_extract_call(module, arch, x, timesteps, context, attention_mask=None
         return None
     return x, timesteps, context, None, None, transformer_options
 
-
-# ---------------------------------------------------------------------------
-# 10. PixelDiT (PidNet)
-# ---------------------------------------------------------------------------
 
 def _detect_pid(module, config, ratio):
     if ratio not in (None, 1) or not (hasattr(module, "lq_proj") and getattr(module, "patch_blocks", None) and getattr(module, "pixel_blocks", None) and hasattr(module, "pixel_embedder")):
@@ -828,10 +788,6 @@ def _pid_extract_call(module, arch, x, timesteps, context=None, attention_mask=N
         context = context[:, :txt_max, :]
     return x, timesteps, context, None, {"lq_latent": lq_latent, "degrade_sigma": degrade_sigma}, transformer_options
 
-
-# ---------------------------------------------------------------------------
-# Registry
-# ---------------------------------------------------------------------------
 
 SPECS = {
     s.kind: s

@@ -7,12 +7,21 @@ import sys
 
 import torch
 
-from . import common, compat, guards, refits, trt_model
+from . import common, compat, guards, profiles, refits, staging, trt_model, working
 from .common import inference_mode, logger
 from .weights import EffectiveWeights
 
 _BackupWeight = collections.namedtuple("Dimension", ["weight", "inplace_update"])
 _MISSING = object()
+
+
+class _CallTorch(Exception):
+    # Raised by Pass.run to run a call on PyTorch (either side-by-side with a resident engine or while paused in _torch_mode).
+    pass
+
+
+def unexpected(error):  # the error, for its traceback, unless a RuntimeError: those messages are complete on their own
+    return None if isinstance(error, RuntimeError) else error
 
 
 @inference_mode
@@ -156,7 +165,7 @@ class TorchFallbackMixin:
         self.weights.refresh()
         use_lora = bool(patches) and self.weights.patches is patches and self.weights.module is getattr(model, "diffusion_model", None)
         prefix_dm = "diffusion_model."
-        align256, align16 = lambda n: (n + 255) & ~255, compat.align16
+        align256, align16 = lambda n: (n + 255) & ~255, staging.align16
         safe_dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64, torch.int32, torch.int64, torch.uint8, torch.int8)
         lora_dtypes = (torch.float16, torch.bfloat16, torch.float32)
 
@@ -244,7 +253,7 @@ class TorchFallbackMixin:
             with common.on_device(dev):
                 slabs = [torch.empty(s_total, dtype=torch.uint8, device=dev) for s_total in slab_sizes]
                 chunk = min(slab_cap, total_aligned)
-                pin_backing = compat.acquire_pins(chunk)
+                pin_backing = staging.acquire_pins(chunk)
                 pins = [s[:chunk] for s in pin_backing]
                 max_lora_bytes = max(
                     (
@@ -300,7 +309,7 @@ class TorchFallbackMixin:
                         sview = slabs[slab_idx][off_s : off_s + nb].view(d.dtype).view(d.shape)
                         base_end = align16(nb)
                         l_tensors = [t if (t.is_cuda or t.is_contiguous()) else t.contiguous() for u, dn, _ in items for t in (u, dn)]
-                        packed = compat.plan_pack(l_tensors, dev) if any(not t.is_cuda for t in l_tensors) else None
+                        packed = staging.plan_pack(l_tensors, dev) if any(not t.is_cuda for t in l_tensors) else None
                         offsets, l_total, l_pin = packed if packed is not None else (None, 0, 0)
                         if base_end + l_pin > chunk:
                             return None, sview, d, items, full_key, p
@@ -310,16 +319,16 @@ class TorchFallbackMixin:
                         pbuf = pins[sl]
                         pbuf[:nb].view(d.dtype).view(d.shape).copy_(d)
                         if l_pin > 0:
-                            compat.fill_pinned(l_tensors, offsets, pbuf[base_end:])
+                            staging.fill_pinned(l_tensors, offsets, pbuf[base_end:])
                         with torch.cuda.stream(copy_stream):
                             if lora_used[sl]:
                                 copy_stream.wait_event(ev_lora_use[sl])
                             slabs[slab_idx][off_s : off_s + nb].copy_(pbuf[:nb], non_blocking=True)
                             if l_total > 0:
-                                compat.dma_packed(l_tensors, offsets, l_total, l_pin, lora_gbufs[sl], pbuf[base_end:] if l_pin > 0 else None)
+                                staging.dma_packed(l_tensors, offsets, l_total, l_pin, lora_gbufs[sl], pbuf[base_end:] if l_pin > 0 else None)
                             ev_copy[sl].record(copy_stream)
                         slot_used[sl] = True
-                        gviews = compat.staged_views(l_tensors, offsets, lora_gbufs[sl]) if l_total > 0 else l_tensors
+                        gviews = staging.staged_views(l_tensors, offsets, lora_gbufs[sl]) if l_total > 0 else l_tensors
                         g_items = [(gviews[2 * i], gviews[2 * i + 1], sc) for i, (_, _, sc) in enumerate(items)]
                         return sl, sview, d, g_items, full_key, p
 
@@ -366,7 +375,7 @@ class TorchFallbackMixin:
                             streams_ok = False
                 synced = streams_ok
             if synced and pin_backing is not None:
-                compat.release_pins(pin_backing)
+                staging.release_pins(pin_backing)
             if failed:
                 if mutated and self._torch_snap is not None:
                     with contextlib.suppress(Exception):
@@ -428,6 +437,168 @@ class TorchFallbackMixin:
             self.weights.refresh(keep_act_scales=self._lora_transitioned)
         with contextlib.suppress(Exception):
             common.mm().soft_empty_cache(force=True)
+
+    def _torch_act_bytes(self, shape: tuple) -> int:
+        sb, sh, sw, _ = shape
+        prec = self.model.record.precision if self.model is not None else None
+        kw = {"precision": prec} if prec is not None else {}
+        est = working.call_bytes(self.arch, self.patcher, sb, sw * self.arch.downscale, sh * self.arch.downscale, **kw)
+        full_shape = list(self.arch.latent_shape(sb, sh, sw, self.channels))
+        with contextlib.suppress(Exception):
+            model = self.patcher.model
+            fn = getattr(type(model), "memory_required", None)
+            if callable(fn):
+                pt = fn(model, full_shape)
+            else:
+                saved = model.__dict__.pop("memory_required", _MISSING)
+                try:
+                    pt = self.patcher.memory_required(full_shape)
+                finally:
+                    if saved is not _MISSING:
+                        model.__dict__["memory_required"] = saved
+            if pt and pt != float("inf"):
+                est = max(est, int(pt))
+        return est
+
+    def _can_coexist_torch(self, dev, shape: tuple) -> tuple:
+        if self._no_coexist or self.model is None:
+            return False, 0, 0
+        headroom = max(common.padded(self._anchor_act_bytes()), common.padded(self._torch_act_bytes(shape)), 1024 << 20)
+        missing = 0 if self._torch_partial else max(0, self.patcher.model_size() - self.patcher.loaded_size())
+        want = headroom + missing
+        return trt_model.obtainable(dev, keep=[self.patcher, *self._cnet_models], engines=False, at_least=want) >= want, headroom, missing
+
+    def _ensure_torch_loaded(self, dev, act_room: int, missing: int, keep, *, partial_ok: bool, err_msg: str):
+        if not self._torch_partial and missing > 0:
+            loading = False
+            try:
+                had = common.make_room(missing + act_room, dev, keep)
+                budget = min(max(0, had - act_room), missing) if partial_ok else missing
+                if budget > 0:
+                    self._snapshot_torch_cpu()
+                    full = budget >= missing
+                    loading = True
+                    with torch.inference_mode():
+                        if full:
+                            self._fast_load_torch_unet(dev)
+                        # +1 MiB triggers reForge's full_load branch (strict >), avoiding lowvram tail-module loops.
+                        loaded = self.patcher.partially_load(dev, extra_memory=missing + (1 << 20) if full else budget)
+                    self._torch_partial = loaded > 0
+            except BaseException as e:
+                if loading:
+                    self._rollback_torch_load()
+                if not isinstance(e, Exception):
+                    raise
+                common.clear_traceback(e)
+                if not loading:
+                    self._unload_torch_weights(force=True)
+                logger.debug(f"{err_msg}: {e}")
+                self.fall_back(f"{err_msg} ({e})", unexpected(e))
+        elif self._torch_partial and common.free(dev, at_least=act_room) < act_room:
+            common.make_room(act_room, dev, keep)
+
+    def _call_torch(self, why: str, shape: tuple):
+        dev = common.device()
+        if self.model is not None and self.model.loaded:
+            self.model.engine.release_activations()
+        coexist, headroom, missing = self._can_coexist_torch(dev, shape)
+        if coexist:
+            if not self._torch_logged:
+                self._torch_logged = True
+                logger.info(f"Running side calls on PyTorch while keeping the {self.model.name} in VRAM ({why}).")
+            self._ensure_torch_loaded(
+                dev, headroom, missing, trt_model.loaded_entries(self.patcher, *self._cnet_models, engines=True),
+                partial_ok=False, err_msg=f"Couldn't run a side call beside the {self.model.name}",
+            )
+            raise _CallTorch()
+        self._enter_torch_mode(why, shape)
+        raise _CallTorch()
+
+    def _enter_torch_mode(self, why: str, shape: tuple):
+        name = self.model.name if self.model is not None else "engine"
+        if not self._torch_logged:
+            self._torch_logged = True
+            logger.info(f"Pausing the {name} for PyTorch while mixed sizes run ({why}); TensorRT will resume once sizes settle.")
+        if self.schedule is not None:
+            self.schedule.deep.clear()
+            self.schedule._missed.clear()
+        if self.dit_speed is not None:
+            self.dit_speed.release()
+        self._hold(self.patcher, *self._cnet_models)
+        for m in list(trt_model._models.values()):
+            if m.loaded or m.opened:
+                trt_model.unload(m, keep=m.loaded)
+        self.model = None
+        self._synced.clear()
+        self._torch_mode = True
+        if self._cur_eval_id != self._eval_id:
+            self._cur_eval_id, self._cur_eval_shapes = self._eval_id, []
+        if shape not in self._cur_eval_shapes:
+            self._cur_eval_shapes.append(shape)
+        self._torch_joint_key = None
+        self._torch_stable_evals = 0
+        dev = common.device()
+        missing = max(0, self.patcher.model_size() - self.patcher.loaded_size())
+        sb, _, sh, sw = self.arch.spatial(self.shape)
+        act_room = common.padded(max(self._torch_act_bytes((sb, sh, sw, 0)), self._torch_act_bytes(shape)))
+        self._ensure_torch_loaded(
+            dev, act_room, missing, trt_model.loaded_entries(self.patcher, *self._cnet_models),
+            partial_ok=True, err_msg=f"Couldn't run PyTorch while {name} was paused",
+        )
+
+    def _maybe_resume_torch_mode(self, x, b: int, h: int, w: int, ctx_len: int, cur_shape: tuple, edit_kw: dict = None):
+        if self._eval_id == self._cur_eval_id:
+            if cur_shape not in self._cur_eval_shapes:
+                self._cur_eval_shapes.append(cur_shape)
+            raise _CallTorch()
+        prev_shapes = self._cur_eval_shapes
+        self._cur_eval_id, self._cur_eval_shapes = self._eval_id, [cur_shape]
+        joint = self._joint_record(prev_shapes)
+        if joint is None:
+            self._torch_joint_key, self._torch_stable_evals = None, 0
+            raise _CallTorch()
+        if joint.key == self._torch_joint_key:
+            self._torch_stable_evals += 1
+        else:
+            self._torch_joint_key, self._torch_stable_evals = joint.key, 1
+        multi = len({(sh, sw) for _, sh, sw, _ in prev_shapes}) > 1
+        if self._remaining_steps is None:
+            enough_left = True
+        elif multi:
+            enough_left = self._remaining_steps >= 5
+        elif self._sched is not None:
+            enough_left = self._remaining_steps >= 6
+        else:
+            enough_left = self._remaining_steps * self._evals_per_step >= 16
+        if self._torch_resumes < 2 and enough_left and (multi or self._torch_stable_evals >= 2):
+            ekw = edit_kw if edit_kw is not None else self._edit_dims(h, w)
+            fit_cur = profiles.select(joint.profile_shapes, b, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat, **ekw)
+            if fit_cur is not None:
+                self._resume_from_torch_mode(joint, x, fit_cur[1])
+                slot_idx = next(i for i, (r, j) in enumerate(self.slots) if r.key == joint.key and j == fit_cur[0])
+                return (slot_idx, fit_cur[1], fit_cur[2])
+            self._torch_joint_key, self._torch_stable_evals = None, 0
+        raise _CallTorch()
+
+    def _resume_from_torch_mode(self, record, x, padded: int):
+        self._torch_mode = False
+        self._torch_joint_key = None
+        self._torch_stable_evals = 0
+        self._torch_resumes += 1
+        self._anchor = None
+        self._last_anchor_eval = -1
+        self._evicts_anchor.clear()
+        self._engine_eval.clear()
+        logger.info(f"Resuming TensorRT on the {record.arch.name} {record.label}.")
+        _, _, xh, xw = self.arch.spatial(x.shape)
+        xh, xw = guards.padded_hw(self.arch, xh, xw)
+        try:
+            with self.tracker.park() if self.tracker is not None else contextlib.nullcontext():
+                self._unload_torch_weights()
+                self._activate(record, x, padded=padded, call_shape=(padded, xh, xw))
+        except Exception as e:
+            trt_model.drop_unloaded(record)
+            self.fall_back(f"Couldn't resume the {record.arch.name} {record.label} ({e})", unexpected(e))
 
 
 def needs_async_offload_fix(ldm_ops, mm) -> bool:

@@ -1,6 +1,6 @@
 from modules import script_callbacks, scripts
 
-from trt_unet import runtime, ui
+from trt_unet import api, runtime, ui
 from trt_unet.common import logger
 
 
@@ -33,4 +33,4 @@ else:
     script_callbacks.on_ui_tabs(ui.on_ui_tabs)
     script_callbacks.on_ui_settings(ui.on_ui_settings)
     script_callbacks.on_before_ui(ui.add_xyz_axes)
-    script_callbacks.on_app_started(ui.on_app_started)
+    script_callbacks.on_app_started(api.on_app_started)

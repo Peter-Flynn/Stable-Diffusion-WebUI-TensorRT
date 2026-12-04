@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 
 import torch
 
-from . import common, compat, dit_specs
+from . import common, compat, dit_specs, staging
 
 _IGNORED_CONFIG = {"dtype", "device", "operations", "disable_unet_model_creation"}
 # Left out of the architecture hash: quantized checkpoints share engines with FP16/BF16.
@@ -244,7 +244,7 @@ def detect(patcher=None):
                 continue
             orig = backup.get("diffusion_model." + k)
             orig_w = getattr(orig, "weight", orig) if orig is not None else None
-            shapes.append((k, list(compat.logical_shape(orig_w if orig_w is not None else v))))
+            shapes.append((k, list(staging.logical_shape(orig_w if orig_w is not None else v))))
         shapes.sort()
         family = type(compat.model_config(patcher)).__name__
         digest = hashlib.sha256(json.dumps([sorted((k, repr(v)) for k, v in config.items()), shapes]).encode()).hexdigest()

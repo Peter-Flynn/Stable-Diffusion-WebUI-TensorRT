@@ -9,7 +9,7 @@ import time
 import torch
 
 from . import arch as arch_mod
-from . import common, compat, gpu, quant, refits, store, strips
+from . import common, gpu, quant, refits, staging, store, strips
 from .common import inference_mode, logger, notify
 from .weights import EffectiveWeights
 
@@ -656,7 +656,7 @@ def release_models(clear_ram_cache: bool = True):
     if clear_ram_cache:
         refits.clear()
     gpu.promote_pool(flush=True)
-    compat.trim_pin_pool(force=True)
+    staging.trim_pin_pool(force=True)
     gc.collect()
     common.mm().soft_empty_cache(force=True)
 
@@ -669,7 +669,7 @@ def unload_inactive():
             unload(model, keep=False)
     vae_run.release_all()
     refits.clear()
-    compat.trim_pin_pool(force=True)
+    staging.trim_pin_pool(force=True)
 
 
 def memory_snapshot() -> dict:
@@ -720,5 +720,5 @@ def memory_snapshot() -> dict:
         "vram_free_bytes": vram_free,
         "vram_total_bytes": vram_total,
         "ram_cache": refits.snapshot(),
-        "pinned_host_bytes": int(strips.pinned_bytes() + compat.pin_pool_bytes()),
+        "pinned_host_bytes": int(strips.pinned_bytes() + staging.pin_pool_bytes()),
     }

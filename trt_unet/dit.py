@@ -191,10 +191,6 @@ def _qk_attn(q, k, v, b, n_heads, head_dim, q_norm, k_norm, compute_dtype, rope_
     return _attn_bhsd(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_fn)
 
 
-# ---------------------------------------------------------------------------
-# Anima
-# ---------------------------------------------------------------------------
-
 def _anima_adaln(mod, t_emb: torch.Tensor, t_silu: torch.Tensor) -> torch.Tensor:
     if isinstance(mod, torch.nn.Sequential) and len(mod) >= 2 and isinstance(mod[0], torch.nn.SiLU):
         y = t_silu
@@ -244,10 +240,6 @@ def anima_traceable_forward(module, x: torch.Tensor, timesteps: torch.Tensor, co
     shift_f, scale_f = (_anima_adaln(fl.adaln_modulation, t_emb, t_silu) + adaln_lora[:, :, : 2 * fl.hidden_size]).chunk(2, dim=-1)
     return fl.linear(_adaln_layer_norm_fp32(x_res, scale_f, shift_f, 1e-6, compute_dtype))
 
-
-# ---------------------------------------------------------------------------
-# MOSS-Image
-# ---------------------------------------------------------------------------
 
 def _moss_block(
     block,
@@ -320,10 +312,6 @@ def moss_traceable_forward(
     hf = _modulated_rms_norm_fp32(x_res[:, : h * w], module.final_norm_video.weight, head_scale, head_shift, _norm_eps(module.final_norm_video, 1e-6), compute_dtype)
     return module.final_linear_video(hf).transpose(1, 2).reshape(b, module.latent_channels, h, w)
 
-
-# ---------------------------------------------------------------------------
-# Flux.1, Flux.2 Klein, and Chroma (shared double/single stream block helpers)
-# ---------------------------------------------------------------------------
 
 def _flux_qkv_norm_rope(qkv: torch.Tensor, b: int, n_heads: int, head_dim: int, qk_norm, compute_dtype: torch.dtype, rope_cs=None):
     # qkv: (B, L, 3 * H * D) -> q, k, v: (B, H, L, D)
@@ -500,10 +488,6 @@ def chroma_traceable_forward(
     return out.reshape(b, h_p, w_p, out_c, ps, ps).permute(0, 3, 1, 4, 2, 5).reshape(b, out_c, h_p * ps, w_p * ps)
 
 
-# ---------------------------------------------------------------------------
-# Lumina2 & Z-Image (NextDiT)
-# ---------------------------------------------------------------------------
-
 def _lumina2_block(block, x_res: torch.Tensor, rope_pair: tuple, adaln_input, compute_dtype: torch.dtype, attn_fn=None) -> torch.Tensor:
     b, res_dtype = x_res.shape[0], x_res.dtype
     attn = block.attention
@@ -598,10 +582,6 @@ def lumina2_traceable_forward(
     return -out.reshape(b, h_p, w_p, ps, ps, module.out_channels).permute(0, 5, 1, 3, 2, 4).reshape(b, module.out_channels, h, w)
 
 
-# ---------------------------------------------------------------------------
-# Qwen-Image (20B)
-# ---------------------------------------------------------------------------
-
 def _qwen_block(block, img_res: torch.Tensor, txt_res: torch.Tensor, temb: torch.Tensor, rope_all_pair: tuple, compute_dtype: torch.dtype, attn_fn=None):
     b, res_dtype = img_res.shape[0], img_res.dtype
     txt_len = txt_res.shape[1]
@@ -664,10 +644,6 @@ def qwen_traceable_forward(
     scale_f, shift_f = module.norm_out.linear(F.silu(temb)).chunk(2, dim=1)
     return module.proj_out(_adaln_layer_norm_fp32(img_res, scale_f.unsqueeze(1), shift_f.unsqueeze(1), 1e-6, compute_dtype))
 
-
-# ---------------------------------------------------------------------------
-# Qwen-Image 2.1 (7B — block-causal attention, dual [t, 0] modulation)
-# ---------------------------------------------------------------------------
 
 def _qwen21_mod_norm(x_res: torch.Tensor, scale_pair: tuple, prefix_len, eps: float, compute_dtype: torch.dtype) -> torch.Tensor:
     s_prefix, s_target = scale_pair
@@ -755,10 +731,6 @@ def qwen21_traceable_forward(
     return out.transpose(1, 2).reshape(b, module.out_channels, h, w)
 
 
-# ---------------------------------------------------------------------------
-# Krea 2 (16B — 4D context TextFusionTransformer, gated 4x GQA, .scale + 1 RMSNorm)
-# ---------------------------------------------------------------------------
-
 def _krea2_attn(attn, h: torch.Tensor, compute_dtype: torch.dtype, rope_img_pair=None, txt_len=0, attn_fn=None) -> torch.Tensor:
     b = h.shape[0]
     nh, nkv, hd = attn.heads, attn.kvheads, attn.headdim
@@ -828,10 +800,6 @@ def krea2_traceable_forward(module, x: torch.Tensor, timesteps: torch.Tensor, co
     scale_f, shift_f = (t + last.modulation.lin.to(compute_dtype).unsqueeze(0)).chunk(2, dim=1)
     return last.linear(_modulated_rms_norm_fp32(x_res[:, l_txt:], last.norm.scale, scale_f, shift_f, _norm_eps(last.norm, 1e-5), compute_dtype, add_one=True))
 
-
-# ---------------------------------------------------------------------------
-# Cached runtime RoPE builders & Edit Mode token packing / unpacking helpers
-# ---------------------------------------------------------------------------
 
 def _cached(cache, key, fn):
     if cache is not None and key in cache:
@@ -1318,10 +1286,6 @@ def krea2_unpack(out: torch.Tensor, h_lat: int, w_lat: int, ps: int, out_c: int)
     # Krea 2 appends noisy img AFTER refs: slice trailing n_img tokens.
     return _unpatchify_2d(out[:, -((h_lat // ps) * (w_lat // ps)) :], h_lat, w_lat, ps, out_c).unsqueeze(2)
 
-
-# ---------------------------------------------------------------------------
-# PixelDiT (PidNet)
-# ---------------------------------------------------------------------------
 
 def _pid_sincos_1d(embed_dim: int, length: int, device, dtype: torch.dtype) -> torch.Tensor:
     half = embed_dim // 2

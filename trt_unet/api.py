@@ -1,0 +1,734 @@
+# Non-Gradio backend for TensorRT UI & REST API: engine/VAE build orchestration, quant-warning state machine,
+# memory unload, JSON status snapshots, and FastAPI /trt/* endpoints.
+import base64
+import contextlib
+import hmac
+import threading
+import time
+
+from modules import shared
+
+from . import arch as arch_mod
+from . import common, compat, quant, store
+from . import vae as vae_mod
+from .profiles import Profile, default_profiles
+
+BUILDING = threading.Event()
+BUILD_LOCK = threading.Lock()
+_BUILD_STATE_LOCK = threading.Lock()
+_ui_epoch = 0
+_quant_warn_cache = (None, None)
+_build_state = {
+    "building": False,
+    "cancelling": False,
+    "fraction": 0.0,
+    "stage": "",
+    "started_at": None,
+    "finished_at": None,
+    "last_result": None,
+    "vae_only": False,
+    "force": False,
+}
+MERGED_VRAM, MERGED_RAM = 24, 64
+
+
+def bump_ui_epoch():
+    global _ui_epoch, _quant_warn_cache
+    _ui_epoch += 1
+    _quant_warn_cache = (None, None)
+
+
+def set_build_state(**kwargs):
+    with _BUILD_STATE_LOCK:
+        _build_state.update(kwargs)
+
+
+def build_state_snapshot() -> dict:
+    with _BUILD_STATE_LOCK:
+        return dict(_build_state)
+
+
+def plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
+
+
+def prec_label(p) -> str:
+    return quant.LABELS.get(p, p) if p else ""
+
+
+def canonical_precision(value) -> str:
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low == "auto" or low.startswith("auto ("):
+        return quant.AUTO
+    for p, lbl in quant.LABELS.items():
+        if low == p.lower() or low == lbl.lower():
+            return p
+    return None
+
+
+def precision_visible(arch) -> bool:
+    return bool(arch is not None and len(quant.supported_precisions_for(arch)) > 1)
+
+
+def precision_choices(arch, patcher=None) -> tuple:
+    if not precision_visible(arch):
+        return ["Auto"], "Auto"
+    auto_label = f"Auto ({prec_label(store.active_precision(arch, patcher, requested=quant.AUTO))})"
+    supported = quant.supported_precisions_for(arch)
+    choices = [auto_label] + [quant.LABELS[p] for p in supported]
+    saved = store.saved_precision(arch.id)
+    return choices, (auto_label if saved == quant.AUTO or saved not in supported else quant.LABELS[saved])
+
+
+def precision_of(label) -> str:
+    return canonical_precision(label) or quant.AUTO
+
+
+def current():
+    sd_model = arch_mod.loaded_model()
+    patcher = arch_mod.unet_patcher(sd_model)
+    arch = arch_mod.detect(patcher) if patcher is not None else None
+    precision = store.active_precision(arch, patcher) if arch is not None else None
+    records = []
+    if arch is not None:
+        with contextlib.suppress(Exception):
+            records = store.engines(arch.id, precision=precision)
+    return sd_model, patcher, arch, records, precision
+
+
+def stale(arch) -> list:
+    if arch is None:
+        return []
+    try:
+        others = [r for r in store.records(arch.id) if not r.loadable]
+        return [r for r in others if r.group == others[0].group]
+    except Exception:
+        return []
+
+
+def other_precision_count(arch, precision) -> int:
+    if arch is None or not precision or store.keep_precisions():
+        return 0
+    try:
+        return sum(1 for r in store.engines(arch.id) if r.precision != precision)
+    except Exception:
+        return 0
+
+
+def keys(profiles: list, precision=None) -> list:
+    prefix = f"{precision}-" if precision else ""
+    return [prefix + store.profile_key(p) for p in profiles]
+
+
+def plan(profiles: list, records, mode, precision=None, *, force: bool = False):
+    pkeys = keys(profiles, precision)
+    wanted = store.wanted_keys(profiles, mode, precision=precision) if profiles else set()
+    if force:
+        todo = list(range(len(profiles))) if profiles else []
+    else:
+        built = {r.engine_key for r in records if not r.retry_speed_hacks}
+        if mode == store.MERGED:
+            todo = list(range(len(profiles))) if profiles and not wanted <= built else []
+        else:
+            todo = [i for i, k in enumerate(pkeys) if k not in built and k not in pkeys[:i]]
+    return todo, sum(1 for r in records if r.engine_key not in wanted)
+
+
+def baseline_draft(arch, records):
+    saved = store.load_draft(arch.id)
+    if saved is not None:
+        return [p.to_dict() for p in saved]
+    other_built = store.engines(arch.id) if not records else []
+    if other_built:
+        other_built = [r for r in other_built if r.group == other_built[0].group]
+    source = records or other_built or stale(arch)
+    return [p.to_dict() for p in (store.profiles_of(source) if source else default_profiles(arch))]
+
+
+def vae_part(profiles: list, arch=None, *, force: bool = False) -> str:
+    return vae_mod.needs_build(arch if arch is not None else arch_mod.detect(), profiles, force=force)
+
+
+def release_engines():
+    from . import runtime
+
+    runtime.release_all()
+
+
+def pending_neo_checkpoint():
+    # Forge Neo updates forge_loading_parameters on checkpoint selection, deferring forge_model_reload() until generation.
+    if not compat.is_neo():
+        return None
+    with contextlib.suppress(Exception):
+        from modules import sd_models
+
+        md = getattr(sd_models, "model_data", None)
+        params = getattr(md, "forge_loading_parameters", None) or {}
+        info = params.get("checkpoint_info")
+        if info is not None and callable(getattr(sd_models, "forge_model_reload", None)):
+            if not compat.is_loaded_sd_model(getattr(md, "sd_model", None)) or getattr(md, "forge_hash", "") != str(params):
+                return info
+    return None
+
+
+def requant_tip(ckpt_info, label: str, supported: tuple, *, markdown: bool = False) -> str:
+    src = ckpt_info.dominant_label or "a non-TRT quantized format"
+    q = (lambda s: f"`{s}`") if markdown else (lambda s: s)
+    for fmt, lbl, hw_kind, vram_note in ((quant.FP4, "NVFP4", "4-bit", ""), (quant.MXFP8, "MXFP8", "MXFP8", " when VRAM allows")):
+        if ckpt_info.is_native_passthrough(fmt) or ckpt_info.dominant == fmt:
+            if fmt in supported:
+                lead = f"Your checkpoint uses {q(src)}, which supports lossless native {q(lbl)} pass-through on this GPU{vram_note}"
+                if markdown:
+                    tail = "if VRAM allows, or run on PyTorch (`SD Unet: None`)." if vram_note else f"instead of building {q(label)} engines."
+                    return f"{lead} — switch **Engine precision** to `Auto` or {q(lbl)} in **Advanced** {tail}"
+                action = (
+                    f"Open the TensorRT tab to build {lbl} engines if VRAM allows, or set SD Unet to None in Settings to run it on PyTorch."
+                    if vram_note
+                    else f"Open the TensorRT tab, select Auto (or {lbl} in Advanced), and build {lbl} engines."
+                )
+                return f"{lead}, but TensorRT is currently running {label} engines and re-quantizing its weights. {action}"
+            lead = f"Your checkpoint uses {q(src)}, which requires an RTX 50-series (Blackwell) GPU for native {hw_kind} TensorRT pass-through"
+            if markdown:
+                return (
+                    f"{lead}. Building {q(label)} engines will re-quantize its weights and degrade quality — "
+                    "consider running on PyTorch (`SD Unet: None`) or a higher-precision engine if VRAM allows."
+                )
+            return (
+                f"{lead}, so {label} is re-quantizing its weights and degrading quality. "
+                "Set SD Unet to None in Settings to run it on PyTorch, or build a higher-precision engine if VRAM allows."
+            )
+    lead = f"Your checkpoint uses {q(src)}, which TensorRT cannot execute natively in 4-bit"
+    if markdown:
+        return (
+            f"{lead}. Building {q(label)} engines will re-quantize its weights and degrade quality further — "
+            "consider running it on PyTorch (`SD Unet: None`) or downloading a dedicated `NVFP4` checkpoint (RTX 50-series)."
+        )
+    return (
+        f"{lead}, so TensorRT is re-quantizing its weights onto {label} and degrading image quality. Set SD Unet to None in Settings to run this "
+        "checkpoint natively on PyTorch, or download a dedicated NVFP4 checkpoint on RTX 50-series for lossless TensorRT pass-through."
+    )
+
+
+def fourbit_ckpt_advice(*, markdown: bool = False) -> str:
+    q = (lambda s: f"`{s}`") if markdown else (lambda s: s)
+    end = f"on PyTorch with {q('SD Unet: None')})." if markdown else "and set SD Unet to None)."
+    return (
+        f"a native {q('NVFP4')} checkpoint on RTX 50-series for lossless TensorRT pass-through, "
+        f"or a GGUF quant such as {q('Q4_K_M')} / {q('Q6_K')} {end}"
+    )
+
+
+def quant_warning_state(*, sm: tuple = None, total_vram: int = None) -> dict:
+    # State for GET /trt/quant-warning (global top-of-UI banner, visible only for active on-the-fly 4-bit execution).
+    global _quant_warn_cache
+    hidden = {"visible": False, "title": "", "tooltip": "", "reason": ""}
+    try:
+        from . import runtime
+
+        setting = runtime.setting()
+        if setting not in (runtime.AUTOMATIC, runtime.SPEED_HACKS):
+            return hidden
+        sd_model = arch_mod.loaded_model()
+        if sd_model is None:
+            return hidden
+        patcher = arch_mod.unet_patcher(sd_model)
+        arch = arch_mod.detect(patcher) if patcher is not None else None
+        if arch is None:
+            return hidden
+        cache_key = None
+        if sm is None and total_vram is None:
+            dm = getattr(getattr(patcher, "model", None), "diffusion_model", None)
+            ckpt_title = getattr(getattr(sd_model, "sd_checkpoint_info", None), "title", None)
+            cache_key = (setting, common.generation, arch.id, ckpt_title, id(dm), id(patcher), len(getattr(patcher, "backup", None) or ()), store.saved_precision(arch.id), _ui_epoch)
+            cached_key, cached_val = _quant_warn_cache
+            if cached_key == cache_key and cached_val is not None:
+                return dict(cached_val)
+        records, saved, target, effective = store.resolve_runtime_engines(arch, patcher, sm=sm, total_vram=total_vram)
+        result = hidden
+        if records and effective in (quant.INT4, quant.FP4):
+            ckpt_info = quant.checkpoint_quant_info(patcher, arch=arch)
+            if not ckpt_info.is_native_passthrough(effective):
+                label = prec_label(effective)
+                if ckpt_info.is_non_native_quantized_for(effective):
+                    tag, reason = "Re-Quantization", "requant_checkpoint"
+                    tip = requant_tip(ckpt_info, label, quant.supported_precisions_for(arch, sm))
+                elif saved != quant.AUTO:
+                    tag, reason = "Quant Selected", "manual_selected"
+                    tip = (
+                        f"Engine precision is manually set to {label} in the TensorRT tab (Advanced), which quantizes "
+                        f"{arch.name} on the fly and noticeably degrades image quality. Switch Engine precision back to Auto "
+                        "(or BF16/FP8) if your GPU has enough VRAM, or download a dedicated quantized checkpoint."
+                    )
+                elif target not in (quant.INT4, quant.FP4):
+                    target_label = prec_label(target)
+                    tag, reason = "Quant Active", "fallback_built_4bit"
+                    tip = (
+                        f"Your GPU has enough VRAM to run {arch.name} in {target_label}, but only {label} engines are "
+                        f"built, so TensorRT is quantizing weights on the fly to 4-bit. Open the TensorRT tab to build "
+                        f"{target_label} engines, or use a dedicated quantized checkpoint."
+                    )
+                else:
+                    tag, reason = "Quant Required", "vram_required"
+                    tip = (
+                        f"{arch.name} doesn't fit in VRAM at 16-bit or 8-bit, so TensorRT is quantizing it on the fly to "
+                        f"{label}, which noticeably degrades image quality. For better quality, download a dedicated "
+                        f"quantized checkpoint ({fourbit_ckpt_advice()}"
+                    )
+                result = {"visible": True, "title": f"Low-Quality 4-Bit {tag} ({label})", "tooltip": tip, "reason": reason}
+        if cache_key is not None:
+            _quant_warn_cache = (cache_key, result)
+        return dict(result)
+    except Exception:
+        return hidden
+
+
+def unload_memory(*, clear_ram_cache: bool = True) -> dict:
+    """Lock-safely unloads loaded TRT engines, arenas, pinned buffers, and optionally the RAM refit cache."""
+    from modules.call_queue import queue_lock
+
+    from . import runtime
+
+    if BUILDING.is_set() or BUILD_LOCK.locked():
+        return {"ok": False, "busy": True, "error": "A TensorRT build is currently running."}
+    # Forge/reForge FIFOLock supports acquire(blocking=False) but NOT .locked() or timeout=.
+    if not queue_lock.acquire(blocking=False):
+        return {"ok": False, "busy": True, "error": "A generation or model operation is currently running."}
+    try:
+        if BUILDING.is_set():
+            return {"ok": False, "busy": True, "error": "A TensorRT build is currently running."}
+        before = runtime.memory_snapshot()
+        runtime.release_all(clear_ram_cache=clear_ram_cache)
+        after = runtime.memory_snapshot()
+        freed_vram = max(0, int(after.get("vram_free_bytes", 0)) - int(before.get("vram_free_bytes", 0)))
+        freed_ram = max(
+            0,
+            int((before.get("ram_cache") or {}).get("resident_bytes", 0)) - int((after.get("ram_cache") or {}).get("resident_bytes", 0)),
+        )
+        return {
+            "ok": True,
+            "busy": False,
+            "clear_ram_cache": bool(clear_ram_cache),
+            "freed_vram_bytes": freed_vram,
+            "freed_ram_bytes": freed_ram,
+            "memory": after,
+        }
+    finally:
+        queue_lock.release()
+
+
+def status_snapshot() -> dict:
+    """Lock-free JSON status snapshot for GET /trt/status."""
+    from . import runtime
+
+    sd_model, _, arch, records, precision = current()
+    trt_ver = None
+    with contextlib.suppress(Exception):
+        trt_ver = common.trt_version()
+    gpu_name = None
+    with contextlib.suppress(Exception):
+        import torch
+
+        if torch.cuda.is_available():
+            gpu_name = torch.cuda.get_device_name(common.device())
+    disk_engines = []
+    with contextlib.suppress(Exception):
+        for r in store.records():
+            disk_engines.append({
+                "key": r.key,
+                "arch_id": r.arch.id,
+                "arch_name": r.arch.name,
+                "precision": r.precision,
+                "merged": bool(r.merged),
+                "loadable": bool(r.loadable),
+                "outdated": bool(r.outdated),
+                "disk_bytes": int(r.disk_bytes),
+                "weight_bytes": int(r.weight_bytes),
+                "created": r.meta.get("created"),
+            })
+    return {
+        "trt_version": trt_ver,
+        "gpu_name": gpu_name,
+        "gpu_sm": list(quant.gpu_sm()),
+        "sd_unet": runtime.setting(),
+        "mode": store.mode(),
+        "checkpoint": getattr(getattr(sd_model, "sd_checkpoint_info", None), "model_name", None) if compat.is_loaded_sd_model(sd_model) else None,
+        "arch": {
+            "id": arch.id,
+            "name": arch.name,
+            "label": arch.label,
+            "kind": arch.kind,
+            "is_dit": bool(arch.is_dit),
+            "supported_precisions": list(quant.supported_precisions_for(arch)),
+        } if arch is not None else None,
+        "precision": {
+            "saved": store.saved_precision(arch.id) if arch is not None else None,
+            "active": precision,
+            "keep_other_precisions": bool(store.keep_precisions()),
+        },
+        "active_engines_count": len(records),
+        "disk_engines": disk_engines,
+        "timing_cache_bytes": store.timing_cache_bytes(),
+        "memory": runtime.memory_snapshot(),
+        "build": build_state_snapshot(),
+        "last_run": runtime.last_run_snapshot(),
+    }
+
+
+def outcome(arch, todo: int, deleted: int, result, mode, *, vae_only: bool = False) -> str:
+    built, merged = len(result["records"]), mode == store.MERGED
+    if result["ok"]:
+        if vae_only:
+            message = "### VAE engines updated" if result.get("vae") is not None else "### VAE build finished"
+        else:
+            if merged:
+                head = "### Engine up to date\n" + (f"Built the merged engine, {plural(todo, 'profile')}" if built else "The merged engine holds these profiles")
+                extra = f", and deleted {plural(deleted, 'engine')} it replaces" if deleted else ""
+            else:
+                head = "### Engines up to date\n" + (f"Built {plural(built, 'engine')}" if built else "The engines were up to date")
+                extra = f", deleted {plural(deleted, 'engine')} no longer needed" if deleted else ""
+            message = f"{head}{extra}. Every {arch.name} checkpoint runs on {'it' if merged else 'them'} with `SD Unet` set to `Automatic` or `Speed Hacks`."
+            if any(r.meta.get("stripped") is False for r in result["records"]):
+                message += " (TensorRT couldn't leave the weights out of some of them, so their files are as large as the model.)"
+            if result.get("hack_errors"):
+                retry = "Building again retries once." if any(r.retry_speed_hacks for r in result["records"]) else "That failed before too; to try again, delete the engines and build again."
+                message += f"\n\nSpeed Hacks couldn't be built (`{result['hack_errors'][-1]}`), so these engines run without them. {retry} TensorRT's own output is logged with `--loglevel DEBUG`."
+    else:
+        done = "The engines are unchanged." if (merged or vae_only) else f"{plural(built, 'engine')} of {todo} built; the other engines are unchanged."
+        if result.get("error") == "cancelled":
+            message = f"### Build cancelled\n{done}"
+        else:
+            message = f"### The build failed\n`{result.get('error')}`\n\n{done} TensorRT's own output is logged with `--loglevel DEBUG`."
+            if merged and not vae_only and "memory" in str(result.get("error")).lower():
+                message += (
+                    f" A merged engine's build needs at least {MERGED_RAM} GB of RAM; per-profile engines build one profile at a "
+                    "time (to switch, delete every engine)."
+                )
+    if result.get("vae") is not None:
+        vae_record = result["vae"]
+        dec_reach = vae_record.reach()
+        has_strips = (
+            vae_mod.wan_has_strips(
+                vae_record.meta["config"],
+                vae_record.meta["shapes"][vae_mod.POST]["x"],
+                vae_record.meta["shapes"][vae_mod.PRE]["latent"],
+                encoding=False,
+            )
+            if vae_record.is_wan else bool(vae_record.strips)
+        )
+        if dec_reach == "no sizes":
+            tail = "no sizes fit both decoder engines, so decodes run on PyTorch."
+        elif dec_reach.endswith(" in strips"):
+            tail = (
+                "decodes run on them in overlapping strips."
+                if vae_record.is_wan
+                else "decodes run on them in strips, with what doesn't fit held in RAM."
+            )
+        elif has_strips:
+            tail = (
+                "decodes run on them whole whenever there can be room, else in overlapping strips."
+                if vae_record.is_wan
+                else "decodes run on them whole whenever there can be room, else in strips, with what doesn't fit held in RAM."
+            )
+        else:
+            tail = "decodes run on them whenever there can be room."
+        dec_desc = "covering no sizes" if dec_reach == "no sizes" else f"for decodes up to {dec_reach}"
+        message += f"\n\nBuilt the VAE's engines, in {vae_mod.precision_label(vae_record.dtype)}, {dec_desc}: {tail}"
+        if vae_record.meta.get("strips_error"):
+            message += f" Its engines for decoding in strips couldn't be built (`{vae_record.meta['strips_error']}`), so larger decodes run on PyTorch."
+        if vae_record.encoder is not None:
+            enc_reach = vae_record.encode_reach()
+            enc_desc = "cover no sizes" if enc_reach == "no sizes" else f"encode images up to {enc_reach}"
+            message += f" Its encoder's engines {enc_desc}."
+            if vae_record.encoder.get("strips_error"):
+                message += f" Its engines for encoding in strips couldn't be built (`{vae_record.encoder['strips_error']}`), so larger encodes run on PyTorch."
+        elif vae_record.meta.get("encoder_error"):
+            message += f" Its encoder's engines couldn't be built (`{vae_record.meta['encoder_error']}`), so it encodes on PyTorch."
+    elif result.get("vae_error") and result["vae_error"] != "cancelled" and not (vae_only and not result["ok"] and result.get("error") == result["vae_error"]):
+        message += f"\n\nThe VAE's engines couldn't be built (`{result['vae_error']}`), so it runs on PyTorch. TensorRT's own output is logged with `--loglevel DEBUG`."
+    if result.get("memory_warnings"):
+        message += (
+            f"\n\nTensorRT skipped {result['memory_warnings']} kernels that need more VRAM than is free at a profile's largest sizes, "
+            "so those sizes may run a little slower. Narrower profiles avoid this."
+        )
+    return message
+
+
+def run_build_locked(
+    draft,
+    draft_arch,
+    optimization_level: int,
+    *,
+    force_rebuild: bool = False,
+    vae_only: bool = False,
+    precision_override=None,
+    progress_cb=None,
+    check_arch: bool = True,
+):
+    """Core build implementation shared by UI build, Rebuild VAE only, and POST /trt/build. Caller holds BUILD_LOCK."""
+    from modules.call_queue import queue_lock
+
+    from . import export
+
+    cancelling = export.CANCEL.is_set()
+    set_build_state(
+        building=True,
+        cancelling=cancelling,
+        fraction=0.0,
+        stage="cancelling" if cancelling else "waiting for queue",
+        started_at=time.time(),
+        finished_at=None,
+        vae_only=bool(vae_only),
+        force=bool(force_rebuild),
+    )
+
+    def _on_progress(frac: float, stage: str):
+        set_build_state(
+            fraction=round(float(frac), 4),
+            stage="cancelling" if export.CANCEL.is_set() else str(stage),
+        )
+        if progress_cb is not None:
+            progress_cb(frac, stage)
+
+    arch = profile_list = None
+    summary = {"ok": False, "error": None, "built_count": 0, "deleted_count": 0, "vae_built": False, "vae_error": None}
+    try:
+        with queue_lock:
+            _, patcher, arch, records, prec = current()
+            if arch is None:
+                raise RuntimeError("Load a checkpoint TensorRT engines can run first.")
+            if precision_override is not None:
+                prec = store.active_precision(arch, patcher, requested=precision_override)
+                records = store.engines(arch.id, precision=prec)
+            if check_arch and arch.id != draft_arch:
+                message, draft = "### Nothing built\nThe loaded checkpoint has another architecture now. Check its profiles, then build.", None
+                summary.update(ok=False, error="architecture changed")
+            else:
+                if draft is None:
+                    draft = baseline_draft(arch, records)
+                if not draft:
+                    raise RuntimeError("Add at least one profile.")
+                mode = store.mode()
+                profile_list = [(Profile.from_dict(d) if isinstance(d, dict) else d).validated_for(arch) for d in draft]
+                todo = [] if vae_only else plan(profile_list, records, mode, precision=prec, force=bool(force_rebuild))[0]
+                vpart = vae_part(profile_list, arch, force=bool(force_rebuild))
+                if export.CANCEL.is_set():
+                    result = {"ok": False, "error": "cancelled", "records": []}
+                else:
+                    release_engines()
+                    result = {"ok": True, "records": []}
+                    if todo or vpart:
+                        result = export.build(
+                            arch, patcher, [(i, profile_list[i]) for i in todo], int(optimization_level),
+                            _on_progress, mode, profiles=profile_list, precision=prec,
+                            force=bool(force_rebuild), vae_only=bool(vae_only),
+                        )
+                deleted = 0
+                if vae_only:
+                    if result["ok"] and result.get("vae") is None and result.get("vae_error"):
+                        result = {**result, "ok": False, "error": result["vae_error"]}
+                    # Never clear unsaved drafts or prune UNet/DiT engines when rebuilding VAE only.
+                elif result["ok"]:
+                    store.clear_draft(arch.id)
+                    deleted = store.keep_only(
+                        arch.id, profile_list, mode, precision=prec, keep_other_precisions=store.keep_precisions(),
+                    )
+                else:
+                    store.save_draft(arch.id, profile_list)
+                message = outcome(arch, len(todo), deleted, result, mode, vae_only=vae_only)
+                summary.update(
+                    ok=bool(result["ok"]),
+                    error=result.get("error"),
+                    built_count=len(result.get("records") or ()),
+                    deleted_count=int(deleted),
+                    vae_built=result.get("vae") is not None,
+                    vae_error=result.get("vae_error"),
+                    precision=prec,
+                    mode=mode,
+                )
+    except Exception as e:
+        if not vae_only and arch is not None and profile_list:
+            with contextlib.suppress(OSError):
+                store.save_draft(arch.id, profile_list)
+        common.logger.error(f"The build failed: {e}", exc_info=True)
+        message = f"### The build failed\n`{e}`"
+        summary.update(ok=False, error=str(e))
+    finally:
+        BUILDING.clear()
+        export.CANCEL.clear()
+        bump_ui_epoch()
+        with _BUILD_STATE_LOCK:
+            _build_state.update(
+                building=False,
+                cancelling=False,
+                fraction=1.0 if summary.get("ok") else _build_state.get("fraction", 0.0),
+                stage="done" if summary.get("ok") else (summary.get("error") or "failed"),
+                finished_at=time.time(),
+                last_result=dict(summary),
+            )
+        BUILD_LOCK.release()
+    return message, draft, summary
+
+
+def start_api_build(data: dict) -> tuple:
+    """Starts a TensorRT build via POST /trt/build. Never mutates saved UI precision."""
+    from . import export
+
+    opt_level = data.get("optimization_level", 3)
+    try:
+        opt_level = max(0, min(5, int(opt_level)))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "optimization_level must be an integer between 0 and 5."}, 400
+
+    prec_override = None
+    if data.get("precision") is not None:
+        prec_override = canonical_precision(data["precision"])
+        if prec_override is None:
+            return {"ok": False, "error": f"Unknown precision: {data['precision']!r}."}, 400
+        _, _, arch, _, _ = current()
+        if prec_override != quant.AUTO:
+            allowed = quant.supported_precisions_for(arch) if arch is not None else quant.supported_precisions()
+            if prec_override not in allowed:
+                return {"ok": False, "error": f"Precision {prec_override!r} is not supported on this GPU/architecture (supported: {list(allowed)})."}, 400
+
+    raw_profiles = data.get("profiles")
+    draft = None
+    if raw_profiles is not None:
+        if not isinstance(raw_profiles, list) or not raw_profiles:
+            return {"ok": False, "error": "profiles must be a non-empty list of profile objects."}, 400
+        try:
+            draft = [Profile.from_dict(p).to_dict() for p in raw_profiles]
+        except Exception as e:
+            return {"ok": False, "error": f"Invalid profile entry: {e}"}, 400
+
+    vae_only = bool(data.get("vae_only", False))
+    force = bool(data.get("force", vae_only))
+    wait = bool(data.get("wait", False))
+
+    if not BUILD_LOCK.acquire(blocking=False):
+        return {"ok": False, "busy": True, "error": "A build is already running.", "build": build_state_snapshot()}, 409
+    export.CANCEL.clear()
+    BUILDING.set()
+    set_build_state(
+        building=True,
+        cancelling=False,
+        fraction=0.0,
+        stage="starting",
+        started_at=time.time(),
+        finished_at=None,
+        vae_only=vae_only,
+        force=force,
+    )
+
+    kwargs = dict(force_rebuild=force, vae_only=vae_only, precision_override=prec_override, check_arch=False)
+    if wait:
+        _, _, summary = run_build_locked(draft, None, opt_level, **kwargs)
+        return {"ok": bool(summary.get("ok")), "result": summary, "build": build_state_snapshot()}, (200 if summary.get("ok") else 500)
+
+    try:
+        threading.Thread(target=run_build_locked, args=(draft, None, opt_level), kwargs=kwargs, name="trt-api-build", daemon=True).start()
+    except BaseException:
+        BUILDING.clear()
+        export.CANCEL.clear()
+        set_build_state(building=False, cancelling=False, stage="failed", finished_at=time.time())
+        BUILD_LOCK.release()
+        raise
+    return {"ok": True, "accepted": True, "build": build_state_snapshot()}, 202
+
+
+def cancel_build():
+    from . import export
+
+    export.CANCEL.set()
+    if BUILDING.is_set():
+        set_build_state(cancelling=True, stage="cancelling")
+    common.logger.info("Cancelling the build.")
+
+
+def _check_api_auth(request):
+    # Honors WebUI --api-auth (HTTP Basic user:pass[,user2:pass2]) on /trt/* API endpoints when configured.
+    raw_auth = getattr(getattr(shared, "cmd_opts", None), "api_auth", None)
+    if not raw_auth:
+        return None
+    creds = {}
+    for pair in str(raw_auth).split(","):
+        if ":" in pair:
+            u, pw = pair.split(":", 1)
+            creds[u] = pw
+    if not creds:
+        return None
+    hdr = request.headers.get("authorization") or "" if request is not None else ""
+    if hdr.lower().startswith("basic "):
+        with contextlib.suppress(Exception):
+            u, pw = base64.b64decode(hdr[6:].strip()).decode("utf-8").split(":", 1)
+            expected = creds.get(u)
+            if expected is not None and hmac.compare_digest(pw.encode("utf-8"), expected.encode("utf-8")):
+                return None
+    from starlette.responses import JSONResponse
+
+    return JSONResponse({"detail": "Incorrect username or password"}, status_code=401, headers={"WWW-Authenticate": "Basic"})
+
+
+def on_app_started(demo, app):
+    if app is None:
+        return
+    existing = {getattr(r, "path", None) for r in getattr(app, "routes", ())}
+    if "/trt/quant-warning" not in existing:
+        # Zero-arg wrapper keeps FastAPI from exposing quant_warning_state's test-only kwargs as query params.
+        # Intentionally unauthenticated so the browser UI banner works when --api-auth is set without --gradio-auth.
+        app.add_api_route("/trt/quant-warning", lambda: quant_warning_state(), methods=["GET"])
+    try:
+        from fastapi import Body, Request
+        from starlette.responses import JSONResponse
+    except ImportError:
+        return
+
+    if "/trt/status" not in existing:
+        def _status_ep(request: Request):
+            denied = _check_api_auth(request)
+            return denied if denied is not None else JSONResponse(status_snapshot())
+        app.add_api_route("/trt/status", _status_ep, methods=["GET"])
+
+    def _add_post(path: str, handler, *, with_payload: bool = False):
+        if path in existing:
+            return
+        if with_payload:
+            def _ep(request: Request, payload: dict = Body(default=None)):
+                denied = _check_api_auth(request)
+                return denied if denied is not None else handler(payload if isinstance(payload, dict) else {})
+        else:
+            def _ep(request: Request):
+                denied = _check_api_auth(request)
+                return denied if denied is not None else handler()
+        app.add_api_route(path, _ep, methods=["POST"])
+
+    def _unload(data):
+        res = unload_memory(clear_ram_cache=bool(data.get("clear_ram_cache", True)))
+        return JSONResponse(res, status_code=409 if res.get("busy") else 200)
+
+    def _build(data):
+        res, code = start_api_build(data)
+        return JSONResponse(res, status_code=code)
+
+    def _cancel():
+        cancel_build()
+        return JSONResponse({"ok": True, "build": build_state_snapshot()})
+
+    def _clear_tc():
+        if BUILDING.is_set() or not BUILD_LOCK.acquire(blocking=False):
+            return JSONResponse({"ok": False, "busy": True, "error": "Cannot clear timing cache while a build is running."}, status_code=409)
+        try:
+            freed = store.clear_timing_cache()
+            remaining = store.timing_cache_bytes()
+        finally:
+            BUILD_LOCK.release()
+        return JSONResponse({"ok": True, "freed_bytes": freed, "timing_cache_bytes": remaining})
+
+    _add_post("/trt/unload", _unload, with_payload=True)
+    _add_post("/trt/build", _build, with_payload=True)
+    _add_post("/trt/build/cancel", _cancel)
+    _add_post("/trt/timing-cache/clear", _clear_tc)

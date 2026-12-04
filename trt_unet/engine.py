@@ -12,7 +12,7 @@ from collections import deque
 import tensorrt as trt
 import torch
 
-from . import common, compat, gpu, quant
+from . import common, gpu, quant, staging
 from .common import gib, logger
 
 # The refitter prepares host weights on one CPU thread by default, and scans every weight for NaN/Inf. The weights are
@@ -797,7 +797,7 @@ class _RefitSession:
         self.use_device = self.device_budget >= (128 << 20)
         self.fast_map, gpu_buf_size, pin_size, self.use_dma = {}, 0, 0, False
         if not self.can_pipe:
-            return compat.WeightStager(self.dev, 0, 0, dual_gpu=True)
+            return staging.WeightStager(self.dev, 0, 0, dual_gpu=True)
         stage_dt = next((dt for _, dt in getattr(self.engine, "_outputs", ()) if dt in (torch.float16, torch.bfloat16)), None)
         gpu_stage_sizes, pin_stage_sizes, dma_pin_sizes, dma_count, conv4d_count = [], [], [], 0, 0
         for n in self.names:
@@ -807,10 +807,10 @@ class _RefitSession:
                 items = self.source.fast_lora(n) if self.has_fast_lora else None
                 if items is not None:
                     self.fast_map[n] = items
-                plan = compat.staging_plan(self.source.base(n))
+                plan = staging.staging_plan(self.source.base(n))
                 if plan is not None:
                     parts = list(plan[0]) + ([t for u, d, _ in items for t in (u, d)] if items is not None else [])
-                    packed = compat.plan_pack(parts, self.dev, dry=True)
+                    packed = staging.plan_pack(parts, self.dev, dry=True)
                     if packed is not None:
                         gpu_stage_sizes.append(packed[1])
                         if packed[2] > 0:
@@ -824,7 +824,7 @@ class _RefitSession:
                     if nb >= (1 << 20):
                         if base.is_pinned():
                             dma_count += 1
-                        elif nb <= compat._PIN_POOL_CAP:
+                        elif nb <= staging._PIN_POOL_CAP:
                             dma_count += 1
                             dma_pin_sizes.append(nb)
         if len(gpu_stage_sizes) >= 2:
@@ -837,8 +837,8 @@ class _RefitSession:
         # beats DEVICE refit; GEMM-dominated DiTs (Anima/MOSS/Flux) gain 1.4-1.6x from pinned-DMA DEVICE refit.
         self.use_dma = DMA_REFIT and self.use_device and self.dev.type == "cuda" and conv4d_count < 4 and dma_count >= 2
         if self.use_dma and dma_pin_sizes:
-            pin_size = max(pin_size, min(compat._PIN_POOL_CAP, max(dma_pin_sizes)))
-        return compat.WeightStager(self.dev, gpu_buf_size, pin_size, dual_gpu=True, dma=self.use_dma)
+            pin_size = max(pin_size, min(staging._PIN_POOL_CAP, max(dma_pin_sizes)))
+        return staging.WeightStager(self.dev, gpu_buf_size, pin_size, dual_gpu=True, dma=self.use_dma)
 
     def _bind(self, name, proto, t, loc):
         if _is_packed_4bit(proto.dtype):
@@ -942,7 +942,7 @@ class _RefitSession:
             raise RuntimeError(f"Quantized weight {w_name} requires EffectiveWeights")
         staged_slot = slot if gpu_base is not None else None
         if gpu_base is None:
-            gpu_base = compat.move_weight(self.source.base(w_name), self.dev)
+            gpu_base = staging.move_weight(self.source.base(w_name), self.dev)
         else:
             self.stager.wait_ready(staged_slot)
         s_dt = (

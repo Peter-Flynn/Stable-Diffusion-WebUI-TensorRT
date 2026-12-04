@@ -6,8 +6,9 @@ import math
 import torch
 
 from . import arch as arch_mod
-from . import common, compat, diagnostics, dit, dit_specs, dit_speed, fresh, gpu, guards, profiles, quant, refits, speed, store, torch_fallback, trt_model, working
+from . import common, compat, diagnostics, dit_math, dit_specs, dit_speed, feeds, fresh, gpu, guards, profiles, quant, refits, speed, store, torch_fallback, trt_model, working
 from .common import logger, notify
+from .torch_fallback import unexpected
 from .trt_model import DoesNotFit, TrtModel
 from .weights import EffectiveWeights
 
@@ -16,19 +17,10 @@ class Fallback(Exception):
     pass
 
 
-class _CallTorch(Exception):
-    # Raised by Pass.run to run a call on PyTorch (either side-by-side with a resident engine or while paused in _torch_mode).
-    pass
-
-
 def sizes(x, arch) -> str:
     b, _, h, w = arch.spatial(x.shape)
     ds = arch.downscale
     return f"{w * ds}x{h * ds}" + (f", batch size {b}" if b > 1 else "")
-
-
-def unexpected(error):  # the error, for its traceback, unless a RuntimeError: those messages are complete on their own
-    return None if isinstance(error, RuntimeError) else error
 
 
 def took_key(model: TrtModel, x, unet_batch: int = None, *, has_control: bool = False) -> tuple:
@@ -291,7 +283,6 @@ def run_torch_side_call(p: "Pass", call, x, cond_or_uncond):
 
 class Pass(torch_fallback.TorchFallbackMixin):
     _ctrl_slots = ()
-    _ctrl_zero_slab = None
     _cnet_models = ()
 
     def __init__(self, records: list, patcher, x, hacks: bool = False):
@@ -301,10 +292,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self.arch = arch
         self.arch_id = arch.id
         self.schedule = self.tracker = self.dit_speed = None
-        self._rope_cache = {}
         self._select_cache = {}
-        self._ctx_rep_cache = None
-        self._moss_ref_kv_cache = None
         self._apply_sigma = None
         if hacks and (blocked := guards.hacks_blocked_reason(arch, patcher, x)):
             logger.debug(f"Disabled TensorRT Speed Hacks while {blocked} is active.")
@@ -332,16 +320,12 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self._lora_synced = set()
         self._lora_transitioned = False
         self.module = patcher.model.diffusion_model
-        self.shapes, self.takes_y = [r.profile_shapes[j] for r, j in self.slots], bool(arch.adm_channels)
-        self.takes_guidance = bool(getattr(arch, "has_guidance", False))
+        self.shapes = [r.profile_shapes[j] for r, j in self.slots]
         self._dit_spec = dit_specs.spec_for(arch.kind) if arch.is_dit else None
-        self.skip_count = records[0].skip_count if (self._dit_spec is not None and self._dit_spec.skip_blocks) else 0
-        self._skip_masks = {}
-        self._ctrl_slots = records[0].ctrl_slots if not arch.is_dit else ()
-        self._ctrl_supported_in = frozenset(idx for _, kind, idx, _, _ in self._ctrl_slots if kind == "input")
-        self._ctrl_supported_out = frozenset(idx for _, kind, idx, _, _ in self._ctrl_slots if kind == "output")
-        self._ctrl_has_mid = any(kind == "middle" for _, kind, _, _, _ in self._ctrl_slots)
-        self._ctrl_zero_slab = None
+        self._feeds = feeds.FeedBuilder(arch, self.module, self._dit_spec, records[0])
+        self.takes_y = self._feeds.takes_y
+        self.skip_count = self._feeds.skip_count
+        self._ctrl_slots = self._feeds.ctrl_slots
         self._cnet_models = guards.controlnet_models(patcher) if not arch.is_dit else []
         self.channels, self.context_dim = arch.in_channels, arch.context_dim
         self._x_shape = tuple(x.shape)
@@ -482,112 +466,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
         avail = trt_model.obtainable(target.load_device, keep=[target, *self._cnet_models], engines=False, at_least=need - other_engines - act_bytes) + other_engines + act_bytes
         return avail < need
 
-    def _torch_act_bytes(self, shape: tuple) -> int:
-        sb, sh, sw, _ = shape
-        est = call_bytes_for(self.arch, self.patcher, sb, sh, sw, self.model.record.precision if self.model is not None else None)
-        full_shape = list(self.arch.latent_shape(sb, sh, sw, self.channels))
-        with contextlib.suppress(Exception):
-            model = self.patcher.model
-            fn = getattr(type(model), "memory_required", None)
-            if callable(fn):
-                pt = fn(model, full_shape)
-            else:
-                saved = model.__dict__.pop("memory_required", torch_fallback._MISSING)
-                try:
-                    pt = self.patcher.memory_required(full_shape)
-                finally:
-                    if saved is not torch_fallback._MISSING:
-                        model.__dict__["memory_required"] = saved
-            if pt and pt != float("inf"):
-                est = max(est, int(pt))
-        return est
-
-    def _can_coexist_torch(self, dev, shape: tuple) -> tuple:
-        if self._no_coexist or self.model is None:
-            return False, 0, 0
-        headroom = max(common.padded(self._anchor_act_bytes()), common.padded(self._torch_act_bytes(shape)), 1024 << 20)
-        missing = 0 if self._torch_partial else max(0, self.patcher.model_size() - self.patcher.loaded_size())
-        want = headroom + missing
-        return trt_model.obtainable(dev, keep=[self.patcher, *self._cnet_models], engines=False, at_least=want) >= want, headroom, missing
-
-    def _ensure_torch_loaded(self, dev, act_room: int, missing: int, keep, *, partial_ok: bool, err_msg: str):
-        if not self._torch_partial and missing > 0:
-            loading = False
-            try:
-                had = common.make_room(missing + act_room, dev, keep)
-                budget = min(max(0, had - act_room), missing) if partial_ok else missing
-                if budget > 0:
-                    self._snapshot_torch_cpu()
-                    full = budget >= missing
-                    loading = True
-                    with torch.inference_mode():
-                        if full:
-                            self._fast_load_torch_unet(dev)
-                        # +1 MiB triggers reForge's full_load branch (strict >), avoiding lowvram tail-module loops.
-                        loaded = self.patcher.partially_load(dev, extra_memory=missing + (1 << 20) if full else budget)
-                    self._torch_partial = loaded > 0
-            except BaseException as e:
-                if loading:
-                    self._rollback_torch_load()
-                if not isinstance(e, Exception):
-                    raise
-                common.clear_traceback(e)
-                if not loading:
-                    self._unload_torch_weights(force=True)
-                logger.debug(f"{err_msg}: {e}")
-                self.fall_back(f"{err_msg} ({e})", unexpected(e))
-        elif self._torch_partial and common.free(dev, at_least=act_room) < act_room:
-            common.make_room(act_room, dev, keep)
-
-    def _call_torch(self, why: str, shape: tuple):
-        dev = common.device()
-        if self.model is not None and self.model.loaded:
-            self.model.engine.release_activations()
-        coexist, headroom, missing = self._can_coexist_torch(dev, shape)
-        if coexist:
-            if not self._torch_logged:
-                self._torch_logged = True
-                logger.info(f"Running side calls on PyTorch while keeping the {self.model.name} in VRAM ({why}).")
-            self._ensure_torch_loaded(
-                dev, headroom, missing, trt_model.loaded_entries(self.patcher, *self._cnet_models, engines=True),
-                partial_ok=False, err_msg=f"Couldn't run a side call beside the {self.model.name}",
-            )
-            raise _CallTorch()
-        self._enter_torch_mode(why, shape)
-        raise _CallTorch()
-
-    def _enter_torch_mode(self, why: str, shape: tuple):
-        name = self.model.name if self.model is not None else "engine"
-        if not self._torch_logged:
-            self._torch_logged = True
-            logger.info(f"Pausing the {name} for PyTorch while mixed sizes run ({why}); TensorRT will resume once sizes settle.")
-        if self.schedule is not None:
-            self.schedule.deep.clear()
-            self.schedule._missed.clear()
-        if self.dit_speed is not None:
-            self.dit_speed.release()
-        self._hold(self.patcher, *self._cnet_models)
-        for m in list(trt_model._models.values()):
-            if m.loaded or m.opened:
-                trt_model.unload(m, keep=m.loaded)
-        self.model = None
-        self._synced.clear()
-        self._torch_mode = True
-        if self._cur_eval_id != self._eval_id:
-            self._cur_eval_id, self._cur_eval_shapes = self._eval_id, []
-        if shape not in self._cur_eval_shapes:
-            self._cur_eval_shapes.append(shape)
-        self._torch_joint_key = None
-        self._torch_stable_evals = 0
-        dev = common.device()
-        missing = max(0, self.patcher.model_size() - self.patcher.loaded_size())
-        sb, _, sh, sw = self.arch.spatial(self.shape)
-        act_room = common.padded(max(self._torch_act_bytes((sb, sh, sw, 0)), self._torch_act_bytes(shape)))
-        self._ensure_torch_loaded(
-            dev, act_room, missing, trt_model.loaded_entries(self.patcher, *self._cnet_models),
-            partial_ok=True, err_msg=f"Couldn't run PyTorch while {name} was paused",
-        )
-
     def _activate(self, record, x, *, padded: int = None, call_shape: tuple = None, fit: bool = True):
         if fit:
             fits(trt_model.model_for(record), self, x, unet_batch=padded)
@@ -595,60 +473,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
         if fit:
             make_room_for_activations(model, self.patcher, x, unet_batch=padded)
         return model
-
-    def _maybe_resume_torch_mode(self, x, b: int, h: int, w: int, ctx_len: int, cur_shape: tuple, edit_kw: dict = None):
-        if self._eval_id == self._cur_eval_id:
-            if cur_shape not in self._cur_eval_shapes:
-                self._cur_eval_shapes.append(cur_shape)
-            raise _CallTorch()
-        prev_shapes = self._cur_eval_shapes
-        self._cur_eval_id, self._cur_eval_shapes = self._eval_id, [cur_shape]
-        joint = self._joint_record(prev_shapes)
-        if joint is None:
-            self._torch_joint_key, self._torch_stable_evals = None, 0
-            raise _CallTorch()
-        if joint.key == self._torch_joint_key:
-            self._torch_stable_evals += 1
-        else:
-            self._torch_joint_key, self._torch_stable_evals = joint.key, 1
-        multi = len({(sh, sw) for _, sh, sw, _ in prev_shapes}) > 1
-        if self._remaining_steps is None:
-            enough_left = True
-        elif multi:
-            enough_left = self._remaining_steps >= 5
-        elif self._sched is not None:
-            enough_left = self._remaining_steps >= 6
-        else:
-            enough_left = self._remaining_steps * self._evals_per_step >= 16
-        if self._torch_resumes < 2 and enough_left and (multi or self._torch_stable_evals >= 2):
-            ekw = edit_kw if edit_kw is not None else self._edit_dims(h, w)
-            fit_cur = profiles.select(joint.profile_shapes, b, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat, **ekw)
-            if fit_cur is not None:
-                self._resume_from_torch_mode(joint, x, fit_cur[1])
-                slot_idx = next(i for i, (r, j) in enumerate(self.slots) if r.key == joint.key and j == fit_cur[0])
-                return (slot_idx, fit_cur[1], fit_cur[2])
-            self._torch_joint_key, self._torch_stable_evals = None, 0
-        raise _CallTorch()
-
-    def _resume_from_torch_mode(self, record, x, padded: int):
-        self._torch_mode = False
-        self._torch_joint_key = None
-        self._torch_stable_evals = 0
-        self._torch_resumes += 1
-        self._anchor = None
-        self._last_anchor_eval = -1
-        self._evicts_anchor.clear()
-        self._engine_eval.clear()
-        logger.info(f"Resuming TensorRT on the {record.arch.name} {record.label}.")
-        _, _, xh, xw = self.arch.spatial(x.shape)
-        xh, xw = guards.padded_hw(self.arch, xh, xw)
-        try:
-            with self.tracker.park() if self.tracker is not None else contextlib.nullcontext():
-                self._unload_torch_weights()
-                self._activate(record, x, padded=padded, call_shape=(padded, xh, xw))
-        except Exception as e:
-            trt_model.drop_unloaded(record)
-            self.fall_back(f"Couldn't resume the {record.arch.name} {record.label} ({e})", unexpected(e))
 
     def _wants_shallow(self, model: TrtModel) -> bool:
         return bool(self.schedule is not None and model.hacks is not None and not model.shallow_failed)
@@ -820,12 +644,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self._hold()
         self._torch_partial = self._torch_fast_loaded = self._no_coexist = self._torch_mode = False
         self._torch_snap = self._torch_joint_key = self._apply_sigma = None
-        self._rope_cache.clear()
-        self._skip_masks.clear()
-        self._ctrl_zero_slab = None
         self._select_cache.clear()
-        self._ctx_rep_cache = None
-        self._moss_ref_kv_cache = None
+        self._feeds.clear()
         if self.model is not None and self.model.loaded:
             self.model.engine.release_activations()
         else:
@@ -934,185 +754,14 @@ class Pass(torch_fallback.TorchFallbackMixin):
             st = torch.as_tensor(self._apply_sigma, device=timesteps.device, dtype=torch.float32).reshape(-1)
             if st.numel() in (1, b):
                 return st.expand(b)
-        sig = dit_speed.sigma_from_timesteps(self.dit_speed.predictor, timesteps).reshape(-1)
+        sig = dit_math.sigma_from_timesteps(self.dit_speed.predictor, timesteps).reshape(-1)
         return sig[:b] if sig.numel() >= b else (sig.expand(b) if sig.numel() == 1 else sig[-1:].expand(b))
 
-    def _prepare_moss_ref_kv(self, extra_conds):
-        if self.arch.kind != "moss_image" or not extra_conds or not extra_conds.get("ref_latents"):
-            return extra_conds
-        if extra_conds.get("ref_kv") is not None:
-            return extra_conds
-        dev = self.model.load_device
-        dtype = self.model.model_dtype()
-        refs = extra_conds["ref_latents"]
-        rkv = None
-        if compat.is_neo() and not self._lora_transitioned:
-            with contextlib.suppress(Exception):
-                from backend.args import dynamic_args as dyn
-
-                cand = getattr(dyn, "moss_ref_kv", None)
-                if isinstance(cand, torch.Tensor) and cand.ndim == 5:
-                    n_ref = sum(int(r.shape[-2]) * int(r.shape[-1]) for r in refs)
-                    b_ref = max(int(r.shape[0]) for r in refs)
-                    if (
-                        cand.shape[0] in (1, b_ref)
-                        and cand.shape[1] == dit_specs._moss_layers(self.module)
-                        and cand.shape[2] == 2
-                        and cand.shape[3] == n_ref
-                        and cand.shape[4] == dit_specs._moss_hidden_dim(self.module)
-                    ):
-                        rkv = cand
-        if rkv is None:
-            ref_sig = tuple((tuple(r.shape), r.data_ptr(), common.tensor_version(r)) for r in refs)
-            cached = self._moss_ref_kv_cache
-            if cached is not None and cached[0] == ref_sig:
-                rkv = cached[1]
-            else:
-                rkv = dit.moss_preprocess_refs_streaming(self.module, self.weights, refs, dtype, dev)
-                self._moss_ref_kv_cache = (ref_sig, rkv)
-        if rkv.device != dev or rkv.dtype != dtype or not rkv.is_contiguous():
-            rkv = rkv.to(device=dev, dtype=dtype).contiguous()
-        return {**extra_conds, "ref_kv": rkv}
-
-    def _ensure_ctrl_zero_slab(self, max_bytes: int, dev) -> torch.Tensor:
-        need = max(int(max_bytes), 16)
-        slab = self._ctrl_zero_slab
-        if slab is None or slab.device != dev or slab.numel() < need:
-            slab = torch.zeros((need,), dtype=torch.uint8, device=dev)
-            self._ctrl_zero_slab = slab
-        return slab
-
-    @staticmethod
-    def _ctrl_zero_view(slab: torch.Tensor, b: int, ch: int, th: int, tw: int, dtype: torch.dtype) -> torch.Tensor:
-        nbytes = b * ch * th * tw * dtype.itemsize
-        z = slab[:nbytes].view(dtype).view(b, ch, th, tw)
-        z._trt_static_zero = True
-        return z
-
-    def _populate_control_feed(self, feed: dict, control, b: int, padded: int, h: int, w: int, profile: int):
-        slots = self.model.record.ctrl_slots if self.model is not None else ()
-        if not slots:
-            if control is not None:
-                self.fall_back("TensorRT engines can't apply ControlNet")
-            return
-        dev = self.model.load_device
-        dtype = self.model.model_dtype()
-        itemsize = dtype.itemsize
-        prof_shapes = self.model.record.profile_shapes[profile]
-        slot_dims = []
-        max_zero_bytes = 0
-        for cname, kind, idx, ch, sc in slots:
-            th, tw = max(1, math.ceil(h / sc)), max(1, math.ceil(w / sc))
-            bounds = prof_shapes.get(cname)
-            if bounds is not None and (
-                padded < bounds[0][0] or padded > bounds[2][0]
-                or th < bounds[0][2] or th > bounds[2][2]
-                or tw < bounds[0][3] or tw > bounds[2][3]
-            ):
-                self.fall_back(f"ControlNet tensor for {cname} ({padded}x{ch}x{th}x{tw}) is outside profile bounds")
-            slot_dims.append((cname, kind, idx, ch, th, tw))
-            nbytes = padded * ch * th * tw * itemsize
-            if nbytes > max_zero_bytes:
-                max_zero_bytes = nbytes
-        if control is None:
-            slab = self._ensure_ctrl_zero_slab(max_zero_bytes, dev)
-            for cname, _, _, ch, th, tw in slot_dims:
-                feed[cname] = self._ctrl_zero_view(slab, padded, ch, th, tw, dtype)
-            return
-        if not isinstance(control, dict):
-            self.fall_back("Unsupported ControlNet payload")
-        in_list = control.get("input") or ()
-        mid_list = control.get("middle") or ()
-        out_list = control.get("output") or ()
-        n_in = len(getattr(self.module, "input_blocks", ()))
-        n_out = len(getattr(self.module, "output_blocks", ()))
-        if slots is self._ctrl_slots:
-            supported_in, supported_out, has_mid_slot = self._ctrl_supported_in, self._ctrl_supported_out, self._ctrl_has_mid
-        else:
-            supported_in = {idx for _, kind, idx, _, _ in slots if kind == "input"}
-            supported_out = {idx for _, kind, idx, _, _ in slots if kind == "output"}
-            has_mid_slot = any(kind == "middle" for _, kind, _, _, _ in slots)
-        for idx in range(min(n_in, len(in_list))):
-            if in_list[len(in_list) - 1 - idx] is not None and idx not in supported_in:
-                self.fall_back(f"ControlNet input injection at block {idx} isn't supported by this engine")
-        if mid_list and mid_list[-1] is not None and not has_mid_slot:
-            self.fall_back("ControlNet middle injection isn't supported by this engine")
-        for idx in range(min(n_out, len(out_list))):
-            if out_list[len(out_list) - 1 - idx] is not None and idx not in supported_out:
-                self.fall_back(f"ControlNet output injection at block {idx} isn't supported by this engine")
-        slab = None
-        for cname, kind, idx, ch, th, tw in slot_dims:
-            if kind == "input":
-                raw = in_list[len(in_list) - 1 - idx] if idx < len(in_list) else None
-            elif kind == "middle":
-                raw = mid_list[-1] if mid_list else None
-            else:
-                raw = out_list[len(out_list) - 1 - idx] if idx < len(out_list) else None
-            if raw is None:
-                if slab is None:
-                    slab = self._ensure_ctrl_zero_slab(max_zero_bytes, dev)
-                feed[cname] = self._ctrl_zero_view(slab, padded, ch, th, tw, dtype)
-                continue
-            if not isinstance(raw, torch.Tensor) or raw.ndim != 4 or raw.shape[1] != ch or raw.shape[0] not in (1, b):
-                self.fall_back(f"ControlNet tensor for {cname} has shape {tuple(raw.shape) if isinstance(raw, torch.Tensor) else type(raw).__name__}")
-            if raw.shape[-2] != th or raw.shape[-1] != tw:
-                raw = torch.nn.functional.interpolate(raw.float(), size=(th, tw), mode="bicubic", align_corners=False)
-            t = raw.to(device=dev, dtype=dtype)
-            if t.shape[0] == 1 and padded > 1:
-                t = t.expand(padded, ch, th, tw).contiguous()
-            elif t.shape[0] < padded:
-                t = t.repeat(-(-padded // t.shape[0]), 1, 1, 1)[:padded].contiguous()
-            else:
-                t = t.contiguous()
-            feed[cname] = t
-
     def _build_feed(self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int, extra_conds=None, skip_blocks: tuple = (), profile: int = 0) -> dict:
-        t = timesteps.reshape(-1)
-        if repeats > 1:
-            cver = common.tensor_version(context)
-            hit = self._ctx_rep_cache
-            if cver is not None and hit is not None and hit[0] is context and hit[1] == cver and hit[2] == repeats:
-                ctx_t = hit[3]
-            else:
-                ctx_t = context.repeat(1, repeats, 1)
-                self._ctx_rep_cache = (context, cver, repeats, ctx_t) if cver is not None else None
-        else:
-            ctx_t = context
-        feed = {
-            "sample": x,
-            "timesteps": t if t.shape[0] == b else t.expand(b),
-            "encoder_hidden_states": ctx_t,
-        }
-        if y is not None and self.takes_y:
-            feed["y"] = y if y.shape[0] == b else y.expand(b, *y.shape[1:])
-        if self.takes_guidance and extra_conds and extra_conds.get("guidance") is not None:
-            g = extra_conds["guidance"].reshape(-1).float()
-            feed["guidance"] = g if g.shape[0] == b else g.expand(b)
-        spec = self._dit_spec
-        if spec is not None and spec.runtime_extra_feed is not None:
-            spec.runtime_extra_feed(self.arch, self.module, feed, h, w, self._rope_cache, self.model.load_device, extra_conds=extra_conds)
-        if not self.arch.is_dit:
-            self._populate_control_feed(feed, (extra_conds or {}).get("control"), b, padded, h, w, profile)
-        if skip_blocks and self.skip_count > 0:
-            dev = self.model.load_device
-            mkey = (skip_blocks, str(dev))
-            mask = self._skip_masks.get(mkey)
-            if mask is None:
-                if len(self._skip_masks) >= 16:
-                    self._skip_masks.clear()
-                mask = torch.zeros((self.skip_count,), device=dev, dtype=torch.bool)
-                mask[list(skip_blocks)] = True
-                self._skip_masks[mkey] = mask
-            feed["skip"] = mask
-        if padded > b:
-            no_rep = spec.no_batch_repeat if spec is not None else frozenset()
-            feed = {
-                k: v
-                if (k in no_rep or (k.startswith("ctrl_") and v.shape[0] == padded) or (k in ("ref_tokens", "ref_kv") and v.shape[0] == 1))
-                else v.repeat(-(-padded // v.shape[0]), *([1] * (v.dim() - 1)))[:padded]
-                for k, v in feed.items()
-            }
-        return feed
+        try:
+            return self._feeds.build(self.model, x, timesteps, context, y, b, h, w, padded, repeats, extra_conds, skip_blocks=skip_blocks, profile=profile)
+        except feeds.FeedError as e:
+            self.fall_back(str(e))
 
     def _note_evictions(self, evicted: list, record, vol: int):
         if self._covers_anchor(record) or vol > self._anchor[4]:
@@ -1127,7 +776,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         if cur_strengths != self._sched_lora_strengths:
             self._sched_lora_strengths = cur_strengths
             self._lora_transitioned = True
-            self._moss_ref_kv_cache = None
+            self._feeds.invalidate_lora()
             self.weights.refresh(keep_act_scales=True)
             self._synced.clear()
             self._lora_synced.clear()
@@ -1135,22 +784,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 self.schedule.reset_weights()
             if self.dit_speed is not None:
                 self.dit_speed.reset_weights()
-
-    def _pad_dit_input(self, x, context):
-        orig_spatial = None
-        spec = self._dit_spec
-        if spec is not None:
-            if spec.context_ndim == 3 and context.ndim > 3:
-                context = context.reshape(context.shape[0], -1, context.shape[-1])
-            ps = spec.patch_spatial
-            if ps > 1:
-                orig_h, orig_w = x.shape[-2], x.shape[-1]
-                pad_h, pad_w = (-orig_h) % ps, (-orig_w) % ps
-                if pad_h or pad_w:
-                    orig_spatial = (x.shape[2], orig_h, orig_w) if x.ndim == 5 else (orig_h, orig_w)
-                    pad_spec = (0, pad_w, 0, pad_h, 0, 0) if x.ndim == 5 else (0, pad_w, 0, pad_h)
-                    x = torch.nn.functional.pad(x, pad_spec, mode=spec.pad_mode)
-        return x, context, orig_spatial
 
     def _select_and_load(self, x, b: int, h: int, w: int, ctx_len: int, cur_shape: tuple, edit_kw: dict, refs, resumed_choice):
         ds = self.arch.downscale
@@ -1229,42 +862,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 self.fall_back(f"Couldn't refit scheduled LoRA ({e})", unexpected(e))
         return record, profile, padded, repeats
 
-    @staticmethod
-    def _slice_extra_conds(extra_conds: dict, b: int, take):
-        if not extra_conds:
-            return None
-        extra_sub = {}
-        for ek, ev in extra_conds.items():
-            if ev is None:
-                continue
-            if ek == "ref_latents":
-                sub_refs = []
-                for r in ev:
-                    if isinstance(r, torch.Tensor) and r.shape[0] == b:
-                        sub_refs.append(take(r))
-                    elif isinstance(r, torch.Tensor) and r.shape[0] > 1 and b % r.shape[0] == 0:
-                        sub_refs.append(take(r.repeat(b // r.shape[0], *([1] * (r.ndim - 1)))))
-                    else:
-                        sub_refs.append(r)
-                extra_sub[ek] = sub_refs
-            elif ek == "ref_kv":
-                if isinstance(ev, torch.Tensor) and ev.shape[0] == b:
-                    extra_sub[ek] = take(ev)
-                elif isinstance(ev, torch.Tensor) and 1 < ev.shape[0] < b and b % ev.shape[0] == 0:
-                    extra_sub[ek] = take(ev.repeat(b // ev.shape[0], *([1] * (ev.ndim - 1))))
-                else:
-                    extra_sub[ek] = ev
-            elif isinstance(ev, torch.Tensor):
-                ef = ev.reshape(-1) if (ek == "degrade_sigma" or ev.ndim <= 1) else ev
-                if ef.shape[0] == 1 and b > 1:
-                    ef = ef.expand(b, *ef.shape[1:])
-                elif ef.shape[0] != b and ef.shape[0] > 0 and b % ef.shape[0] == 0:
-                    ef = ef.repeat(b // ef.shape[0], *([1] * (ef.ndim - 1)))
-                extra_sub[ek] = take(ef) if ef.shape[0] == b else ev
-            else:
-                extra_sub[ek] = ev
-        return extra_sub
-
     def _run_dit_speed(
         self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, ctx_len: int,
         edit_kw: dict, refs, extra_conds, cond_or_uncond, skip_blocks: tuple, prompt_ids: tuple,
@@ -1324,7 +921,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                         t_sub = take(t_full)
                         ctx_sub = take(context)
                         y_sub = None if y is None else take(y if y.shape[0] == b else y.expand(b, *y.shape[1:]))
-                        extra_sub = self._slice_extra_conds(extra_conds, b, take)
+                        extra_sub = feeds.slice_extra_conds(extra_conds, b, take)
                         feed_sub = self._build_feed(x_sub, t_sub, ctx_sub, y_sub, b_sub, h, w, sub_padded, sub_repeats, extra_sub, skip_blocks=skip_blocks)
                         batched_cfg = (mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub)
         if batched_cfg is not None and self.dit_speed is not None:
@@ -1364,7 +961,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         hack = None
         planned_shallow = False
         with self._speed_hacks():
-            prompt = self._deep_prompt(feed)
+            prompt = feeds.deep_prompt(self.arch, feed)
             ecc = getattr(self.patcher, "extra_concat_condition", None)
             ecc_sig = (id(ecc), tuple(ecc.shape), common.tensor_version(ecc)) if isinstance(ecc, torch.Tensor) else None
             key = (tuple(feed["sample"].shape), tuple(cond_or_uncond or ()), tuple(prompt[0].shape), prompt_ids, ecc_sig)
@@ -1406,7 +1003,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
 
     def run(self, x, timesteps, context, y, cond_or_uncond=None, extra_conds=None, skip_blocks: tuple = (), prompt_ids: tuple = ()):
         self._sync_scheduled_loras()
-        x, context, orig_spatial = self._pad_dit_input(x, context)
+        x, context, orig_spatial = self._feeds.pad_dit_input(x, context)
         spec = self._dit_spec
         b, c, h, w = self.arch.spatial(x.shape)
         exp_ctx_ndim = spec.context_ndim if spec is not None else 3
@@ -1435,7 +1032,10 @@ class Pass(torch_fallback.TorchFallbackMixin):
 
         if self.arch.kind == "moss_image" and refs:
             try:
-                extra_conds = self._prepare_moss_ref_kv(extra_conds)
+                extra_conds = self._feeds.prepare_moss_ref_kv(
+                    self.weights, extra_conds, self.model.load_device, self.model.model_dtype(),
+                    lora_transitioned=self._lora_transitioned,
+                )
             except Exception as e:
                 self.fall_back(f"Couldn't encode MOSS reference images ({e})", unexpected(e))
 
@@ -1518,14 +1118,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self._note_trt_call()
         return _finish(out)
 
-    def _deep_prompt(self, feed: dict) -> tuple:
-        out_ch = self.arch.out_channels or 4
-        sample = feed["sample"]
-        extra_ch = sample[:, out_ch:] if (sample.ndim >= 4 and sample.shape[1] > out_ch) else None
-        if extra_ch is not None:
-            return (feed["encoder_hidden_states"], feed.get("y"), extra_ch)
-        return (feed["encoder_hidden_states"], feed.get("y"))
-
     def _note_trt_call(self):
         self._calls_trt += 1
         prec = self.model.record.precision if self.model is not None else ""
@@ -1557,7 +1149,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 m for m in trt_model._models.values()
                 if m is not self.model and m.loaded and (self._eval_id - self._engine_eval.get(m.record.key, -99)) <= 2
             ]
-            # Stage 1: evict non-engine models (CLIP/VAE) and stale engines while keeping active engines of this pass resident.
+            # Evict non-engine models (CLIP/VAE) and stale engines first while keeping active engines of this pass resident.
             if active_other:
                 freed = trt_model.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models, *active_other), soft=True)
                 if unloaded_torch or freed or common.free(dev) > before_free:
@@ -1609,7 +1201,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             out = outputs["latent"]
             if slot is not None and "deep" in outputs and self.schedule is not None:
                 with self._speed_hacks():
-                    self.schedule.keep(slot, key, outputs["deep"], self._deep_prompt(feed))
+                    self.schedule.keep(slot, key, outputs["deep"], feeds.deep_prompt(self.arch, feed))
                     if kind is not None and entry is not None:
                         inputs = {**feed, "deep": stale[0], **self.tracker.inputs(entry, stale[1], feed["sample"])}
                         shallow = self.model.shallow.infer(inputs, profile, stream)
