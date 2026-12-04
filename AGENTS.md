@@ -35,7 +35,7 @@ Many modules open with a header comment explaining their subsystem: read it befo
 - **Inspect before editing:** read the exact symbols, signatures, and call sites before writing code; never guess internal APIs, field names, or host hooks from summaries or memory.
 - **Eliminate whole classes of problems:** prefer cleaner abstractions and structural invariants that reduce line count over bolting on special-case checks or workarounds.
 - **Measure, don't speculate:** benchmark wall-clock time, VRAM, or numeric parity before and after performance/quality edits. Keep optimizations only when measured gains justify the complexity, and never extrapolate CPU timings onto GPU behavior (or vice versa).
-- **Verify and leave clean state:** run `py_compile` on touched files and run the offline CPU test suite (`python3 -m unittest discover -s tests`) after code changes. Check `git status` and `git diff` before committing, and never leave stray files, subagents, background tasks, or live remote GPU sessions running.
+- **Verify and leave clean state:** run `py_compile` on touched files and run the offline CPU test suite (`python3 -m unittest discover -s tests/cpu`) after code changes (only run targeted `tests/gpu/` checks when obeying `tests/AGENTS.md`). Check `git status` and `git diff` before committing, and never leave stray files, subagents, background tasks, or live remote GPU sessions running.
 - **Stay strictly in scope:** do not refactor unrelated modules or touch protected docs/tests unless explicitly asked. Keep responses concise, concrete, and grounded in observed output.
 
 ## Comments

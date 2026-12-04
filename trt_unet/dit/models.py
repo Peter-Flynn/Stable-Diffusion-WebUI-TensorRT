@@ -958,16 +958,16 @@ def moss_preprocess_refs_streaming(module, source, refs: list, dtype: torch.dtyp
     from ..build import quant
 
     dev = torch.device(device)
-    staging = quant._calib_stager(source, dev)
+    stager = quant._calib_stager(source, dev)
     small = quant._calib_small_cache(source, dev)
-    proxy = quant._CalibProxy(module, "", source, dev, dtype, None, staging=staging, small=small)
+    proxy = quant._CalibProxy(module, "", source, dev, dtype, None, stager=stager, small=small)
     try:
         with torch.inference_mode():
             return moss_preprocess_refs(module, refs, dtype, dev, proxy=proxy)
     finally:
         proxy._ctx[6].clear()
         small.clear()
-        staging.release()
+        stager.release()
 
 
 def _pack_offset_edit_refs(
