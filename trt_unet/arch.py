@@ -6,7 +6,9 @@ from dataclasses import asdict, dataclass
 
 import torch
 
-from . import common, compat, dit_specs, staging
+from . import common, compat
+from .dit import specs as dit_specs
+from .engine import staging
 
 _IGNORED_CONFIG = {"dtype", "device", "operations", "disable_unet_model_creation"}
 # Left out of the architecture hash: quantized checkpoints share engines with FP16/BF16.

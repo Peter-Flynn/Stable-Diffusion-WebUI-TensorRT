@@ -56,7 +56,7 @@ class Profile:
         if arch is None:
             return self.validated(64)
         if getattr(arch, "is_dit", False):
-            from . import dit_specs
+            from .dit import specs as dit_specs
 
             p = self.validated(arch.multiple, token_step=1, token_lowest=1)
             spec = dit_specs.spec_for(getattr(arch, "kind", ""))
@@ -82,7 +82,8 @@ class Profile:
         return f"{size}, batch {span(self.batch)}, {span(self.tokens)} tokens{' (fixed size)' if self.fixed_size else ''}"
 
     def engine_shapes(self, arch, module=None, ctrl_slots=None) -> dict:
-        from . import dit_specs, speed
+        from .dit import specs as dit_specs
+        from .speed import unet as speed
 
         # Cond+uncond make 2 rows per image (min stays 1 for CFG-1 samplers); LLM/joint-attn DiTs default opt=opt
         # because cond/uncond often have distinct lengths or CFG=1, while max=2*hi covers batched CFG.
@@ -252,7 +253,7 @@ def _dit_presets(name: str, pw: int, ph: int, tokens: tuple) -> dict:
 
 
 def _all_dit_presets():
-    from . import dit_specs
+    from .dit import specs as dit_specs
 
     presets, defaults = {}, {}
     for s in dit_specs.all_specs():

@@ -9,7 +9,7 @@ import sys
 
 import torch
 
-from .staging import logical_shape
+from .engine.staging import logical_shape
 
 _is_neo = None
 _mm = None
@@ -103,7 +103,7 @@ def unet_class():
 
 
 def dit_class(kind: str):
-    from . import dit_specs
+    from .dit import specs as dit_specs
 
     spec = dit_specs.spec_for(kind)
     return _import_attr(spec.cls_path, default=None) if spec is not None else None
@@ -210,7 +210,7 @@ def fresh_dit(kind: str, config: dict, device, dtype=torch.bfloat16, *, shared: 
 
     model_cls = dit_class(kind)
     if model_cls is None:
-        from . import dit_specs
+        from .dit import specs as dit_specs
 
         if dit_specs.spec_for(kind) is None:
             raise ValueError(f"Unsupported DiT kind {kind!r}")
@@ -249,7 +249,7 @@ def patch_attention(fn):
     except ImportError:
         import backend.attention as attention
         import backend.nn.unet as neo_unet
-        from . import dit_specs
+        from .dit import specs as dit_specs
 
         # Forge Neo modules bind `from backend.attention import attention_function` at import time, so patch each.
         swaps = [(attention, "attention_function", fn), (neo_unet, "attention_function", fn)]

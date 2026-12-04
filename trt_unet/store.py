@@ -13,7 +13,9 @@ import os
 import shutil
 from dataclasses import dataclass, field
 
-from . import common, fresh, quant
+from . import common
+from .build import quant
+from .speed import fresh
 from .arch import Arch
 from .profiles import Profile
 
@@ -249,7 +251,7 @@ class Record:
     def skip_count(self) -> int:
         if not self.arch.is_dit:
             return 0
-        from . import dit_specs
+        from .dit import specs as dit_specs
 
         spec = dit_specs.spec_for(self.arch.kind)
         if spec is None or not spec.skip_blocks:
@@ -320,7 +322,7 @@ def _safe_tag(s) -> bool:
 def _valid_shapes(shapes, arch: Arch = None) -> bool:
     if not isinstance(shapes, dict):
         return False
-    from . import dit_specs
+    from .dit import specs as dit_specs
 
     spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
     ctx_ndim = spec.context_ndim if spec is not None else 3

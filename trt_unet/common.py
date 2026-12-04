@@ -305,7 +305,7 @@ def pooled() -> bool:
     # True when memory PyTorch has freed can only be relied on after empty_cache() returns it to the driver. With
     # --cuda-malloc it stays in the driver's pool in the block sizes it was freed in (seen: 1.7 GiB unused, a 0.5 GiB
     # request failing). With TensorRT on its own allocator, TensorRT can't use PyTorch's cache at all.
-    from . import gpu
+    from .engine import gpu
 
     return not gpu.attached() or gpu.backend() != "native"
 
@@ -415,8 +415,8 @@ def _loaded_models() -> str:
 
 
 def _tensorrt() -> str:
-    from . import gpu
-    from .engine import Arena
+    from .engine import gpu
+    from .engine.runner import Arena
 
     parts = [f"{owner} {gib(n)}" for owner, n in gpu.by_owner()]
     activations = sum(a.memory.numel() for a in list(Arena.instances) if a.memory is not None)
@@ -426,7 +426,8 @@ def _tensorrt() -> str:
 
 
 def _ram() -> str:
-    from . import refits, strips
+    from .engine import refits
+    from .vae import strips
 
     supply, _, total = refits.memory()
     parts = [f"{gib(supply)} free of {gib(total)}"]

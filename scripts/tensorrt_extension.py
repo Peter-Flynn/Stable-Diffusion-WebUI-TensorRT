@@ -1,7 +1,8 @@
 from modules import script_callbacks, scripts
 
-from trt_unet import api, runtime, ui
 from trt_unet.common import logger
+from trt_unet.runtime import hooks as runtime
+from trt_unet.ui import api, tab as ui
 
 
 _INSTALLED = False
