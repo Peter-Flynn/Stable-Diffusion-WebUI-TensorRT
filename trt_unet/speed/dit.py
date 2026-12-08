@@ -45,16 +45,20 @@ class _BranchState:
             lst.clear()
         self.vde_dir = self.wiener_x = self.wiener_shape = self.wiener_norm = None
 
-    def reset(self):
+    def reset_kalman(self):
         self.gen += 1
+        self.last_err = self.last_err_du = None
+        self.kf_primary = self.kf_vde = None
+        self.kf_primary_var = self.kf_vde_var = 0.25
+
+    def reset(self):
+        self.reset_kalman()
         self.clear_history()
-        self.prompt = self.prompt_norm = self.prompt_ver = self.last_full_u = self.last_err = self.last_err_du = None
+        self.prompt = self.prompt_norm = self.prompt_ver = self.last_full_u = None
         self.last_full_index = -1
         self.consec_skips = 0
         self.accum_err = 0.0
         self.last_skip = None
-        self.kf_primary = self.kf_vde = None
-        self.kf_primary_var = self.kf_vde_var = 0.25
 
 
 def _skey_of(bkey: tuple) -> tuple:
@@ -70,15 +74,14 @@ def _same_latent(a: torch.Tensor, b: torch.Tensor, cache: dict = None) -> bool:
         return True
     if cache is not None:
         va, vb = tensor_version(a), tensor_version(b)
-        if va is not None and vb is not None:
-            pa, pb = a.data_ptr(), b.data_ptr()
-            key = (pa, a.stride(), va, pb, b.stride(), vb, a.shape) if pa <= pb else (pb, b.stride(), vb, pa, a.stride(), va, a.shape)
-            hit = cache.get(key)
-            if hit is not None:
-                return hit[0]
-            eq = bool(torch.equal(a, b))
-            cache[key] = (eq, a, b)
-            return eq
+        pa, pb = a.data_ptr(), b.data_ptr()
+        key = (pa, a.stride(), va, pb, b.stride(), vb, a.shape) if pa <= pb else (pb, b.stride(), vb, pa, a.stride(), va, a.shape)
+        hit = cache.get(key)
+        if hit is not None:
+            return hit[0]
+        eq = bool(torch.equal(a, b))
+        cache[key] = (eq, a, b)
+        return eq
     return bool(torch.equal(a, b))
 
 
@@ -494,6 +497,7 @@ class DiTSchedule:
                         del st.vde_us[:vk], st.vde_alphas[:vk], st.vde_betas[:vk], st.vde_indices[:vk]
                         if not st.vde_us:
                             st.vde_dir = None
+                        st.reset_kalman()
                     self._cfg.clear_skey(skey)
 
     def _sched_progress(self) -> float:
@@ -676,7 +680,7 @@ class DiTSchedule:
         if self.index is None:
             return {"mode": "full", "groups": [], "u": 0.0, "skey": None, "batched_1to1": False, "same_latent": False}
         sver = tensor_version(sigma) if isinstance(sigma, torch.Tensor) else None
-        skey_t = (sigma.data_ptr(), sigma.dtype, sigma.device, sver) if sver is not None else None
+        skey_t = (sigma.data_ptr(), sigma.dtype, sigma.device, sver) if isinstance(sigma, torch.Tensor) else None
         if skey_t is not None and self._step_sigma is not None and self._step_sigma[1] == skey_t:
             u_now = self._step_u
         else:
@@ -697,7 +701,8 @@ class DiTSchedule:
         raw_groups, occs = [], []
         upward_jump = self._is_upward_jump(u_now)
         skip_changed = prompt_changed = False
-        ctx_shape = tuple(context.shape[1:])
+        ctx_b = context if context.shape[0] == b else context.expand(b, *context.shape[1:])
+        ctx_shape = tuple(ctx_b.shape[1:])
         for gi, tag in enumerate(tags):
             start, end = gi * chunk, (gi + 1) * chunk
             slc = slice(start, end)
@@ -715,7 +720,7 @@ class DiTSchedule:
                     st.reset()
                     self._cfg.clear_skey(_skey_of(bkey))
                     skip_changed = True
-                elif not self._check_prompt_move(bkey, st, context[slc]):
+                elif not self._check_prompt_move(bkey, st, ctx_b[slc]):
                     prompt_changed = True
                 elif self._is_upward_jump(u_now, st):
                     upward_jump = True

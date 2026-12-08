@@ -1117,8 +1117,9 @@ class Pass(torch_fallback.TorchFallbackMixin):
         engine_key = self.model.record.key
         vol = b * h * w
 
+        dit_ctx = context if (self.dit_speed is None or context.shape[0] == b) else context.expand(b, *context.shape[1:])
         early, dit_plan, dit_sigma = self._run_dit_speed(
-            x, timesteps, context, y, b, h, w, padded, ctx_len,
+            x, timesteps, dit_ctx, y, b, h, w, padded, ctx_len,
             edit_kw, refs, extra_conds, cond_or_uncond, skip_blocks, prompt_ids,
             record, stream, engine_key, orig_spatial,
         )
@@ -1142,7 +1143,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
                 out = self._unpack(self._infer_with_room(feed, profile, stream, vol=vol), h, w, b)
                 self._check_finite(engine_key, out)
-        self._record_dit_full(dit_plan, x, dit_sigma, out, context, skip_blocks)
+        self._record_dit_full(dit_plan, x, dit_sigma, out, dit_ctx, skip_blocks)
         self._touch_anchor(engine_key, b, h, w, ctx_len)
         self._note_trt_call()
         return self._finish(out, b, x.dtype, orig_spatial)

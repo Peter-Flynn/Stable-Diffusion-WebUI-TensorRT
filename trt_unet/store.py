@@ -88,7 +88,7 @@ def _read_settings() -> dict:
 
 def _update_settings(updater):
     with _SETTINGS_LOCK:
-        data = _read_settings()
+        data = dict(_read_settings())
         updater(data)
         common.write_json(_settings_path(), data)
 

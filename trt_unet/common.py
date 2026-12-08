@@ -239,6 +239,7 @@ def write_json(path: str, data, indent=1):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=indent)
         os.replace(tmp, path)
+        _json.pop(path, None)
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp)
