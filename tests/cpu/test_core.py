@@ -119,18 +119,6 @@ class TestCore(unittest.TestCase):
                 int(2 * 512 * 512 * 128 * working.CALL_FACTOR),
             )
 
-    def test_common_same_tensor(self):
-        base = torch.arange(16, dtype=torch.float32)
-        v1 = base[0:8]
-        v2 = base[4:12]
-        v3 = base[0:8:2]
-        ver = common.tensor_version(v1)
-        self.assertTrue(common.same_tensor(v1, base[0:8], ver))
-        self.assertFalse(common.same_tensor(v1, v2, ver))  # different storage offset
-        self.assertFalse(common.same_tensor(v1, v3, ver))  # different stride/shape
-        v1.add_(1.0)
-        self.assertFalse(common.same_tensor(v1, base[0:8], ver))  # mutated version
-
     def test_compat_scheduled_loras(self):
         class OnlineLoRAPatch:
             def __init__(self, name, strength=0.0):

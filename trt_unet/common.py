@@ -107,13 +107,6 @@ def same_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a is b or (a.device == b.device and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr())
 
 
-def same_tensor(a: torch.Tensor, b: torch.Tensor, ref_ver) -> bool:
-    if ref_ver is None or a.device != b.device or a.dtype != b.dtype or a.shape != b.shape or a.stride() != b.stride() or a.data_ptr() != b.data_ptr():
-        return False
-    ver = tensor_version(a)
-    return ver is not None and ver == ref_ver
-
-
 def on_device(dev=None):
     # Binds the calling thread's CUDA context for libraries (TensorRT, cudart) that read the active thread device.
     dev = torch.device(dev) if dev is not None else device()
@@ -215,19 +208,21 @@ def trt_tag(version: str = None) -> str:
 
 
 _json = {}
+_json_lock = threading.Lock()
 
 
 def read_json(path: str):
     # Engine metadata is read on every sampling pass and decode, so parsed once per version of the file. Every write
     # is a new file renamed into place, so (inode, mtime, size) identifies a version. The returned dict is shared:
     # never mutate it.
-    stat = os.stat(path)
-    version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
-    cached = _json.get(path)
-    if cached is None or cached[0] != version:
-        with open(path, encoding="utf-8") as f:
-            cached = _json[path] = (version, json.load(f))
-    return cached[1]
+    with _json_lock:
+        stat = os.stat(path)
+        version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+        cached = _json.get(path)
+        if cached is None or cached[0] != version:
+            with open(path, encoding="utf-8") as f:
+                cached = _json[path] = (version, json.load(f))
+        return cached[1]
 
 
 def write_json(path: str, data, indent=1):
@@ -238,8 +233,9 @@ def write_json(path: str, data, indent=1):
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=indent)
-        os.replace(tmp, path)
-        _json.pop(path, None)
+        with _json_lock:
+            os.replace(tmp, path)
+            _json.pop(path, None)
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp)
