@@ -30,6 +30,12 @@ _ONNX_TO_NP = {
     TensorProto.UINT64: np.uint64,
     TensorProto.BOOL: np.bool_,
 }
+_BF16_NP = None
+try:
+    _BF16_NP = helper.tensor_dtype_to_np_dtype(TensorProto.BFLOAT16)
+    _ONNX_TO_NP[TensorProto.BFLOAT16] = _BF16_NP
+except Exception:
+    _BF16_NP = None
 _UNARY_NP = {
     "Abs": np.abs,
     "Neg": np.negative,
@@ -80,11 +86,14 @@ def _rename_uses(graph, renames):
                 node.input[i] = renames[name]
 
 
-def _constants(graph) -> dict:
+def _constants(graph, max_elems: int = None) -> dict:
     return {
         n.output[0]: numpy_helper.to_array(n.attribute[0].t)
         for n in graph.node
-        if n.op_type == "Constant" and n.attribute and n.attribute[0].name == "value"
+        if n.op_type == "Constant"
+        and n.attribute
+        and n.attribute[0].name == "value"
+        and (max_elems is None or math.prod(n.attribute[0].t.dims) <= max_elems)
     }
 
 
@@ -93,11 +102,7 @@ def _unsqueezed_weights(graph, weights):
     # shape instead. Same values in the same order, and TensorRT only checks a refitted weight's element count, so
     # the checkpoint's tensor still refits it as is.
     inputs = {i.name: i for i in graph.input}
-    consts = {
-        n.output[0]: numpy_helper.to_array(n.attribute[0].t)
-        for n in graph.node
-        if n.op_type == "Constant" and n.attribute and n.attribute[0].name == "value" and math.prod(n.attribute[0].t.dims) <= 16
-    }
+    consts = _constants(graph, max_elems=16)
     while True:
         users = collections.Counter(name for n in graph.node for name in n.input)
         gone, renames = set(), {}
@@ -193,7 +198,8 @@ def _eval_fast(node, values):
         if dst is None:
             return None
         x = ins[0]
-        if np.issubdtype(dst, np.integer) and np.issubdtype(x.dtype, np.floating) and not np.all(np.isfinite(x)):
+        is_float = np.issubdtype(x.dtype, np.floating) or (_BF16_NP is not None and x.dtype == _BF16_NP)
+        if np.issubdtype(dst, np.integer) and is_float and not np.all(np.isfinite(x.astype(np.float32, copy=False))):
             return None
         return [np.asarray(x.astype(dst))]
     if op == "Concat":

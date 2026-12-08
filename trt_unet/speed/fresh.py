@@ -238,8 +238,14 @@ class Entry:
         return self.uncond
 
 
+def _store_x_sigma(entry: Entry, x: torch.Tensor, sigma: torch.Tensor):
+    n = entry.shape[0]
+    entry.x = _f32(x[:n])
+    s = sigma.reshape(-1).to(device=entry.x.device, dtype=torch.float32)
+    entry.sigma = (s[:n] if s.shape[0] >= n else s.expand(n)).clone(memory_format=torch.contiguous_format)
+
+
 class Tracker:
-    # Tracks per-step latents and async shallow-graph readbacks across a sampling pass.
     def __init__(self, model_sampling, device, channels: int):
         self.sampling = model_sampling
         self.device = device
@@ -284,10 +290,7 @@ class Tracker:
         entry = self.current
         if entry is None or entry.x is not None or x.shape[0] % entry.shape[0] or tuple(x.shape[1:]) != entry.shape[1:]:
             return
-        n = entry.shape[0]
-        entry.x = _f32(x[:n])
-        sigma = sigma.reshape(-1).to(torch.float32)
-        entry.sigma = (sigma[:n] if sigma.shape[0] >= n else sigma.expand(n)).clone(memory_format=torch.contiguous_format)
+        _store_x_sigma(entry, x, sigma)
 
     def call(self, sample, rows: int):
         # The Entry a UNet call belongs to, if its rows are blocks of the denoiser's images: not crops, as sliding window
@@ -422,15 +425,14 @@ class Tracker:
         check, self.check = self.check, None
         if entry is None:
             return None
-        if tuple(output.shape) != entry.shape or (entry.x is None and (eps or x is None)):
+        if tuple(output.shape) != entry.shape or (entry.x is None and (eps or x is None or sigma is None)):
             self.history.clear()
             return None
         if entry.x is None:
             # No UNet call of the step was on the whole image (tiled diffusion sends tiles): the denoiser's own x and
             # sigma, and the fit in PyTorch until a step shows fresh noise (2-call ancestral/churn samplers add noise
             # after step 0's second call, so stopping at the first read misses them)
-            entry.x = _f32(x)
-            entry.sigma = sigma.reshape(-1).to(torch.float32).expand(entry.shape[0]).clone(memory_format=torch.contiguous_format)
+            _store_x_sigma(entry, x, sigma)
             if not self.noisy:
                 self._measure(entry)
         if eps:
@@ -459,7 +461,6 @@ class Tracker:
 
     @contextlib.contextmanager
     def park(self):
-        """Temporarily moves CUDA tensors to CPU while resuming TRT from PyTorch mode."""
         dev = self.device
         self._jumps.wait()
         self._statuses.wait()
@@ -472,7 +473,6 @@ class Tracker:
                 setattr(obj, attr, t.cpu())
                 moved.append((obj, attr))
 
-        _move_cpu(self, "tables")
         for entry in (*self.history, self.current):
             if entry is not None:
                 for attr in Entry.__slots__:

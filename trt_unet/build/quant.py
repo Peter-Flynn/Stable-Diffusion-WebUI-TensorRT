@@ -1,6 +1,7 @@
 # GPU precision capabilities, VRAM-aware auto-selection, ONNX weight/activation quantization, and on-the-fly GPU refit
 # quantization for DiT architectures (Anima, MOSS-Image). Keeps checkpoint quantization formats (BF16, FP8, MXFP8,
 # NVFP4, INT8-ConvRot, W4A4, W4A8, W6A8, GGUF + LoRA) completely orthogonal to engine execution precision.
+import contextlib
 from dataclasses import dataclass, field
 import functools
 import math
@@ -134,10 +135,6 @@ def gpu_sm(dev=None) -> tuple:
     return common.gpu_sm(dev)
 
 
-def gpu_vram(dev=None) -> int:
-    return common.gpu_vram(dev)
-
-
 @functools.lru_cache(maxsize=None)
 def _has_quant_runtime(trt_attrs: tuple, onnx_attr: str) -> bool:
     try:
@@ -267,7 +264,7 @@ def _arch_defaults() -> dict:
     specs = dit_specs.all_specs()
     return {
         attr: tuple(dict.fromkeys(x for s in specs for x in getattr(s, attr)))
-        for attr in ("quant_prefixes", "int8_skip_substrings", "fp4_fp8_fallback_suffixes")
+        for attr in ("quant_prefixes", "int8_skip_substrings", "fp4_fp8_fallback_suffixes", "sibling_groups")
     }
 
 
@@ -280,14 +277,6 @@ _SIBLING_ATTN = (
     ("q_proj", "k_proj", "v_proj"),
     ("to_q", "to_k", "to_v"),
 )
-_SIBLING_PAIRS = (("ffn_up", "ffn_gate"), ("gate_proj", "up_proj"), ("w1", "w3"))
-
-
-@functools.lru_cache(maxsize=1)
-def _spec_sibling_groups() -> tuple:
-    from ..dit import specs as dit_specs
-
-    return tuple(dict.fromkeys(g for s in dit_specs.all_specs() for g in s.sibling_groups))
 
 
 def shared_input_siblings(weight_name: str) -> tuple:
@@ -306,12 +295,9 @@ def shared_input_siblings(weight_name: str) -> tuple:
                 return tuple(f"{parent}.{s}.weight" for s in (q, k, v))
             # cross_attn.q_proj / attn2.to_q take image tokens while k/v take text context, so never group Q with K/V.
             return (f"{parent}.{k}.weight", f"{parent}.{v}.weight") if leaf in (k, v) else (base,)
-    for p_match, leaves in _spec_sibling_groups():
+    for p_match, leaves in _arch_defaults()["sibling_groups"]:
         if leaf in leaves and (p_match == "*" or parent_leaf == p_match):
             return tuple(f"{parent}.{s}.weight" for s in leaves)
-    for pair in _SIBLING_PAIRS:
-        if leaf in pair:
-            return tuple(f"{parent}.{s}.weight" for s in pair)
     return (base,)
 
 
@@ -370,7 +356,7 @@ def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
 def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, ckpt_info: CheckpointQuantInfo = None) -> str:
     sm = sm if sm is not None else gpu_sm()
     allowed = supported_precisions_for(arch, sm)
-    vram = gpu_vram() if total_vram is None else int(total_vram)
+    vram = common.gpu_vram() if total_vram is None else int(total_vram)
     fits = lambda p: vram <= 0 or params <= 0 or estimated_weight_bytes(params, p) + AUTO_HEADROOM <= vram
     native = ckpt_info.native_precision if ckpt_info is not None else None
     if not getattr(arch, "is_dit", False):
@@ -549,18 +535,6 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
     if elem_fp4 is not None:
         q_elem_map[FP4] = elem_fp4
 
-    min_opset, min_ir = _ONNX_VERSIONS.get(precision, (19, 9))
-    model.ir_version = max(model.ir_version, min_ir)
-    upgraded_from_17 = False
-    for imp in model.opset_import:
-        if imp.domain in ("", "ai.onnx") and imp.version < min_opset:
-            upgraded_from_17 = upgraded_from_17 or imp.version < 18
-            imp.version = min_opset
-    if precision in (FP4, MXFP8) and not any(imp.domain == "trt" for imp in model.opset_import):
-        model.opset_import.append(helper.make_opsetid("trt", 1))
-    if upgraded_from_17:
-        _upgrade_opset17_nodes(graph)
-
     consumers = {}
     for node in graph.node:
         for inp_name in node.input:
@@ -630,6 +604,18 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
 
     if not renames:
         return {}
+
+    min_opset, min_ir = _ONNX_VERSIONS.get(precision, (19, 9))
+    model.ir_version = max(model.ir_version, min_ir)
+    upgraded_from_17 = False
+    for imp in model.opset_import:
+        if imp.domain in ("", "ai.onnx") and imp.version < min_opset:
+            upgraded_from_17 = upgraded_from_17 or imp.version < 18
+            imp.version = min_opset
+    if precision in (FP4, MXFP8) and not any(imp.domain == "trt" for imp in model.opset_import):
+        model.opset_import.append(helper.make_opsetid("trt", 1))
+    if upgraded_from_17:
+        _upgrade_opset17_nodes(graph)
 
     kept_nodes = []
     for node in graph.node:
@@ -1127,6 +1113,21 @@ def _lru_put(cache: list, key, val, limit: int = 8):
     cache.append((key, val))
 
 
+@contextlib.contextmanager
+def streaming_proxy(module, source, dtype: torch.dtype, device, *, stats: dict = None):
+    dev = torch.device(device)
+    stager = _calib_stager(source, dev)
+    small = _calib_small_cache(source, dev)
+    proxy = _CalibProxy(module, "", source, dev, dtype, stats, stager=stager, small=small)
+    try:
+        with torch.inference_mode():
+            yield proxy
+    finally:
+        proxy._ctx[6].clear()
+        small.clear()
+        stager.release()
+
+
 def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
     """Measures per-Linear activation max(|x|) via one batched B=3 128x128 streaming pass (<150 MB VRAM)."""
     from ..dit import specs as dit_specs
@@ -1158,12 +1159,9 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
     dm, stats = source.module, {}
     sigmas, x_stds = (0.95, 0.50, 0.08), (1.0, 0.85, 0.70)
     with common.on_device(dev):
-        stager = _calib_stager(source, dev)
-        small = _calib_small_cache(source, dev)
-        proxy = _CalibProxy(dm, "", source, dev, dtype, stats, stager=stager, small=small)
         gen = torch.Generator(device=dev).manual_seed(0)
         try:
-            with torch.inference_mode():
+            with streaming_proxy(dm, source, dtype, dev, stats=stats) as proxy:
                 if is_dit:
                     t = torch.tensor(sigmas, device=dev, dtype=torch.float32)
                     h, w, seq, ctx_scale = spec.calib_shape
@@ -1192,10 +1190,6 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
         except Exception as e:
             common.logger.debug(f"{kind.upper()} activation calibration fell back to role defaults: {e}")
             return {}
-        finally:
-            proxy._ctx[6].clear()
-            small.clear()
-            stager.release()
 
     amaxes = {w_name: float(mx) for w_name, mx in zip(keys, vals) if math.isfinite(mx) and mx > 0.0}
     if amaxes:

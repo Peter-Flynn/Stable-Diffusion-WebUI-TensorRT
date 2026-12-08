@@ -100,6 +100,22 @@ def param_tensor_attrs(params, *, plain_only: bool = False):
     return out
 
 
+def qtensor_parts(t):
+    qdata = getattr(t, "_qdata", None)
+    layout = getattr(t, "_layout_cls", None)
+    params = getattr(t, "_params", None)
+    if isinstance(qdata, torch.Tensor) and layout is not None and params is not None:
+        return qdata, layout, params
+    return None
+
+
+def cat_raw(tensors, dim: int = 0) -> torch.Tensor:
+    dt = tensors[0].dtype
+    if dt.itemsize == 1 and dt != torch.uint8:
+        return torch.cat([t.contiguous().view(torch.uint8) for t in tensors], dim=dim).view(dt)
+    return torch.cat(tensors, dim=dim)
+
+
 def _first_part(parts):
     return parts[0]
 
@@ -137,10 +153,9 @@ def staging_plan(t):
     if getattr(t, "gguf_cls", None) is not None and callable(getattr(t, "copy_with_data", None)):
         raw = t.data
         return ([raw], lambda parts, src=t: src.copy_with_data(parts[0])) if type(raw) is torch.Tensor and raw.device.type != "meta" else None
-    qdata = getattr(t, "_qdata", None)
-    layout = getattr(t, "_layout_cls", None)
-    params = getattr(t, "_params", None)
-    if type(qdata) is torch.Tensor and layout is not None and params is not None and callable(getattr(t, "dequantize", None)):
+    qp = qtensor_parts(t)
+    if qp is not None and type(qp[0]) is torch.Tensor and callable(getattr(t, "dequantize", None)):
+        qdata, layout, params = qp
         p_tensors = param_tensor_attrs(params, plain_only=True)
         if p_tensors is None:
             return None
@@ -265,8 +280,6 @@ def pin_pool_bytes() -> int:
 
 
 class WeightStager:
-    """Reusable pinned-host + GPU staging buffers (single-stream or async double-buffered DMA)."""
-
     def __init__(self, dev, gpu_size: int = 0, pin_size: int = 0, *, dual_gpu: bool = False, dma: bool = False):
         self.dev = torch.device(dev)
         self.dual = bool(dual_gpu)
@@ -275,7 +288,7 @@ class WeightStager:
         self.slot_used = [False, False]
         self.slot = 0
         self._keep_pinned = []
-        if self.dev.type != "cuda" or (not dma and gpu_size < (256 << 10) and pin_size < (1 << 20)):
+        if self.dev.type != "cuda" or (not dma and gpu_size < (256 << 10)):
             return
         use_gpu = gpu_size >= (256 << 10)
         pin_nb = min(_PIN_POOL_CAP, max(0, pin_size))
@@ -304,6 +317,13 @@ class WeightStager:
             self.pins = self._pin_backing = self.gpu_bufs = self.copy_stream = self.compute_stream = self.ev_copy = self.ev_use = None
             self.buf_nb = self.pin_nb = 0
 
+    def _acquire_pin_slot(self, *, sync: bool = True) -> int:
+        slot = self.slot
+        self.slot = slot ^ 1
+        if sync and self.slot_used[slot]:
+            self.ev_copy[slot].synchronize()
+        return slot
+
     def copy_to_gpu(self, raw: torch.Tensor):
         """Double-buffered pinned H2D DMA into a fresh GPU tensor; returns None if ineligible or on OOM."""
         if self.copy_stream is None or not self.dual or raw.is_cuda:
@@ -323,9 +343,7 @@ class WeightStager:
             self._keep_pinned.append(raw_c)
             src_u8 = raw_c.reshape(-1).view(torch.uint8)
         else:
-            self.slot = slot ^ 1
-            if self.slot_used[slot]:
-                self.ev_copy[slot].synchronize()
+            slot = self._acquire_pin_slot()
             src_u8 = self.pins[slot][:nb]
             src_u8.copy_(raw_c.reshape(-1).view(torch.uint8))
         with torch.cuda.stream(self.copy_stream):
@@ -363,12 +381,9 @@ class WeightStager:
             return None, g_base, g_items
         offsets, total, pin_total = packed
         if self.dual:
-            slot = self.slot
-            self.slot = slot ^ 1
+            slot = self._acquire_pin_slot(sync=pin_total > 0)
             gbuf = self.gpu_bufs[slot]
             if pin_total > 0:
-                if self.slot_used[slot]:
-                    self.ev_copy[slot].synchronize()
                 fill_pinned(tensors, offsets, self.pins[slot])
             if pin_total < total:
                 self._keep_pinned.extend(t for t, s in zip(tensors, offsets) if s is not None and s[4] is None)
@@ -385,10 +400,7 @@ class WeightStager:
             return slot, g_base, [(gviews[n_base + 2 * i], gviews[n_base + 2 * i + 1], sc) for i, sc in enumerate(scales)]
         s = pbuf = None
         if pin_total > 0:
-            s = self.slot
-            self.slot = s ^ 1
-            if self.slot_used[s]:
-                self.ev_copy[s].synchronize()
+            s = self._acquire_pin_slot()
             pbuf = self.pins[s]
             fill_pinned(tensors, offsets, pbuf)
         dma_packed(tensors, offsets, total, pin_total, self.gpu_bufs[0], pbuf)
@@ -530,10 +542,9 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
             s = s.reshape((-1,) + (1,) * (raw.ndim - 1))
         return (raw.to(torch.float32) * (s / 127.0)).contiguous()
     if is_quantized_weight(t):
-        qdata = getattr(t, "_qdata", None)
-        layout = getattr(t, "_layout_cls", None)
-        params = getattr(t, "_params", None)
-        if isinstance(qdata, torch.Tensor) and layout is not None and params is not None:
+        qp = qtensor_parts(t)
+        if qp is not None:
+            qdata, layout, params = qp
             layout_s = _layout_name(layout)
             if layout_s in ("TensorCoreFP8E4M3Layout", "TensorCoreFP8Layout", "TensorCoreFP8E5M2Layout") and not getattr(params, "transposed", False):
                 dev = torch.device(device) if device is not None else qdata.device
@@ -557,8 +568,7 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
                             if i:
                                 raise
                 return _dequant_fp8_tensor(q, scale)
-        # Ensure all extra layout parameter tensors live on the same device as _qdata before dequantizing.
-        if isinstance(qdata, torch.Tensor) and params is not None:
+            # Ensure all extra layout parameter tensors live on the same device as _qdata before dequantizing.
             qdev = qdata.device
             p_tensors = param_tensor_attrs(params)
             if p_tensors and any(v.device != qdev for _, v in p_tensors):
@@ -566,8 +576,8 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
                     params = params.to_device(qdev)
                     p_tensors = param_tensor_attrs(params)
                 updates = [(k, v.to(qdev)) for k, v in (p_tensors or ()) if v.device != qdev]
-                t = _with_params(type(t), t._layout_cls, params, updates, qdata)
-        out = converter(t, inplace=True) if converter is not None else t.dequantize()
+                t = _with_params(type(t), layout, params, updates, qdata)
+        out = converter(t, inplace=False) if converter is not None else t.dequantize()
         return out.to(torch.float32, copy=True)
     raw = t.data if isinstance(t, torch.nn.Parameter) else t
     if device is not None and isinstance(raw, torch.Tensor) and raw.device != torch.device(device):
@@ -666,7 +676,7 @@ def layer_quant_format(weight, module=None) -> tuple:
     return None, None
 
 
-def _passthrough_per_channel(qdata: torch.Tensor, scale, kind: str, scale_dtype: torch.dtype):
+def _passthrough_per_channel(qdata: torch.Tensor, scale, kind: str, scale_dtype: torch.dtype, *, scale_check=None):
     rows, dev = int(qdata.shape[0]), qdata.device
     if scale is None:
         # Clone into owned storage: Engine.refit() passes views into reusable ping-pong staging buffers.
@@ -680,8 +690,9 @@ def _passthrough_per_channel(qdata: torch.Tensor, scale, kind: str, scale_dtype:
     else:
         return None
     if scale_dtype == torch.float16:
-        # Check FP16 representability on CPU before moving to GPU when scale is CPU-resident to avoid per-layer sync stalls.
-        chk = scale.detach().float()
+        # Prefer the CPU-resident checkpoint scale when available to avoid per-layer GPU->CPU sync stalls.
+        src = scale_check if (isinstance(scale_check, torch.Tensor) and not scale_check.is_cuda) else scale
+        chk = src.detach().float()
         nonzero_fin = torch.isfinite(chk) & (chk != 0)
         if bool((nonzero_fin & ((chk.abs() < 1e-4) | (chk.abs() > 65504.0))).any()):
             return None
@@ -702,7 +713,7 @@ def _passthrough_per_channel(qdata: torch.Tensor, scale, kind: str, scale_dtype:
     return None
 
 
-def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_dtype: torch.dtype = None, module=None):
+def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_dtype: torch.dtype = None, module=None, orig_base=None):
     """Adapts a natively pre-quantized checkpoint weight to TRT refit tensors with zero re-quantization, or returns None."""
     from ..build import quant
 
@@ -713,8 +724,9 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
             return quant.gguf_nvfp4_to_trt(gpu_base.data, int(shape[0]), int(shape[1]), gscale_dtype=gscale_dtype)
         return None
 
-    qdata, layout, params = getattr(gpu_base, "_qdata", None), getattr(gpu_base, "_layout_cls", None), getattr(gpu_base, "_params", None)
-    if isinstance(qdata, torch.Tensor) and layout is not None and params is not None:
+    qp = qtensor_parts(gpu_base)
+    if qp is not None:
+        qdata, layout, params = qp
         if getattr(params, "transposed", False) or qdata.ndim != 2:
             return None
         orig_shape = tuple(getattr(params, "orig_shape", ()) or getattr(gpu_base, "shape", ()))
@@ -733,7 +745,7 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
             if block_scale.dtype not in (_FP8_E4M3, torch.uint8):
                 return None
             bs = block_scale.to(device=qdata.device)
-            bs = bs.view(_FP8_E4M3) if bs.dtype == torch.uint8 else bs
+            bs = bs.contiguous().view(_FP8_E4M3) if bs.dtype == torch.uint8 else bs
             w_sf = quant.unswizzle_nvfp4_scales(bs, rows, cols // quant.FP4_BLOCK_SIZE)
             if w_sf is None:
                 return None
@@ -749,14 +761,15 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
                 return None
             w_sf = quant.unswizzle_nvfp4_scales(block_scale.to(device=qdata.device).contiguous().view(torch.uint8), rows, cols // quant.MXFP8_BLOCK_SIZE)
             return None if w_sf is None else quant.sanitize_mxfp8_block_scales(qdata[:rows, :cols], w_sf, rows, cols)
+        orig_scale = getattr(getattr(orig_base, "_params", None), "scale", None) if orig_base is not None else None
         if kind == quant.FP8 and layout_s in ("TensorCoreFP8E4M3Layout", "TensorCoreFP8Layout"):
             if qdata.dtype != _FP8_E4M3 or qdata.shape[1] < cols:
                 return None
-            return _passthrough_per_channel(qdata[:rows, :cols], getattr(params, "scale", None), quant.FP8, scale_dtype)
+            return _passthrough_per_channel(qdata[:rows, :cols], getattr(params, "scale", None), quant.FP8, scale_dtype, scale_check=orig_scale)
         if kind == quant.INT8 and layout_s == "TensorWiseINT8Layout" and not getattr(params, "convrot", False):
             if qdata.dtype != torch.int8 or qdata.shape[1] < cols:
                 return None
-            return _passthrough_per_channel(qdata[:rows, :cols], getattr(params, "scale", None), quant.INT8, scale_dtype)
+            return _passthrough_per_channel(qdata[:rows, :cols], getattr(params, "scale", None), quant.INT8, scale_dtype, scale_check=orig_scale)
         return None
 
     raw = gpu_base.data if isinstance(gpu_base, torch.nn.Parameter) else gpu_base
@@ -772,7 +785,7 @@ _INPUT_SCALE_RATIO = {("fp8", "fp8"): 1.0, ("fp4", "fp4"): 1.0, ("fp4", "fp8"): 
 
 
 def native_input_scale(module, weight, target_kind: str):
-    """Returns checkpoint-calibrated `(layer_fmt, raw_val, trt_val)` activation scale if compatible with `target_kind`."""
+    """Returns `(raw_val_or_cuda_scalar, ratio)` if compatible with `target_kind` so callers can batch CUDA D2H syncs."""
     if module is None:
         return None
     sc = getattr(module, "input_scale", None)
@@ -781,13 +794,13 @@ def native_input_scale(module, weight, target_kind: str):
     if isinstance(sc, torch.Tensor):
         if sc.device.type == "meta" or sc.numel() != 1:
             return None
-        raw_val = float(sc.detach().float().item())
+        raw = sc.detach().float().reshape(()) if sc.is_cuda else float(sc.detach().float().item())
     elif isinstance(sc, (int, float)):
-        raw_val = float(sc)
+        raw = float(sc)
     else:
         return None
-    if not math.isfinite(raw_val) or raw_val <= 0.0:
+    if isinstance(raw, float) and (not math.isfinite(raw) or raw <= 0.0):
         return None
     layer_fmt = layer_quant_format(weight, module)[0]
     ratio = _INPUT_SCALE_RATIO.get((layer_fmt, target_kind))
-    return (layer_fmt, raw_val, raw_val * ratio) if ratio is not None else None
+    return (raw, ratio) if ratio is not None else None

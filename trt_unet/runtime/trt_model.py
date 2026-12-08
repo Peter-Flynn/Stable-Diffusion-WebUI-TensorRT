@@ -21,9 +21,9 @@ _last_used = {}
 _use_order = {}  # record.key -> monotonic use tick for LRU eviction among resident TrtModels
 _use_tick = 0
 _unet_arenas = {}  # (device.type, device.index) -> shared Arena across co-resident UNet TrtModels
-_evicting = 0  # > 0 inside evictable(): loads for PyTorch's UNet and unload_all_models evict engines normally
 _no_free = 0  # > 0 inside _begin()'s sampling_prepare: keeps engines from being evicted while patches apply
 _kept = []  # model tuples appended to keep_loaded by wrap_free_memory
+evictable = common.evictable
 
 
 class DoesNotFit(RuntimeError):
@@ -70,12 +70,6 @@ def load_bytes(model: "TrtModel", want_shallow: bool, weights=None) -> int:
     return model.full(want_shallow, model._kept(weights))
 
 
-def obtainable(dev, keep=(), *, engines: bool = True, at_least: int = None) -> int:
-    res = common.reserve()
-    want = None if at_least is None else max(0, at_least) + res
-    return common.obtainable(dev, keep=keep, engines=engines, at_least=want) - res
-
-
 def make_room_evicting(need: int, dev, keep) -> int:
     free = common.make_room(need, dev, keep)
     if free < need:
@@ -115,7 +109,7 @@ def loaded_entries(*models, engines: bool = False):
         lm for lm in common.mm().current_loaded_models
         if lm.model is not None and (
             (engines and getattr(lm.model, "evicted_last", False))
-            or any(lm.model is m or m.is_clone(lm.model) for m in models)
+            or common.matches_model(lm, models)
         )
     ]
 
@@ -131,16 +125,6 @@ def keeping(*models):
     finally:
         with contextlib.suppress(ValueError):
             _kept.remove(entry)
-
-
-@contextlib.contextmanager
-def evictable():
-    global _evicting
-    _evicting += 1
-    try:
-        yield
-    finally:
-        _evicting -= 1
 
 
 @contextlib.contextmanager
@@ -176,12 +160,13 @@ def wrap_free_memory(original):
         mm = common.mm()
         engines = []
         if not getattr(mm, "DISABLE_SMART_MEMORY", False):
-            engines = [lm for lm in mm.current_loaded_models if getattr(lm.model, "evicted_last", False) and lm.device == device and lm not in keep]
-        if not engines or (_evicting and len(engines) <= 1):
+            engines = [lm for lm in mm.current_loaded_models if getattr(lm.model, "evicted_last", False) and common.same_device(lm.device, device) and lm not in keep]
+        evicting = common.is_evicting()
+        if not engines or (evicting and len(engines) <= 1):
             return original(memory_required, device, keep)
         unloaded = original(memory_required, device, keep + engines)
         short = memory_required - mm.get_free_memory(device)
-        if short > 0 and (_evicting or short <= sum(lm.model_loaded_memory() for lm in engines)):
+        if short > 0 and (evicting or short <= sum(lm.model_loaded_memory() for lm in engines)):
             ordered = sorted(engines, key=lambda lm: _use_order.get(getattr(getattr(lm.model, "record", None), "key", None), 0))
             for i in range(1, len(ordered) + 1):
                 unloaded += original(memory_required, device, keep + ordered[i:])
@@ -332,7 +317,7 @@ class TrtModel(common.ManagedModel):
                         common.make_room(common.padded(need), self.load_device)
                     else:
                         with evictable():
-                            common.make_room(obtainable(self.load_device), self.load_device)
+                            common.make_room(common.obtainable(self.load_device), self.load_device)
                     with gpu.loading(self.owner):
                         engine = self._engines()
                         self.applied = {}
@@ -344,7 +329,7 @@ class TrtModel(common.ManagedModel):
                 except Exception as e:
                     past = self.opened
                     if not attempt:
-                        e.__traceback__ = None  # its frames reference what TensorRT allocated for the failed load
+                        common.clear_traceback(e)  # its frames reference what TensorRT allocated for the failed load
                     self._discard()
                     if attempt:
                         raise
@@ -361,6 +346,8 @@ class TrtModel(common.ManagedModel):
             common.memory(f"after loading the {self.name}")
             return self.model_size()
         finally:
+            if not self.loaded and self.opened:
+                self._discard()
             if temp_weights or not self.loaded:
                 self.weights = None
             if not self.loaded:
@@ -509,28 +496,30 @@ class TrtModel(common.ManagedModel):
             with gpu.loading(self.owner) as load:
                 self._load("shallow", self.shallow, kept)
                 self.sync(quiet=True, drop_shallow=False, keep_act_scales=keep_act_scales)
-        except Exception:
+        except BaseException:
             self._drop_shallow(grew=load.get("grew", 0))
             raise
         logger.info(f"Loaded the Speed Hacks part of the {self.name} in {time.time() - start:.1f}s; the engine holds {common.gib(gpu.held(self.owner))} of VRAM with it.")
 
     def detach(self, unpatch_all=True):
         if unpatch_all and self.opened:
-            if self.keep and self.loaded:
-                try:
-                    self._keep()
-                except Exception as e:
-                    logger.warning(f"Couldn't keep the {self.name} in RAM, so loading it again will refit it: {e}")
-            if self.shallow is not None:
-                self.shallow.unload()
-            self.engine.unload()
-            self.applied, self.shallow_failed, self.want_shallow, self.weights = {}, False, False, None
-            self._call_bytes_cache.clear()
-            left = gpu.ledger(self.owner)
-            if left:
-                logger.debug(f"TensorRT still holds {common.gib(left)} of the {self.name}'s VRAM after unloading it.")
-            gpu.forget(self.owner)
-            logger.info(f"Unloaded the {self.name}.")
+            try:
+                if self.keep and self.loaded:
+                    try:
+                        self._keep()
+                    except Exception as e:
+                        logger.warning(f"Couldn't keep the {self.name} in RAM, so loading it again will refit it: {e}")
+            finally:
+                if self.shallow is not None:
+                    self.shallow.unload()
+                self.engine.unload()
+                self.applied, self.shallow_failed, self.want_shallow, self.weights = {}, False, False, None
+                self._call_bytes_cache.clear()
+                left = gpu.ledger(self.owner)
+                if left:
+                    logger.debug(f"TensorRT still holds {common.gib(left)} of the {self.name}'s VRAM after unloading it.")
+                gpu.forget(self.owner)
+                logger.info(f"Unloaded the {self.name}.")
         return self.model
 
     def sync(self, quiet=False, retry_shallow_oom: bool = False, drop_shallow: bool = True, keep_act_scales: bool = False):
@@ -566,13 +555,13 @@ class TrtModel(common.ManagedModel):
                 except Exception as e:
                     ran_out = is_oom(e, failures)
                     if can_retry_unet and ran_out and not attempt:
-                        e.__traceback__ = None
+                        common.clear_traceback(e)
                         free_all(self.load_device, loaded_entries(self))
                         continue
                     if role != "shallow" or not drop_shallow or (retry_shallow_oom and ran_out):
                         raise
                     notify(f"Couldn't refit the Speed Hacks part of the {self.name}, so it runs without Speed Hacks: {e}")
-                    e.__traceback__ = None
+                    common.clear_traceback(e)
                     self._drop_shallow(account=True)
                     dropped = True
                     break

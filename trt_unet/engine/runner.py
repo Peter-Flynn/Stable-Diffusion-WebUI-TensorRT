@@ -638,11 +638,12 @@ class Engine:
                     self._graph_in[name].copy_(feed[name])
             with _non_default_stream(dev, stream):
                 exec_s = torch.cuda.current_stream(dev)
-                self._record_streams(
-                    (caller_s, exec_s),
-                    (*self._graph_in.values(), *self._graph_out.values(), self._graph_zero_slab, self._zero_buf, self.arena.memory),
-                    self._graph_streams,
-                )
+                if int(caller_s.cuda_stream) not in self._graph_streams or int(exec_s.cuda_stream) not in self._graph_streams:
+                    self._record_streams(
+                        (caller_s, exec_s),
+                        (*self._graph_in.values(), *self._graph_out.values(), self._graph_zero_slab, self._zero_buf, self.arena.memory),
+                        self._graph_streams,
+                    )
                 self._graph.replay()
             return self._copy_graph_outputs(dev, into)
 
@@ -707,7 +708,6 @@ class Engine:
     def infer(self, feed: dict, profile: int, stream: int, into: dict = None) -> dict:
         dev = common.device()
         with common.on_device(dev):
-            side = None if stream else _exec_entry(dev)[0]
             shapes = {}
             zmask = []
             for name, dtype in self._inputs:
@@ -717,8 +717,6 @@ class Engine:
                     t = feed[name] = t.to(device=dev, dtype=dtype).contiguous()
                     if is_zero:
                         t._trt_static_zero = True
-                    if side is not None:
-                        t.record_stream(side)
                 if is_zero:
                     zmask.append(name)
                 shapes[name] = tuple(t.shape)
@@ -883,10 +881,7 @@ class _RefitSession:
                 self._bind(name, proto, flat.to("cpu").reshape(shape), trt.TensorLocation.HOST)
                 continue
             try:
-                if dt.itemsize == 1 and dt != torch.uint8:
-                    joined = torch.cat([flat.view(torch.uint8) for _, _, flat, _ in items]).to("cpu").view(dt)
-                else:
-                    joined = torch.cat([flat for _, _, flat, _ in items]).to("cpu")
+                joined = staging.cat_raw([flat for _, _, flat, _ in items]).to("cpu")
             except (torch.cuda.OutOfMemoryError, RuntimeError):
                 while items:
                     name, proto, flat, shape = items.pop(0)
@@ -904,10 +899,13 @@ class _RefitSession:
             if allow_device and self.use_device and self.device_bytes + nb <= self.device_budget:
                 self._bind(name, proto, t, trt.TensorLocation.DEVICE)
             else:
-                self.gpu_batch.append((name, proto, t))
-                self.gpu_bytes += nb
-                if self.gpu_bytes >= self.BATCH_LIMIT:
+                if self.gpu_batch and self.gpu_bytes + nb > self.BATCH_LIMIT:
                     self._flush()
+                if nb >= self.BATCH_LIMIT:
+                    self._bind(name, proto, t.to("cpu").contiguous(), trt.TensorLocation.HOST)
+                else:
+                    self.gpu_batch.append((name, proto, t))
+                    self.gpu_bytes += nb
         else:
             self._bind(name, proto, t.contiguous(), trt.TensorLocation.HOST)
 
@@ -1187,9 +1185,10 @@ class _RefitSession:
     def run(self) -> float:
         with common.on_device(self.dev):
             torch.cuda.synchronize(self.dev)
-            for other in list(Engine.instances):
-                if other.engine is self.engine.engine:
-                    other._drop_context()
+            with gpu.synced_free(self.dev):
+                for other in list(Engine.instances):
+                    if other.engine is self.engine.engine:
+                        other._drop_context()
             start = time.perf_counter()
             if gpu.backend() == "cudaMallocAsync" and len(self.names) > self.engine.ASYNC_REFIT_CHUNK:
                 n_chunks = math.ceil(len(self.names) / self.engine.ASYNC_REFIT_CHUNK)

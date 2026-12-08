@@ -14,7 +14,7 @@ _lock = threading.RLock()
 _pool_sync_lock = threading.Lock()  # lock order is strictly _pool_sync_lock -> _lock (never inverted)
 _live = {}  # address given to TensorRT -> (base allocated by PyTorch, bytes, owner, device)
 _ledger = {}  # owner -> bytes TensorRT currently holds through PyTorch's allocator
-_peaks = {}
+_loading = set()
 _held = {}  # owner -> VRAM held across loads (counts any allocator)
 _owners = []
 _failures = 0
@@ -55,8 +55,6 @@ def _sub_locked(mapping: dict, key, size: int):
 
 def _ledger_add_locked(owner, size: int):
     _ledger[owner] = _ledger.get(owner, 0) + size
-    if owner in _peaks:
-        _peaks[owner] = max(_peaks[owner], _ledger[owner])
 
 
 def _sync_device(dev) -> bool:
@@ -434,7 +432,7 @@ def loading(name):
         before = None
     with _lock:
         entered = _ledger.get(name, 0)
-        _peaks[name] = entered
+        _loading.add(name)
         failed = _failures
     try:
         with owner(name):
@@ -445,17 +443,16 @@ def loading(name):
         except Exception:
             grew = 0
         with _lock:
-            through = _ledger.get(name, 0) - entered
-            most = _peaks.pop(name, entered) - entered
-            grew = max(grew, through)
+            _loading.discard(name)
+            grew = max(grew, _ledger.get(name, 0) - entered)
             base = _held.get(name, 0)
             _held[name] = base + grew
-            result.update(grew=grew, held=base + grew, peak=base + max(grew, most + max(0, grew - max(through, 0))), failures=_failures - failed)
+            result.update(grew=grew, held=base + grew, failures=_failures - failed)
 
 
 def counting(name) -> bool:
     with _lock:
-        return name in _peaks
+        return name in _loading
 
 
 def grew(name, nbytes: int):

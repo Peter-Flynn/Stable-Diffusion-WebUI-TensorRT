@@ -13,19 +13,29 @@ from .engine.staging import logical_shape
 
 _is_neo = None
 _mm = None
+_devices_mod = None
+_attr_cache = {}
 _MISSING = object()
 
 
 def _import_attr(*specs, default=_MISSING):
-    for mod_name, attr in specs:
-        try:
-            mod = importlib.import_module(mod_name)
-            if attr is None:
-                return mod
-            if hasattr(mod, attr):
-                return getattr(mod, attr)
-        except ImportError:
-            continue
+    cached = _attr_cache.get(specs, _MISSING)
+    if cached is _MISSING:
+        order = specs if not is_neo() else tuple(sorted(specs, key=lambda s: not s[0].startswith("backend")))
+        for mod_name, attr in order:
+            try:
+                mod = importlib.import_module(mod_name)
+                if attr is None:
+                    cached = mod
+                    break
+                if hasattr(mod, attr):
+                    cached = getattr(mod, attr)
+                    break
+            except ImportError:
+                continue
+        _attr_cache[specs] = cached
+    if cached is not _MISSING:
+        return cached
     if default is not _MISSING:
         return default
     raise ImportError(f"Could not import any of {[m for m, _ in specs]}")
@@ -63,15 +73,22 @@ def setup_logger(logger):
 
 def device(mm_mod=None) -> torch.device:
     # Worker threads default torch.cuda.current_device() to 0; read the main-thread selected GPU first.
+    global _devices_mod
     try:
         m = mm_mod if mm_mod is not None else mm()
         dev = getattr(m, "current_device", None)
         if dev is None and is_neo():
-            with contextlib.suppress(Exception):
-                from modules import devices
-
-                dev = getattr(devices, "device", None)
-        dev = torch.device(dev if dev is not None else m.get_torch_device())
+            if _devices_mod is None:
+                _devices_mod = _import_attr(("modules.devices", None), default=False)
+            if _devices_mod:
+                dev = getattr(_devices_mod, "device", None)
+        if dev is None:
+            dev = m.get_torch_device()
+        if isinstance(dev, torch.device):
+            if dev.type != "cuda" or dev.index is not None:
+                return dev
+            return torch.device("cuda", torch.cuda.current_device())
+        dev = torch.device(dev)
         return torch.device("cuda", torch.cuda.current_device()) if dev.type == "cuda" and dev.index is None else dev
     except Exception:
         return torch.device("cuda", torch.cuda.current_device())
@@ -106,7 +123,9 @@ def dit_class(kind: str):
     from .dit import specs as dit_specs
 
     spec = dit_specs.spec_for(kind)
-    return _import_attr(spec.cls_path, default=None) if spec is not None else None
+    if spec is None or (not is_neo() and spec.cls_path[0] not in sys.modules):
+        return None
+    return _import_attr(spec.cls_path, default=None)
 
 
 def materialize_shared(model: torch.nn.Module, device) -> torch.nn.Module:
@@ -424,16 +443,14 @@ def pin_shared_memory(mm_mod) -> bool:
 
 
 def merge_weight(patches, weight: torch.Tensor, key: str, original_weights=None) -> torch.Tensor:
-    try:
-        from ldm_patched.modules.lora import calculate_weight
-
-        if original_weights is not None:
-            return calculate_weight(patches, weight, key, original_weights=original_weights)
-        return calculate_weight(patches, weight, key)
-    except ImportError:
-        from backend.patcher.lora import merge_lora_to_weight
-
-        return merge_lora_to_weight(patches, weight, key, computation_dtype=torch.float32)
+    if is_neo():
+        fn = _import_attr(("backend.patcher.lora", "merge_lora_to_weight"))
+        return fn(patches, weight, key, computation_dtype=torch.float32)
+    fn = _import_attr(("ldm_patched.modules.lora", "calculate_weight"), default=None)
+    if fn is not None:
+        return fn(patches, weight, key, original_weights=original_weights) if original_weights is not None else fn(patches, weight, key)
+    fn = _import_attr(("backend.patcher.lora", "merge_lora_to_weight"))
+    return fn(patches, weight, key, computation_dtype=torch.float32)
 
 
 def is_online_lora_patch(obj) -> bool:

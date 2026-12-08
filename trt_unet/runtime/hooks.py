@@ -50,6 +50,7 @@ _prompt_reps = []  # [(rep id, cond), ...], capped at 32
 def end_pass():
     global _pass
     p, _pass = _pass, None
+    _prompts.clear()
     _prompt_seen.clear()
     _prompt_reps.clear()
     if p is not None:
@@ -111,8 +112,9 @@ def _begin(records, hacks, patcher, x, prepare):
                 profiles.select(p.shapes, 2 * b, h, w, ctx, prefer, allow_context_repeat=rep, **edit_kw)
                 or profiles.select(p.shapes, b, h, w, ctx, prefer, allow_context_repeat=rep, **edit_kw)
             )
-            index = choice[0] if choice else next(i for i, s in enumerate(p.shapes) if profiles.covers_size([s], h, w, b, **edit_kw))
-            record = p.slots[index][0]
+            if choice is None:
+                raise RuntimeError(f"no profile covers {sampling.sizes(x, arch)}")
+            record = p.slots[choice[0]][0]
             p._activate(record, x)
             diagnostics.update_pass_diag(p._diag_entry, engine=p.model.name, precision=record.precision)
         except Exception as e:
@@ -197,7 +199,7 @@ def _wrap_dit_forward(original):
             dyn_refs, dyn_slots, moss_method = guards.get_edit_context()
             refs = dyn_refs if dyn_refs else ((extra_conds or {}).get("ref_latents") or ())
             if refs:
-                ok, why = guards.edit_supported(p.arch, [r for r, _ in p.slots], refs, moss_method, x=x)
+                ok, why = guards.edit_supported(p.arch, refs, moss_method, x=x)
                 if not ok:
                     with contextlib.suppress(Fallback):
                         p.fall_back(f"TensorRT engines can't apply {why}")
@@ -207,7 +209,6 @@ def _wrap_dit_forward(original):
                 if dyn_slots and "image_slots" not in ec:
                     ec["image_slots"] = list(dyn_slots)
                 if p.arch.kind == "moss_image":
-                    ec["moss_reference_method"] = moss_method
                     ec["f_offset"] = -context.shape[1] if moss_method != "index_timestep_zero_text_start" else 0
                 extra_conds = ec
             return _dispatch_forward(
@@ -388,7 +389,7 @@ def _same_cond(a, b) -> bool:
 def _cond_key(schedule, step) -> int:
     if len(schedule) == 1:
         return id(schedule[0].cond)
-    cond = next((e.cond for e in schedule if step <= e.end_at_step), schedule[0].cond)
+    cond = next((e.cond for e in schedule if step <= e.end_at_step), schedule[-1].cond)
     cid = id(cond)
     entry = _prompt_seen.get(cid)
     if entry is not None and entry[0] is cond:

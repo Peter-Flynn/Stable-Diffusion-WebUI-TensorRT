@@ -152,7 +152,7 @@ def fits(model: TrtModel, p: "Pass", x, unet_batch: int = None):
     load_need = trt_model.load_bytes(model, p._wants_shallow(model), p.weights)
     engine = held + load_need
     need = held + common.padded(load_need + calls)  # margin only on what isn't in VRAM yet
-    room = trt_model.obtainable(model.load_device, keep=[model, *p._cnet_models], at_least=need - held) + held
+    room = common.obtainable(model.load_device, keep=[model, *p._cnet_models], at_least=need - held) + held
     logger.info(
         f"The {model.name} at {sizes(x, arch)} needs {common.gib(need)} of VRAM ({common.gib(engine)} for the engine, {common.gib(calls)} "
         f"to run it, {common.gib(need - engine - calls)} margin); {common.gib(room)} can be freed."
@@ -377,11 +377,9 @@ class Pass(torch_fallback.TorchFallbackMixin):
     def _need_for(self, model: TrtModel, want_shallow: bool, call_shape: tuple = None, min_calls: int = 0) -> int:
         load_need = trt_model.load_bytes(model, want_shallow, self.weights)
         arch = model.record.arch
-        has_ctrl = not arch.is_dit and getattr(self.patcher, "controlnet_linked_list", None) is not None
         if call_shape is not None:
-            cb = call_bytes_for(arch, self.patcher, *call_shape, model.record.precision)
-            tkey = (*call_shape, "ctrl") if has_ctrl else call_shape
-            calls = max(cb, model.took.get(tkey, 0))
+            cb_shape = arch.latent_shape(call_shape[0], call_shape[1], call_shape[2], self.channels)
+            calls = call_vram(model, self.patcher, cb_shape, unet_batch=call_shape[0])
         else:
             calls = call_vram(model, self.patcher, self._x_shape)
         extra = extra_call_vram(arch, self.patcher, self.module, model.model_dtype())
@@ -465,10 +463,10 @@ class Pass(torch_fallback.TorchFallbackMixin):
         active = {k for k, ev in self._engine_eval.items() if (self._eval_id - ev) <= 2} | {self.model.record.key}
         other_engines = sum(
             other.loaded_size() for other in trt_model._models.values()
-            if other is not target and other.record.key not in active and other.loaded and other.load_device == target.load_device
+            if other is not target and other.record.key not in active and other.loaded and common.same_device(other.load_device, target.load_device)
         )
         act_bytes = trt_model.arena_bytes(self.model)
-        avail = trt_model.obtainable(target.load_device, keep=[target, *self._cnet_models], engines=False, at_least=need - other_engines - act_bytes) + other_engines + act_bytes
+        avail = common.obtainable(target.load_device, keep=[target, *self._cnet_models], engines=False, at_least=need - other_engines - act_bytes) + other_engines + act_bytes
         return avail < need
 
     def _activate(self, record, x, *, padded: int = None, call_shape: tuple = None, fit: bool = True):
@@ -514,7 +512,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             if need_room and others:
                 while others:
                     need = cur_need()
-                    if need <= 0 or trt_model.obtainable(model.load_device, keep=[model, self.patcher, *self._cnet_models], engines=False, at_least=need) >= need:
+                    if need <= 0 or common.obtainable(model.load_device, keep=[model, self.patcher, *self._cnet_models], engines=False, at_least=need) >= need:
                         break
                     trt_model.unload(others.pop(0))
             need = cur_need()
@@ -640,7 +638,12 @@ class Pass(torch_fallback.TorchFallbackMixin):
             model.apply_model = value
 
     def _restore(self):
-        self.patcher.model.__dict__.pop("memory_required", None)
+        cur_mem = self.patcher.model.__dict__.get("memory_required")
+        if hasattr(cur_mem, "_trt_before"):
+            if cur_mem._trt_before is None:
+                self.patcher.model.__dict__.pop("memory_required", None)
+            else:
+                self.patcher.model.memory_required = cur_mem._trt_before
         if self._watching:
             self._watching = False
             current = self.patcher.model.__dict__.get("apply_model")
@@ -665,14 +668,18 @@ class Pass(torch_fallback.TorchFallbackMixin):
     def _hint_batching(self):
         # Override memory_required for the pass: 0 when TRT covers the batch, real estimate in _torch_mode, inf when no profile covers it.
         shapes, arch, model = self.shapes, self.arch, self.patcher.model
-        base_fn = getattr(type(model), "memory_required", None)
+        prev = model.__dict__.get("memory_required")
+        base_fn = prev if callable(prev) else getattr(type(model), "memory_required", None)
+        base_bound = callable(prev)
         base_takes_cond = False
         if callable(base_fn):
             with contextlib.suppress(TypeError, ValueError):
                 params = list(inspect.signature(base_fn).parameters.values())
-                base_takes_cond = len(params) >= 3 or any(
+                need_args = 2 if base_bound else 3
+                base_takes_cond = len(params) >= need_args or any(
                     p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for p in params
                 )
+        fit_cache = {}
 
         def memory_required(input_shape, cond_shapes={}):
             b, _, h, w = arch.spatial(input_shape)
@@ -685,12 +692,21 @@ class Pass(torch_fallback.TorchFallbackMixin):
             else:
                 context = math.lcm(*lengths) if lengths else None
             ekw = self._edit_dims(h, w)
-            if profiles.select(shapes, b, h, w, context, allow_context_repeat=arch.allow_context_repeat, **ekw) is None:
+            ckey = (b, h, w, context, tuple(sorted(ekw.items())) if ekw else ())
+            fits_any = fit_cache.get(ckey)
+            if fits_any is None:
+                fits_any = profiles.select(shapes, b, h, w, context, allow_context_repeat=arch.allow_context_repeat, **ekw) is not None
+                if len(fit_cache) < 32:
+                    fit_cache[ckey] = fits_any
+            if not fits_any:
                 return float("inf")
             if self._torch_mode and callable(base_fn):
+                if base_bound:
+                    return base_fn(input_shape, cond_shapes) if base_takes_cond else base_fn(input_shape)
                 return base_fn(model, input_shape, cond_shapes) if base_takes_cond else base_fn(model, input_shape)
             return 0
 
+        memory_required._trt_before = prev
         model.memory_required = memory_required
 
     def end(self):
@@ -845,7 +861,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                         self._unload_torch_weights()
                     elif self._torch_partial:
                         need_t = max(0, self._need_for(target, want_shallow, (padded, h, w)) - trt_model.arena_bytes(target))
-                        if trt_model.obtainable(target.load_device, keep=[target, self.patcher, *self._cnet_models], engines=False, at_least=need_t) < need_t:
+                        if common.obtainable(target.load_device, keep=[target, self.patcher, *self._cnet_models], engines=False, at_least=need_t) < need_t:
                             self._no_coexist = True
                             self._unload_torch_weights()
                     self._activate(record, x, padded=padded, call_shape=(padded, h, w), fit=prev_model is None)

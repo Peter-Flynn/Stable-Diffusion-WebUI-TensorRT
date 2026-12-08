@@ -221,7 +221,7 @@ class Schedule:
         self._checked_at = -math.inf
         self._step = self._start = self._anchor = self.per = None
         self.slot = 0
-        self.deep = {}  # (slot, key) -> [deep, index, [[prompt_tensor, norm], ...], last_used_index]
+        self.deep = {}  # (slot, key) -> [deep, index, [[prompt_tensor, norm, version], ...], last_used_index]
         self.shallow_calls = self.full_calls = 0
         self.latest = None  # (error, age)
         self.checks = []  # (index, age, error)
@@ -239,6 +239,7 @@ class Schedule:
         self._missed.clear()
         self._moved.clear()
         self.latest = None
+        self._checked_at = -math.inf
         self._readback.clear()
 
     def begin(self, index: int, total, steps, step, sigma):
@@ -312,7 +313,7 @@ class Schedule:
             return False, "probe"
         if not region:
             return False, None
-        return True, "check" if 0 < self.tolerance < math.inf and self._first(index) and self._check_due(index) else None
+        return True, "check" if self.tolerance < math.inf and self._first(index) and self._check_due(index) else None
 
     def mark_probed(self):
         if self.index is None or (self.per is not None and self._first(self.index)):
@@ -324,16 +325,15 @@ class Schedule:
         cadence = HIGH_QUALITY_CHECKS if self._min_interval <= 1 else CHECKS
         if gap < cadence * self.per:
             return False
-        # When waiting for age=1 error to drop into tolerance, re-check on every cadence without 3x backoff.
-        if self._min_interval <= 1 and (self.latest is None or drift(self.latest, 1) > self.tolerance):
+        if self._min_interval <= 1:
             return True
-        far = self.latest is not None and drift(self.latest, max(1, self._min_interval)) > FAR * self.tolerance
+        far = self.latest is not None and drift(self.latest, self._min_interval) > FAR * self.tolerance
         return not far or gap >= 3 * cadence * self.per
 
     def _wait(self, age: int) -> bool:
         if age < self._min_interval or self.tolerance == math.inf:
             return True
-        return self.tolerance > 0 and self.latest is not None and drift(self.latest, age) <= self.tolerance
+        return self.latest is not None and drift(self.latest, age) <= self.tolerance
 
     def checked(self, error, age: int):
         self._checked_at = self.index

@@ -50,7 +50,7 @@ def _wiener_gain(h: int, w: int, sigma: float, device) -> torch.Tensor:
 
 
 def wiener_rfft_latent(x: torch.Tensor, sigma: float) -> tuple:
-    """Returns `(filtered_rfft_or_spatial, w_dim_or_None)` skipping irfft2 via Parseval's theorem."""
+    # Returns (filtered_rfft_or_spatial, w_dim_or_None); Parseval's theorem avoids irfft2.
     xf = x.float()
     h, w = xf.shape[-2], xf.shape[-1]
     if h < 4 or w < 4:
@@ -86,6 +86,17 @@ def to_x0(predictor, sigma: torch.Tensor, model_output: torch.Tensor, x: torch.T
         denom = sf * sf + sd * sd
         return xf * (sd * sd / denom) - vf * (sf * sd / denom.sqrt())
     return xf - vf * sf
+
+
+def to_x0_with_delta(predictor, sigma: torch.Tensor, c_out: torch.Tensor, delta: torch.Tensor, x: torch.Tensor) -> tuple:
+    xf, cf = x.float(), c_out.float()
+    sf = _broadcast_sigma(sigma, xf)
+    if getattr(predictor, "prediction_type", "const") == "v_prediction":
+        sd = float(getattr(predictor, "sigma_data", 1.0) or 1.0)
+        denom = sf * sf + sd * sd
+        v_scale = sf * sd / denom.sqrt()
+        return xf * (sd * sd / denom) - cf * v_scale, delta * v_scale
+    return xf - cf * sf, delta * sf
 
 
 def from_x0(predictor, sigma: torch.Tensor, x0: torch.Tensor, x: torch.Tensor) -> torch.Tensor:

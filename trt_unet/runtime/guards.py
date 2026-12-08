@@ -177,11 +177,11 @@ def edit_dims_for(arch, h: int, w: int, refs=()) -> dict:
     return dit_specs.edit_dims(dit_specs.spec_for(arch.kind), h, w, refs)
 
 
-def edit_supported(arch, records, refs, moss_method=None, *, x=None) -> tuple:
+def edit_supported(arch, refs, moss_method=None, *, x=None) -> tuple:
     if not refs:
         return True, ""
     spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
-    if spec is None or not spec.edit_mode or not records:
+    if spec is None or not spec.edit_mode:
         return False, "reference images (Edit mode)"
     if spec.edit_mode == "ref_kv" and moss_method in ("index", "index_timestep_zero", None):
         return False, f"MOSS non-isolated reference mode ({moss_method!r})"
@@ -274,14 +274,15 @@ def unsupported(patcher, arch=None, records=(), *, x=None, sigmas=None) -> str:
     if getattr(kmodel, "_torch_compile_config", None) or getattr(getattr(kmodel, "apply_model", None), "_torch_compile_wrapper", False):
         return "torch.compile"
     spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
-    calc_fn = patcher.model_options.get("sampler_calc_cond_batch_function")
+    model_options = getattr(patcher, "model_options", None) or {}
+    calc_fn = model_options.get("sampler_calc_cond_batch_function")
     if calc_fn is not None:
-        if not (spec is not None and spec.skip_blocks and is_slg_cond_batch(calc_fn) and records and records[0].skip_count > 0):
+        if not (spec is not None and spec.skip_blocks and is_slg_cond_batch(calc_fn) and records and all(r.skip_count > 0 for r in records)):
             return "custom sampler conditioning (e.g. Skip Layer Guidance)"
     if arch is not None and arch.is_dit:
         refs, _, moss_method = get_edit_context()
         if refs:
-            ok, why = edit_supported(arch, records, refs, moss_method, x=x)
+            ok, why = edit_supported(arch, refs, moss_method, x=x)
             if not ok:
                 return why
     module = getattr(kmodel, "diffusion_model", None)
@@ -290,8 +291,8 @@ def unsupported(patcher, arch=None, records=(), *, x=None, sigmas=None) -> str:
         paddings = {m.padding_mode for m in module.modules() if isinstance(m, torch.nn.Conv2d) and m.padding_mode not in allowed_pad}
         if paddings:
             return "tiling (circular padding)" if paddings == {"circular"} else f"non-zero conv padding ({', '.join(sorted(paddings))})"
-    options = patcher.model_options.get("transformer_options", {})
-    kinds = sorted({k for group in ("patches", "patches_replace") for k, v in options.get(group, {}).items() if v})
+    options = model_options.get("transformer_options") or {}
+    kinds = sorted({k for group in ("patches", "patches_replace") for k, v in (options.get(group) or {}).items() if v})
     for extra in EXTRA_TRANSFORMER_OPTIONS:
         if options.get(extra):
             kinds.append(extra)

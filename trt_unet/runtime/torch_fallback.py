@@ -114,7 +114,6 @@ class TorchFallbackMixin:
             getattr(model, "model_loaded_weight_memory", 0),
             model.__dict__.get("device", _MISSING),
             uuid,
-            uuid,
             self.patcher.__dict__.get("current_device", _MISSING),
             model.__dict__.get("model_offload_buffer_memory", _MISSING),
         )
@@ -142,7 +141,7 @@ class TorchFallbackMixin:
                     else:
                         mod.__dict__[k] = v
             m = self.patcher.model
-            m.model_lowvram, m.lowvram_patch_counter, m.model_loaded_weight_memory, m_dev, m.current_weight_patches_uuid, _, p_dev, offload_buf = state
+            m.model_lowvram, m.lowvram_patch_counter, m.model_loaded_weight_memory, m_dev, m.current_weight_patches_uuid, p_dev, offload_buf = state
             if m_dev is _MISSING:
                 m.__dict__.pop("device", None)
             else:
@@ -405,7 +404,7 @@ class TorchFallbackMixin:
             return
         restored = False
         if snap is not None and (force or fast_loaded or bool(trt_model.loaded_entries(self.patcher))):
-            if getattr(self.patcher, "patches_uuid", None) == snap[3][5] and (force or cur_uuid == snap[3][4]):
+            if getattr(self.patcher, "patches_uuid", None) == snap[3][4] and (force or cur_uuid == snap[3][4]):
                 try:
                     dev = common.device()
                     if dev.type == "cuda":
@@ -468,7 +467,7 @@ class TorchFallbackMixin:
         headroom = max(common.padded(self._anchor_act_bytes()), common.padded(self._torch_act_bytes(shape)), 1024 << 20)
         missing = 0 if self._torch_partial else max(0, self.patcher.model_size() - self.patcher.loaded_size())
         want = headroom + missing
-        return trt_model.obtainable(dev, keep=[self.patcher, *self._cnet_models], engines=False, at_least=want) >= want, headroom, missing
+        return common.obtainable(dev, keep=[self.patcher, *self._cnet_models], engines=False, at_least=want) >= want, headroom, missing
 
     def _ensure_torch_loaded(self, dev, act_room: int, missing: int, keep, *, partial_ok: bool, err_msg: str):
         if not self._torch_partial and missing > 0:
@@ -485,7 +484,7 @@ class TorchFallbackMixin:
                             self._fast_load_torch_unet(dev)
                         # +1 MiB triggers reForge's full_load branch (strict >), avoiding lowvram tail-module loops.
                         loaded = self.patcher.partially_load(dev, extra_memory=missing + (1 << 20) if full else budget)
-                    self._torch_partial = loaded > 0
+                    self._torch_partial = loaded > 0 or self._torch_fast_loaded
             except BaseException as e:
                 if loading:
                     self._rollback_torch_load()

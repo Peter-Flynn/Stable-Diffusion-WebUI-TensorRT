@@ -156,7 +156,7 @@ def _last_run_line() -> str:
                 bits.append("evicted UNet")
             parts.append(f"VAE {verb}: {', '.join(bits)}")
         else:
-            reason = ev.get("fallback_reason") or ev.get("reason") or "fallback"
+            reason = ev.get("fallback_reason") or "fallback"
             parts.append(f"VAE {verb}: PyTorch ({reason})")
     return f"**Last run:** {' · '.join(parts)}" if parts else ""
 
@@ -424,7 +424,7 @@ def _can_rebuild_vae(arch, draft) -> bool:
     return vae is not None and not vae_mod.unsupported(vae)
 
 
-def refresh(draft=None, draft_arch=None, selected=None, *, force_rebuild: bool = False):
+def refresh(draft=None, draft_arch=None, force_rebuild: bool = False, selected=None, *, reset_force: bool = False):
     sd_model, patcher, arch, records, precision = api.current()
     form = [gr.update()] * (len(FIELDS) * 3)
     if arch is not None and (draft is None or draft_arch != arch.id):
@@ -442,11 +442,13 @@ def refresh(draft=None, draft_arch=None, selected=None, *, force_rebuild: bool =
     tc_bytes = store.timing_cache_bytes()
     tc_label = f"Clear timing cache ({common.gib(tc_bytes)})" if tc_bytes else "Clear timing cache (empty)"
     busy = api.BUILDING.is_set()
+    force_eff = False if reset_force else bool(force_rebuild)
+    force_upd = gr.update(value=False, interactive=not busy) if reset_force else gr.update(interactive=not busy)
     return (
         _status(sd_model, arch, records, precision=precision, asking=not SETTLED.is_set(), patcher=patcher, pending=pending),
         arch.id if arch else None,
         draft,
-        *_draft_outputs(draft, records, arch=arch, precision=precision, force_rebuild=force_rebuild),
+        *_draft_outputs(draft, records, arch=arch, precision=precision, force_rebuild=force_eff),
         *form,
         gr.update(choices=preset_choices, value=None),
         _engines_view(arch, precision=precision, groups=groups),
@@ -459,7 +461,7 @@ def refresh(draft=None, draft_arch=None, selected=None, *, force_rebuild: bool =
         gr.update(value=store.keep_precisions(), visible=prec_vis, interactive=not busy),
         _memory_view(),
         gr.update(interactive=not busy),
-        gr.update(value=bool(force_rebuild), interactive=not busy),
+        force_upd,
         gr.update(interactive=_can_rebuild_vae(arch, draft) and not busy),
         gr.update(value=tc_label, interactive=bool(tc_bytes) and not busy),
     )
@@ -481,12 +483,12 @@ def load_checkpoint(draft=None, draft_arch=None):
                     reload_fn()
             except Exception as e:
                 common.notify(f"Couldn't load the selected checkpoint: {e}", e)
-    return refresh(draft, draft_arch)
+    return refresh(draft, draft_arch, reset_force=True)
 
 
-def _set_mode(label, draft, draft_arch, settle: bool):
+def _set_mode(label, draft, draft_arch, force_rebuild, settle: bool):
     if not settle and not SETTLED.is_set():
-        return refresh(draft, draft_arch, selected=label)
+        return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild), selected=label)
     mode = _mode_of(label)
     if settle or (mode != store.mode() and not api.BUILDING.is_set()):
         try:
@@ -495,18 +497,18 @@ def _set_mode(label, draft, draft_arch, settle: bool):
                 SETTLED.set()
         except Exception as e:
             common.logger.warning(f"Couldn't {'set' if settle else 'change'} the engine mode: {e}")
-    return refresh(draft, draft_arch)
+    return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild))
 
 
-def choose_mode(label, draft, draft_arch):
-    return _set_mode(label, draft, draft_arch, settle=True)
+def choose_mode(label, draft, draft_arch, force_rebuild=False):
+    return _set_mode(label, draft, draft_arch, force_rebuild, settle=True)
 
 
-def change_mode(label, draft, draft_arch):
-    return _set_mode(label, draft, draft_arch, settle=False)
+def change_mode(label, draft, draft_arch, force_rebuild=False):
+    return _set_mode(label, draft, draft_arch, force_rebuild, settle=False)
 
 
-def change_precision(label, draft, draft_arch):
+def change_precision(label, draft, draft_arch, force_rebuild=False):
     if not api.BUILDING.is_set():
         _, _, arch, old_records, _ = api.current()
         if arch is not None:
@@ -523,16 +525,16 @@ def change_precision(label, draft, draft_arch):
                 else:
                     if unmodified and store.load_draft(arch.id) is None:
                         draft = draft_arch = None
-    return refresh(draft, draft_arch)
+    return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild))
 
 
-def change_keep_precisions(keep, draft, draft_arch):
+def change_keep_precisions(keep, draft, draft_arch, force_rebuild=False):
     if not api.BUILDING.is_set() and bool(keep) != store.keep_precisions():
         try:
             store.set_keep_precisions(bool(keep))
         except Exception as e:
             common.logger.warning(f"Couldn't save precision retention setting: {e}")
-    return refresh(draft, draft_arch)
+    return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild))
 
 
 def select_profile(draft, choice):
@@ -624,19 +626,18 @@ def _build_started():
     return (gr.update(interactive=False), gr.update(visible=True), "", *(gr.update(interactive=False),) * 8)
 
 
-def clear_timing_cache_action(draft, draft_arch):
-    if api.BUILDING.is_set() or not api.BUILD_LOCK.acquire(blocking=False):
-        note = "### Timing cache unchanged\nCannot clear the timing cache while a build is running."
+def clear_timing_cache_action(draft, draft_arch, force_rebuild=False):
+    res = api.clear_timing_cache()
+    if not res.get("ok"):
+        note = f"### Timing cache unchanged\n{res.get('error', 'Busy.')}"
+    elif res.get("freed_bytes"):
+        note = f"### Timing cache cleared\nFreed {common.gib(res['freed_bytes'])}."
     else:
-        try:
-            freed = store.clear_timing_cache()
-        finally:
-            api.BUILD_LOCK.release()
-        note = f"### Timing cache cleared\nFreed {common.gib(freed)}." if freed else "### Timing cache\nTiming cache is already empty."
-    return (note, *refresh(draft, draft_arch))
+        note = "### Timing cache\nTiming cache is already empty."
+    return (note, *refresh(draft, draft_arch, force_rebuild=bool(force_rebuild)))
 
 
-def unload_action(draft, draft_arch):
+def unload_action(draft, draft_arch, force_rebuild=False):
     res = api.unload_memory(clear_ram_cache=True)
     if res.get("ok"):
         parts = []
@@ -648,10 +649,10 @@ def unload_action(draft, draft_arch):
         note = f"### Memory freed\n{detail}"
     else:
         note = f"### Could not unload right now\n{res.get('error', 'Busy.')}"
-    return (note, *refresh(draft, draft_arch))
+    return (note, *refresh(draft, draft_arch, force_rebuild=bool(force_rebuild)))
 
 
-def delete_engine(choice, draft, draft_arch):
+def delete_engine(choice, draft, draft_arch, force_rebuild=False):
     from modules.call_queue import queue_lock
 
     if choice and not api.BUILDING.is_set() and api.BUILD_LOCK.acquire(blocking=False):
@@ -669,7 +670,7 @@ def delete_engine(choice, draft, draft_arch):
                     common.logger.info(f"Deleted {api.plural(len(group), 'engine')}: {choice}.")
         finally:
             api.BUILD_LOCK.release()
-    return refresh(draft, draft_arch)
+    return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild))
 
 
 def on_ui_settings():
@@ -836,13 +837,13 @@ def on_ui_tabs():
         )
         quiet = {"show_progress": "hidden"}
         # javascript/tensorrt.js clicks this button whenever the tab is opened: the loaded checkpoint may have changed.
-        refresh_button.click(refresh, [draft, draft_arch], outputs, **quiet)
+        refresh_button.click(refresh, [draft, draft_arch, force_rebuild_cb], outputs, **quiet)
         load_button.click(load_checkpoint, [draft, draft_arch], outputs)
         tab.load(refresh, None, outputs, **quiet)
-        mode_confirm.click(choose_mode, [mode_radio, draft, draft_arch], outputs, **quiet)
-        mode_radio.change(change_mode, [mode_radio, draft, draft_arch], outputs, **quiet)
-        precision_dropdown.change(change_precision, [precision_dropdown, draft, draft_arch], outputs, **quiet)
-        keep_precisions_cb.change(change_keep_precisions, [keep_precisions_cb, draft, draft_arch], outputs, **quiet)
+        mode_confirm.click(choose_mode, [mode_radio, draft, draft_arch, force_rebuild_cb], outputs, **quiet)
+        mode_radio.change(change_mode, [mode_radio, draft, draft_arch, force_rebuild_cb], outputs, **quiet)
+        precision_dropdown.change(change_precision, [precision_dropdown, draft, draft_arch, force_rebuild_cb], outputs, **quiet)
+        keep_precisions_cb.change(change_keep_precisions, [keep_precisions_cb, draft, draft_arch, force_rebuild_cb], outputs, **quiet)
         force_rebuild_cb.change(toggle_force_rebuild, [force_rebuild_cb, draft, draft_arch], outputs, **quiet)
         selector.change(select_profile, [draft, selector], [*numbers, save_button, remove_button], **quiet)
         add_button.click(add_profile, [draft, draft_arch, force_rebuild_cb, *numbers], [*draft_outputs, note], **quiet)
@@ -856,17 +857,17 @@ def on_ui_tabs():
             _build_started, None, build_started_outputs, queue=False, **quiet,
         ).then(
             build, [draft, draft_arch, level, force_rebuild_cb], [result, draft]
-        ).then(refresh, [draft, draft_arch], outputs, **quiet)
+        ).then(lambda d, da: refresh(d, da, reset_force=True), [draft, draft_arch], outputs, **quiet)
         rebuild_vae_button.click(
             _build_started, None, build_started_outputs, queue=False, **quiet,
         ).then(
             rebuild_vae, [draft, draft_arch, level], [result, draft]
-        ).then(refresh, [draft, draft_arch], outputs, **quiet)
-        clear_cache_button.click(clear_timing_cache_action, [draft, draft_arch], [result, *outputs], **quiet)
-        unload_button.click(unload_action, [draft, draft_arch], [result, *outputs], **quiet)
+        ).then(refresh, [draft, draft_arch, force_rebuild_cb], outputs, **quiet)
+        clear_cache_button.click(clear_timing_cache_action, [draft, draft_arch, force_rebuild_cb], [result, *outputs], **quiet)
+        unload_button.click(unload_action, [draft, draft_arch, force_rebuild_cb], [result, *outputs], **quiet)
         cancel_button.click(api.cancel_build, None, None, queue=False)
         delete_button.click(
-            delete_engine, [engine_choice, draft, draft_arch], outputs, **quiet,
-            **{JS: "(choice, ...rest) => [choice && confirm('Delete the engines of ' + choice + '? Building them again takes a while.') ? choice : null, ...rest.slice(0, 2)]"},
+            delete_engine, [engine_choice, draft, draft_arch, force_rebuild_cb], outputs, **quiet,
+            **{JS: "(choice, ...rest) => [choice && confirm('Delete the engines of ' + choice + '? Building them again takes a while.') ? choice : null, ...rest.slice(0, 3)]"},
         )
     return [(tab, "TensorRT", "tensorrt")]

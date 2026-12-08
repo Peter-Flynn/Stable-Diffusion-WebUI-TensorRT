@@ -22,6 +22,15 @@ def deep_prompt(arch, feed: dict) -> tuple:
     return (feed["encoder_hidden_states"], feed.get("y"))
 
 
+def _slice_ref(t, b: int, take):
+    if isinstance(t, torch.Tensor):
+        if t.shape[0] == b:
+            return take(t)
+        if 1 < t.shape[0] < b and b % t.shape[0] == 0:
+            return take(t.repeat(b // t.shape[0], *([1] * (t.ndim - 1))))
+    return t
+
+
 def slice_extra_conds(extra_conds: dict, b: int, take):
     if not extra_conds:
         return None
@@ -30,22 +39,9 @@ def slice_extra_conds(extra_conds: dict, b: int, take):
         if ev is None:
             continue
         if ek == "ref_latents":
-            sub_refs = []
-            for r in ev:
-                if isinstance(r, torch.Tensor) and r.shape[0] == b:
-                    sub_refs.append(take(r))
-                elif isinstance(r, torch.Tensor) and r.shape[0] > 1 and b % r.shape[0] == 0:
-                    sub_refs.append(take(r.repeat(b // r.shape[0], *([1] * (r.ndim - 1)))))
-                else:
-                    sub_refs.append(r)
-            extra_sub[ek] = sub_refs
+            extra_sub[ek] = [_slice_ref(r, b, take) for r in ev]
         elif ek == "ref_kv":
-            if isinstance(ev, torch.Tensor) and ev.shape[0] == b:
-                extra_sub[ek] = take(ev)
-            elif isinstance(ev, torch.Tensor) and 1 < ev.shape[0] < b and b % ev.shape[0] == 0:
-                extra_sub[ek] = take(ev.repeat(b // ev.shape[0], *([1] * (ev.ndim - 1))))
-            else:
-                extra_sub[ek] = ev
+            extra_sub[ek] = _slice_ref(ev, b, take)
         elif isinstance(ev, torch.Tensor):
             ef = ev.reshape(-1) if (ek == "degrade_sigma" or ev.ndim <= 1) else ev
             if ef.shape[0] == 1 and b > 1:
@@ -71,20 +67,25 @@ class FeedBuilder:
         self._ctrl_supported_out = frozenset(idx for _, kind, idx, _, _ in self.ctrl_slots if kind == "output")
         self._ctrl_has_mid = any(kind == "middle" for _, kind, _, _, _ in self.ctrl_slots)
         self._ctrl_zero_slab = None
+        self._ctrl_zero_cache = None
         self._rope_cache = {}
         self._ctx_rep_cache = None
         self._skip_masks = {}
         self._moss_ref_kv_cache = None
+        self._moss_dyn_kv_cache = None
 
     def clear(self):
         self._rope_cache.clear()
         self._skip_masks.clear()
         self._ctrl_zero_slab = None
+        self._ctrl_zero_cache = None
         self._ctx_rep_cache = None
         self._moss_ref_kv_cache = None
+        self._moss_dyn_kv_cache = None
 
     def invalidate_lora(self):
         self._moss_ref_kv_cache = None
+        self._moss_dyn_kv_cache = None
 
     def pad_dit_input(self, x, context):
         orig_spatial = None
@@ -107,7 +108,7 @@ class FeedBuilder:
             return extra_conds
         if extra_conds.get("ref_kv") is not None:
             return extra_conds
-        refs = extra_conds["ref_latents"]
+        refs = tuple(extra_conds["ref_latents"])
         rkv = None
         if compat.is_neo() and not lora_transitioned:
             with contextlib.suppress(Exception):
@@ -125,16 +126,28 @@ class FeedBuilder:
                         and cand.shape[4] == dit_specs._moss_hidden_dim(self.module)
                     ):
                         rkv = cand
-        if rkv is None:
+        if rkv is not None:
+            if rkv.device != dev or rkv.dtype != dtype or not rkv.is_contiguous():
+                # Cache converted host dyn.moss_ref_kv (~2 GiB at 1024px) across steps instead of recopying every step.
+                dc = self._moss_dyn_kv_cache
+                cver = common.tensor_version(rkv)
+                if dc is not None and dc[0] is rkv and dc[1] == cver and dc[2] == dev and dc[3] == dtype:
+                    rkv = dc[4]
+                else:
+                    conv = rkv.to(device=dev, dtype=dtype).contiguous()
+                    self._moss_dyn_kv_cache = (rkv, cver, dev, dtype, conv)
+                    rkv = conv
+        else:
             ref_sig = tuple((tuple(r.shape), r.data_ptr(), common.tensor_version(r)) for r in refs)
             cached = self._moss_ref_kv_cache
-            if cached is not None and cached[0] == ref_sig:
-                rkv = cached[1]
+            # Retain `refs` alongside `ref_sig` so freed inference tensors cannot ABA-reuse the same data_ptr.
+            if cached is not None and cached[0] == ref_sig and cached[1] == dev and cached[2] == dtype:
+                rkv = cached[4]
             else:
                 rkv = dit.moss_preprocess_refs_streaming(self.module, weights, refs, dtype, dev)
-                self._moss_ref_kv_cache = (ref_sig, rkv)
-        if rkv.device != dev or rkv.dtype != dtype or not rkv.is_contiguous():
-            rkv = rkv.to(device=dev, dtype=dtype).contiguous()
+                if rkv.device != dev or rkv.dtype != dtype or not rkv.is_contiguous():
+                    rkv = rkv.to(device=dev, dtype=dtype).contiguous()
+                self._moss_ref_kv_cache = (ref_sig, dev, dtype, refs, rkv)
         return {**extra_conds, "ref_kv": rkv}
 
     def _ensure_ctrl_zero_slab(self, max_bytes: int, dev) -> torch.Tensor:
@@ -143,6 +156,7 @@ class FeedBuilder:
         if slab is None or slab.device != dev or slab.numel() < need:
             slab = torch.zeros((need,), dtype=torch.uint8, device=dev)
             self._ctrl_zero_slab = slab
+            self._ctrl_zero_cache = None
         return slab
 
     @staticmethod
@@ -160,6 +174,12 @@ class FeedBuilder:
             return
         dev = model.load_device
         dtype = model.model_dtype()
+        if control is None:
+            ckey = (model.record.key, profile, padded, h, w, dev, dtype)
+            zc = self._ctrl_zero_cache
+            if zc is not None and zc[0] == ckey:
+                feed.update(zc[1])
+                return
         itemsize = dtype.itemsize
         prof_shapes = model.record.profile_shapes[profile]
         slot_dims = []
@@ -179,8 +199,9 @@ class FeedBuilder:
                 max_zero_bytes = nbytes
         if control is None:
             slab = self._ensure_ctrl_zero_slab(max_zero_bytes, dev)
-            for cname, _, _, ch, th, tw in slot_dims:
-                feed[cname] = self._ctrl_zero_view(slab, padded, ch, th, tw, dtype)
+            zeros = {cname: self._ctrl_zero_view(slab, padded, ch, th, tw, dtype) for cname, _, _, ch, th, tw in slot_dims}
+            self._ctrl_zero_cache = (ckey, zeros)
+            feed.update(zeros)
             return
         if not isinstance(control, dict):
             raise FeedError("Unsupported ControlNet payload")

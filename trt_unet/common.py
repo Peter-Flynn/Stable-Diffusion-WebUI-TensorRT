@@ -141,21 +141,40 @@ def tensor_version(t):
         return None
 
 
+def same_device(a, b) -> bool:
+    if a == b:
+        return True
+    try:
+        da, db = torch.device(a), torch.device(b)
+    except Exception:
+        return False
+    if da.type != db.type:
+        return False
+    return device_index(da) == device_index(db) if da.type == "cuda" else True
+
+
+def matches_model(lm, models) -> bool:
+    m = lm.model
+    return m is not None and any(m is k or (callable(getattr(k, "is_clone", None)) and k.is_clone(m)) for k in models)
+
+
 _gpu_sm_cache = {}
 _gpu_vram_cache = {}
 
 
+def _query_sm(dev=None) -> tuple:
+    d = dev if dev is not None else device()
+    idx = device_index(d)
+    cached = _gpu_sm_cache.get(idx)
+    if cached is None:
+        major, minor = torch.cuda.get_device_capability(d)
+        cached = _gpu_sm_cache[idx] = (int(major), int(minor))
+    return cached
+
+
 def gpu_sm(dev=None) -> tuple:
     try:
-        d = dev if dev is not None else device()
-        idx = device_index(d)
-        cached = _gpu_sm_cache.get(idx)
-        if cached is not None:
-            return cached
-        major, minor = torch.cuda.get_device_capability(d)
-        sm = (int(major), int(minor))
-        _gpu_sm_cache[idx] = sm
-        return sm
+        return _query_sm(dev)
     except Exception:
         return (8, 0)
 
@@ -176,13 +195,8 @@ def gpu_vram(dev=None) -> int:
 
 
 def gpu_tag() -> str:
-    d = device()
-    idx = device_index(d)
-    cached = _gpu_sm_cache.get(idx)
-    if cached is None:
-        major, minor = torch.cuda.get_device_capability(d)
-        cached = _gpu_sm_cache[idx] = (int(major), int(minor))
-    return f"sm{cached[0]}{cached[1]}"
+    major, minor = _query_sm()
+    return f"sm{major}{minor}"
 
 
 MIN_TRT = 11
@@ -352,18 +366,36 @@ def free(device, trim: bool = True, at_least: int = None) -> int:
     return _free_now(device, trim_cache=trim, at_least=want) - res
 
 
+_evicting = 0
+
+
+@contextlib.contextmanager
+def evictable():
+    global _evicting
+    _evicting += 1
+    try:
+        yield
+    finally:
+        _evicting -= 1
+
+
+def is_evicting() -> bool:
+    return _evicting > 0
+
+
 def obtainable(device, keep=(), engines: bool = True, trim: bool = True, at_least: int = None) -> int:
     m = mm()
     held = sum(
         lm.model_loaded_memory()
         for lm in m.current_loaded_models
-        if lm.device == device
+        if same_device(lm.device, device)
         and lm.model is not None
-        and not any(lm.model is k or (callable(getattr(k, "is_clone", None)) and k.is_clone(lm.model)) for k in keep)
+        and not matches_model(lm, keep)
         and (engines or not getattr(lm.model, "evicted_last", False))
     )
-    want = None if at_least is None else max(0, at_least - held)
-    return _free_now(device, trim_cache=trim, at_least=want) + held
+    res = reserve()
+    want = None if at_least is None else max(0, at_least - held) + res
+    return _free_now(device, trim_cache=trim, at_least=want) + held - res
 
 
 def register(model):
@@ -373,12 +405,13 @@ def register(model):
     entry = next((lm for lm in m.current_loaded_models if lm.model is model), None)
     if entry is not None:
         m.current_loaded_models.remove(entry)
-        if getattr(model, "loaded", False) and getattr(entry, "model_finalizer", None) is not None and getattr(entry, "real_model", None) is not None and entry.real_model() is getattr(model, "model", None):
+        fin = getattr(entry, "model_finalizer", None)
+        if getattr(model, "loaded", False) and fin is not None and getattr(entry, "real_model", None) is not None and entry.real_model() is getattr(model, "model", None):
             entry.currently_used = True
             m.current_loaded_models.insert(0, entry)
             return
-        if entry.model_finalizer is not None:
-            entry.model_finalizer.detach()  # model_load() creates a new one
+        if fin is not None:
+            fin.detach()  # model_load() creates a new one
             entry.model_finalizer = None
     else:
         entry = m.LoadedModel(model)

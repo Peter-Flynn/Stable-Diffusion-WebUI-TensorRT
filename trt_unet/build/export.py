@@ -315,24 +315,24 @@ def _weightless_graph(
     # normal value of its own elem_type while each scale has a unique offset & leading prefix (cuts MOSS .zeros ~40x).
     scale_groups = {}
     for value in scale_inputs:
-        t = value.type.tensor_type
-        dims = [d.dim_value for d in t.shape.dim]
-        scale_groups.setdefault(t.elem_type, []).append((value, quant.onnx_tensor_nbytes(t.elem_type, dims)))
+        scale_groups.setdefault(value.type.tensor_type.elem_type, []).append(value)
 
     scale_regions = []
     for elem_type, items in scale_groups.items():
         region_base = staging.align16(end)
         region_end = region_base
-        for s_idx, (value, _) in enumerate(items):
+        sizes = []
+        for s_idx, value in enumerate(items):
             off = region_base + s_idx * PLACEHOLDER_STRIDE
             _, nbytes = _add_external_init(value, off)
+            sizes.append(nbytes)
             region_end = max(region_end, off + nbytes)
         region_len = region_end - region_base
         if region_len > 0:
             one, _ = _scale_fill_and_prefix(elem_type, 0)
             units = (region_len + len(one) - 1) // len(one)
             buf = bytearray((one * units)[:region_len])
-            for s_idx, (_, nbytes) in enumerate(items):
+            for s_idx, nbytes in enumerate(sizes):
                 if nbytes <= 0:
                     continue
                 _, prefix = _scale_fill_and_prefix(elem_type, s_idx)
@@ -373,7 +373,7 @@ def _as_shallow(unet, x, timesteps, context, *rest):
     return fresh.shallow(lambda sample, t: speed.shallow_forward(unet, sample, t, context, y, deep), x, timesteps, tracked)
 
 
-def _dit_trace_device(patcher, requested_device):
+def _dit_trace_device(requested_device):
     dev = torch.device(requested_device)
     if dev.type != "cuda" or not torch.cuda.is_available():
         return dev
@@ -395,7 +395,7 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
     if spec is None:
         raise ValueError(f"Unsupported DiT kind {arch.kind!r}")
     act_dtype = quant.compute_dtype(precision)
-    trace_dev = _dit_trace_device(patcher, device)
+    trace_dev = _dit_trace_device(device)
     model = _randomize(compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype, shared=True), trace_dev)
     onnx_path = os.path.join(folder, "unet.onnx")
     names, inputs, axes = spec.trace_inputs(arch, model, act_dtype, trace_dev)
@@ -531,29 +531,33 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, precision: str = 
     del unet, inputs, deep, ctrl_inputs
     _release_export_memory()
     loaded = _loaded_shapes(patcher)
-    wb_unet = []
-    result = {
-        "unet": _weightless_graph(
-            paths["unet"], full_names, (exported, loaded),
-            quantize_precision=q_prec, act_dtype=act_dtype, weight_bytes_out=wb_unet, arch=arch, model=unet_model, fuse_linears=True,
-        ),
-        "shallow": None,
-        "deep": info,
-        "ctrl_slots": ctrl_slots,
-        "weight_bytes": wb_unet[0] if wb_unet else None,
-        "precision": prec,
-    }
-    del unet_model
+    shallow_shapes = None
     if shallow and shallow_model is not None:
         try:
-            # Shallow has 0 eligible SpatialTransformer Linears and stays unquantized in act_dtype to match deep.
-            result["shallow"] = _weightless_graph(
+            # Prepare shallow BEFORE unet so a shallow failure still strips the unused "deep" output from unet.onnx.
+            shallow_shapes = _weightless_graph(
                 paths["shallow"], names + ["deep", *fresh.INPUTS], (exported, loaded),
                 act_dtype=act_dtype, arch=arch, model=shallow_model, fuse_linears=True,
             )
         except Exception as e:
             logger.warning(f"Couldn't prepare the UNet's Speed Hacks part, so these engines are built without it: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-    return result
+            info = None
+            del unet_model.graph.output[1:]
+    del shallow_model
+    wb_unet = []
+    unet_shapes = _weightless_graph(
+        paths["unet"], full_names, (exported, loaded),
+        quantize_precision=q_prec, act_dtype=act_dtype, weight_bytes_out=wb_unet, arch=arch, model=unet_model, fuse_linears=True,
+    )
+    del unet_model
+    return {
+        "unet": unet_shapes,
+        "shallow": shallow_shapes,
+        "deep": info,
+        "ctrl_slots": ctrl_slots,
+        "weight_bytes": wb_unet[0] if wb_unet else None,
+        "precision": prec,
+    }
 
 
 def _builder_env() -> dict:
@@ -593,13 +597,12 @@ def _memory_short():
     return f"Stopped before the system ran out of memory ({gib(free)} of RAM and swap left). Build fewer or narrower profiles, or close other programs."
 
 
-def _exited(proc, block=False) -> bool:
-    # WNOWAIT: doesn't reap the builder, so its PID, which is also its process group's ID, can't be reused yet, and
-    # os.killpg(proc.pid) can still safely kill whatever it started.
+def _exited(proc) -> bool:
+    # WNOWAIT: doesn't reap the builder, so its PID/PGID stays reserved until _reap_tree finishes killing grandchildren.
     if os.name == "nt":
-        return (proc.wait() if block else proc.poll()) is not None
+        return proc.poll() is not None
     try:
-        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | (0 if block else os.WNOHANG)) is not None
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
     except ChildProcessError:
         return True
 
@@ -613,6 +616,25 @@ def _kill_tree(proc):
     else:
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _reap_tree(proc, *, kill: bool = True, timeout: float = 5.0):
+    if proc.returncode is None:
+        if kill:
+            _kill_tree(proc)
+        elif os.name != "nt":
+            # Wait un-reaped (WNOWAIT) first so the PGID stays reserved while cleaning up any stray grandchildren.
+            deadline = time.monotonic() + timeout
+            while not _exited(proc) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            _kill_tree(proc)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=timeout)
+        if proc.returncode is None:
+            _kill_tree(proc)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2)
+    _close_pipes(proc)
 
 
 def _spawn_builder(extra_args: list):
@@ -657,7 +679,17 @@ def _consume_builder_stdout(stdout, progress, *, stop_on_result: bool = False) -
     return result, got_result
 
 
-def _start_builder_watcher(proc, done_ev: threading.Event, stop, *, kill_on_exit: bool = False) -> threading.Thread:
+def _watch_builder(proc, fn, *, kill_on_exit: bool = False) -> tuple:
+    state, lock, done_ev = {}, threading.Lock(), threading.Event()
+
+    def stop(reason=None):
+        with lock:
+            if "done" not in state:
+                if reason:
+                    state.setdefault("reason", reason)
+                if proc.returncode is None:
+                    _kill_tree(proc)
+
     def watch():
         while not done_ev.is_set():
             if CANCEL.is_set():
@@ -673,39 +705,26 @@ def _start_builder_watcher(proc, done_ev: threading.Event, stop, *, kill_on_exit
             if (short := _memory_short()):
                 return stop(short)
 
-    t = threading.Thread(target=watch, daemon=True)
-    t.start()
-    return t
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        return fn(), state.get("reason")
+    finally:
+        with lock:
+            state["done"] = True
+        done_ev.set()
+        watcher.join(timeout=1.0)
 
 
 def run_builder(job_path: str, progress=None) -> dict:
     proc = _spawn_builder([job_path])
-    result, state, lock = {}, {}, threading.Lock()
-    done_ev = threading.Event()
-
-    def stop(reason=None):
-        with lock:
-            if "code" not in state:
-                if reason:
-                    state.setdefault("reason", reason)
-                _kill_tree(proc)
-
-    _start_builder_watcher(proc, done_ev, stop, kill_on_exit=True)
     ended = False
     try:
-        result, _ = _consume_builder_stdout(proc.stdout, progress)
+        (result, _), reason = _watch_builder(proc, lambda: _consume_builder_stdout(proc.stdout, progress), kill_on_exit=True)
         ended = True
     finally:
-        if not ended:
-            stop()
-        _exited(proc, block=True)
-        with lock:
-            if os.name != "nt":
-                _kill_tree(proc)
-            state["code"] = proc.wait()
-        done_ev.set()
-        _close_pipes(proc)
-    code, reason = state["code"], state.get("reason")
+        _reap_tree(proc, kill=not ended)
+    code = proc.returncode
     if CANCEL.is_set() or reason == "cancelled":
         result = {"ok": False, "error": "cancelled"}
     elif reason:
@@ -732,37 +751,23 @@ class _BuilderWorker:
 
     def _kill(self):
         proc, self.proc = self.proc, None
-        if proc is None:
-            return
-        if proc.returncode is None:
-            _kill_tree(proc)
-            _exited(proc, block=True)
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=5)
-        _close_pipes(proc)
+        if proc is not None:
+            _reap_tree(proc, kill=True)
 
     def close(self):
         proc, self.proc = self.proc, None
         if proc is None:
             return
+        graceful = False
         try:
             if not _exited(proc) and proc.stdin is not None:
                 proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
                 proc.stdin.flush()
                 proc.stdin.close()
-                proc.wait(timeout=15)
+                graceful = True
         except Exception:
-            if proc.returncode is None:
-                _kill_tree(proc)
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=5)
-        finally:
-            if os.name != "nt" and proc.returncode is None and not _exited(proc):
-                _kill_tree(proc)
-            if proc.returncode is None:
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=2)
-            _close_pipes(proc)
+            pass
+        _reap_tree(proc, kill=not graceful, timeout=15.0 if graceful else 5.0)
 
     def run(self, job: dict, progress=None) -> dict:
         if CANCEL.is_set():
@@ -771,33 +776,16 @@ class _BuilderWorker:
             self._kill()
             self._start()
         proc = self.proc
-        result, state, lock = {}, {}, threading.Lock()
-        done_ev = threading.Event()
 
-        def stop(reason=None):
-            with lock:
-                if "done" not in state:
-                    if reason:
-                        state.setdefault("reason", reason)
-                    if proc.returncode is None:
-                        _kill_tree(proc)
+        def _exchange():
+            try:
+                proc.stdin.write(json.dumps(job) + "\n")
+                proc.stdin.flush()
+                return _consume_builder_stdout(proc.stdout, progress, stop_on_result=True)
+            except Exception as e:
+                return {"ok": False, "error": str(e) or type(e).__name__}, False
 
-        watcher = _start_builder_watcher(proc, done_ev, stop)
-        got_result = False
-        try:
-            proc.stdin.write(json.dumps(job) + "\n")
-            proc.stdin.flush()
-            result, got_result = _consume_builder_stdout(proc.stdout, progress, stop_on_result=True)
-        except Exception as e:
-            if not result:
-                result = {"ok": False, "error": str(e) or type(e).__name__}
-        finally:
-            with lock:
-                state["done"] = True
-            done_ev.set()
-            watcher.join(timeout=1.0)
-
-        reason = state.get("reason")
+        (result, got_result), reason = _watch_builder(proc, _exchange)
         if CANCEL.is_set() or reason == "cancelled":
             self._kill()
             return {"ok": False, "error": "cancelled"}
@@ -881,17 +869,19 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
     import concurrent.futures
 
     shards = [items[w::n_workers] for w in range(n_workers)]
+    cache_path = batch_job.get("timing_cache")
     primary = _active_worker
     owned = []
     workers = []
     if primary is not None:
         workers.append(primary)
     else:
-        w0 = _BuilderWorker(batch_job.get("timing_cache"))
+        w0 = _BuilderWorker(cache_path)
         owned.append(w0)
         workers.append(w0)
     for _ in range(1, n_workers):
-        extra = _BuilderWorker(None)
+        # Load existing timing cache read-only and skip saving so extra workers reuse timings without write contention.
+        extra = _BuilderWorker(cache_path)
         owned.append(extra)
         workers.append(extra)
 
@@ -903,9 +893,7 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
         shard = shards[idx]
         sub_base = {k: v for k, v in batch_job.items() if k not in ("jobs", "parallel")}
         if idx > 0:
-            # Extra workers skip timing-cache I/O so there is zero concurrent file write contention.
-            sub_base["timing_cache"] = None
-            shard = [{**j, "timing_cache": None} for j in shard]
+            sub_base["save_timing_cache"] = False
         sub_job = {**sub_base, "jobs": shard}
 
         def _shard_step(frac: float, text: str):

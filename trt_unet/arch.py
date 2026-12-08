@@ -55,7 +55,7 @@ class Arch:
     def is_inpaint(self) -> bool:
         if self.is_dit:
             return self.out_channels > 0 and self.in_channels > self.out_channels
-        return (self.in_channels > self.out_channels) if self.out_channels > 0 else (self.in_channels > 4 and self.family != "Mugen")
+        return (self.in_channels > self.out_channels) if self.out_channels > 0 else (self.in_channels > 4)
 
     @property
     def name(self) -> str:
@@ -219,7 +219,7 @@ def _supported(module, patcher):
         if cls is not None and mod_type is cls:
             if config is None:
                 config = unet_config(patcher)
-            found = spec.detect(module, config, ratio)
+            found = spec.detect_arch(module, config, ratio)
             if found is not None:
                 return config, found
 

@@ -8,7 +8,6 @@
     let pendingTimer = null;
     let pendingRefresh = false;
     let pendingForce = false;
-    let lastStateKey = "";
 
     const getRoot = () => (typeof gradioApp === "function" && gradioApp()) || document;
     const byId = (root, id) => (root.getElementById ? root.getElementById(id) : root.querySelector("#" + id));
@@ -46,14 +45,14 @@
     }
 
     function applyBannerState(data) {
+        const banner = ensureBanner();
+        if (!banner) return;
         const visible = Boolean(data && data.visible);
         const title = visible && typeof data.title === "string" ? data.title : "";
         const tooltip = visible && typeof data.tooltip === "string" ? data.tooltip : "";
         const key = JSON.stringify([visible, title, tooltip]);
-        if (key === lastStateKey) return;
-        const banner = ensureBanner();
-        if (!banner) return;
-        lastStateKey = key;
+        if (banner.dataset.trtState === key) return;
+        banner.dataset.trtState = key;
         const titleEl = banner.querySelector(".trt-quant-title");
         const tipEl = banner.querySelector(".trt-quant-tooltip");
         if (titleEl) titleEl.textContent = title;

@@ -107,7 +107,7 @@ def stale(arch) -> list:
         return []
     try:
         others = [r for r in store.records(arch.id) if not r.loadable]
-        return [r for r in others if r.group == others[0].group]
+        return [r for r in others if r.group == others[0].group] if others else []
     except Exception:
         return []
 
@@ -471,33 +471,33 @@ def run_build_locked(
     check_arch: bool = True,
 ):
     """Core build implementation shared by UI build, Rebuild VAE only, and POST /trt/build. Caller holds BUILD_LOCK."""
-    from modules.call_queue import queue_lock
-
-    from ..build import export
-
-    cancelling = export.CANCEL.is_set()
-    set_build_state(
-        building=True,
-        cancelling=cancelling,
-        fraction=0.0,
-        stage="cancelling" if cancelling else "waiting for queue",
-        started_at=time.time(),
-        finished_at=None,
-        vae_only=bool(vae_only),
-        force=bool(force_rebuild),
-    )
-
-    def _on_progress(frac: float, stage: str):
-        set_build_state(
-            fraction=round(float(frac), 4),
-            stage="cancelling" if export.CANCEL.is_set() else str(stage),
-        )
-        if progress_cb is not None:
-            progress_cb(frac, stage)
-
-    arch = profile_list = None
+    export = arch = profile_list = None
     summary = {"ok": False, "error": None, "built_count": 0, "deleted_count": 0, "vae_built": False, "vae_error": None}
     try:
+        from modules.call_queue import queue_lock
+
+        from ..build import export
+
+        cancelling = export.CANCEL.is_set()
+        set_build_state(
+            building=True,
+            cancelling=cancelling,
+            fraction=0.0,
+            stage="cancelling" if cancelling else "waiting for queue",
+            started_at=time.time(),
+            finished_at=None,
+            vae_only=bool(vae_only),
+            force=bool(force_rebuild),
+        )
+
+        def _on_progress(frac: float, stage: str):
+            set_build_state(
+                fraction=round(float(frac), 4),
+                stage="cancelling" if export.CANCEL.is_set() else str(stage),
+            )
+            if progress_cb is not None:
+                progress_cb(frac, stage)
+
         with queue_lock:
             _, patcher, arch, records, prec = current()
             if arch is None:
@@ -515,19 +515,31 @@ def run_build_locked(
                     raise RuntimeError("Add at least one profile.")
                 mode = store.mode()
                 profile_list = [(Profile.from_dict(d) if isinstance(d, dict) else d).validated_for(arch) for d in draft]
-                todo = [] if vae_only else plan(profile_list, records, mode, precision=prec, force=bool(force_rebuild))[0]
+                todo, extra = ([], 0) if vae_only else plan(profile_list, records, mode, precision=prec, force=bool(force_rebuild))
+                prune_other = 0 if vae_only else other_precision_count(arch, prec)
                 vpart = vae_part(profile_list, arch, force=bool(force_rebuild))
                 if export.CANCEL.is_set():
                     result = {"ok": False, "error": "cancelled", "records": []}
+                elif vae_only and not vpart:
+                    vae = vae_mod.loaded_vae()
+                    why = (
+                        "VAE builds are not available." if not vae_mod.available()
+                        else "PixelDiT does not use a VAE." if getattr(arch, "kind", None) == "pid"
+                        else "No VAE is loaded." if vae is None
+                        else (f"The loaded VAE is unsupported ({u})." if (u := vae_mod.unsupported(vae)) else None)
+                    )
+                    result = {"ok": False, "error": why, "records": []} if why else {"ok": True, "records": []}
                 else:
-                    release_engines()
                     result = {"ok": True, "records": []}
                     if todo or vpart:
+                        release_engines()
                         result = export.build(
                             arch, patcher, [(i, profile_list[i]) for i in todo], int(optimization_level),
                             _on_progress, mode, profiles=profile_list, precision=prec,
                             force=bool(force_rebuild), vae_only=bool(vae_only),
                         )
+                    elif extra or prune_other:
+                        release_engines()
                 deleted = 0
                 if vae_only:
                     if result["ok"] and result.get("vae") is None and result.get("vae_error"):
@@ -560,7 +572,8 @@ def run_build_locked(
         summary.update(ok=False, error=str(e))
     finally:
         BUILDING.clear()
-        export.CANCEL.clear()
+        if export is not None:
+            export.CANCEL.clear()
         bump_ui_epoch()
         with _BUILD_STATE_LOCK:
             _build_state.update(
@@ -612,42 +625,56 @@ def start_api_build(data: dict) -> tuple:
 
     if not BUILD_LOCK.acquire(blocking=False):
         return {"ok": False, "busy": True, "error": "A build is already running.", "build": build_state_snapshot()}, 409
-    export.CANCEL.clear()
-    BUILDING.set()
-    set_build_state(
-        building=True,
-        cancelling=False,
-        fraction=0.0,
-        stage="starting",
-        started_at=time.time(),
-        finished_at=None,
-        vae_only=vae_only,
-        force=force,
-    )
-
-    kwargs = dict(force_rebuild=force, vae_only=vae_only, precision_override=prec_override, check_arch=False)
-    if wait:
-        _, _, summary = run_build_locked(draft, None, opt_level, **kwargs)
-        return {"ok": bool(summary.get("ok")), "result": summary, "build": build_state_snapshot()}, (200 if summary.get("ok") else 500)
-
+    handed_off = False
     try:
-        threading.Thread(target=run_build_locked, args=(draft, None, opt_level), kwargs=kwargs, name="trt-api-build", daemon=True).start()
-    except BaseException:
-        BUILDING.clear()
         export.CANCEL.clear()
-        set_build_state(building=False, cancelling=False, stage="failed", finished_at=time.time())
-        BUILD_LOCK.release()
-        raise
-    return {"ok": True, "accepted": True, "build": build_state_snapshot()}, 202
+        BUILDING.set()
+        set_build_state(
+            building=True,
+            cancelling=False,
+            fraction=0.0,
+            stage="starting",
+            started_at=time.time(),
+            finished_at=None,
+            vae_only=vae_only,
+            force=force,
+        )
+        kwargs = dict(force_rebuild=force, vae_only=vae_only, precision_override=prec_override, check_arch=False)
+        if wait:
+            handed_off = True
+            _, _, summary = run_build_locked(draft, None, opt_level, **kwargs)
+            return {"ok": bool(summary.get("ok")), "result": summary, "build": build_state_snapshot()}, (200 if summary.get("ok") else 500)
+        threading.Thread(target=run_build_locked, args=(draft, None, opt_level), kwargs=kwargs, name="trt-api-build", daemon=True).start()
+        handed_off = True
+        return {"ok": True, "accepted": True, "build": build_state_snapshot()}, 202
+    finally:
+        if not handed_off:
+            BUILDING.clear()
+            export.CANCEL.clear()
+            set_build_state(building=False, cancelling=False, stage="failed", finished_at=time.time())
+            BUILD_LOCK.release()
 
 
 def cancel_build():
     from ..build import export
 
+    if not (BUILDING.is_set() or BUILD_LOCK.locked()):
+        return
     export.CANCEL.set()
     if BUILDING.is_set():
         set_build_state(cancelling=True, stage="cancelling")
     common.logger.info("Cancelling the build.")
+
+
+def clear_timing_cache() -> dict:
+    if BUILDING.is_set() or not BUILD_LOCK.acquire(blocking=False):
+        return {"ok": False, "busy": True, "error": "Cannot clear the timing cache while a build is running."}
+    try:
+        freed = store.clear_timing_cache()
+        remaining = store.timing_cache_bytes()
+    finally:
+        BUILD_LOCK.release()
+    return {"ok": True, "freed_bytes": freed, "timing_cache_bytes": remaining}
 
 
 def _check_api_auth(request):
@@ -720,14 +747,8 @@ def on_app_started(demo, app):
         return JSONResponse({"ok": True, "build": build_state_snapshot()})
 
     def _clear_tc():
-        if BUILDING.is_set() or not BUILD_LOCK.acquire(blocking=False):
-            return JSONResponse({"ok": False, "busy": True, "error": "Cannot clear timing cache while a build is running."}, status_code=409)
-        try:
-            freed = store.clear_timing_cache()
-            remaining = store.timing_cache_bytes()
-        finally:
-            BUILD_LOCK.release()
-        return JSONResponse({"ok": True, "freed_bytes": freed, "timing_cache_bytes": remaining})
+        res = clear_timing_cache()
+        return JSONResponse(res, status_code=409 if res.get("busy") else 200)
 
     _add_post("/trt/unload", _unload, with_payload=True)
     _add_post("/trt/build", _build, with_payload=True)

@@ -2,7 +2,6 @@
 # strips evicting UNet (with RAM spill) -> PyTorch fallback. Engines load lazily on first use.
 import contextlib
 import gc
-import hashlib
 import math
 import os
 import sys
@@ -65,9 +64,12 @@ class _Side:
     def stage(self, stage) -> tuple:
         record, kind = self.model.record, stage.kind.name
         e = self._get(stage.identity, record.strip_plan(kind, encoding=self.encoding), stage.weights, stage.weights.values())
-        if stage.identity not in self.lasts:
-            self.lasts[stage.identity] = e.twin()  # dedicated context for shorter last strip
-        return e, self.lasts[stage.identity]
+        last = self.lasts.get(stage.identity)
+        if last is None or last.engine is not e.engine:
+            if last is not None:
+                last.unload()
+            last = self.lasts[stage.identity] = e.twin()  # dedicated context for shorter last strip
+        return e, last
 
     def runner_for(self, stage):
         return strips.EngineRunner(lambda: self.stage(stage), self.kinds[stage.kind.name]["shapes"], stage.kind)
@@ -265,9 +267,8 @@ class VaeModel(common.ManagedModel):
 
     def obtainable(self, engines: bool = True, trim: bool = True, at_least: int = None) -> int:
         spare = self.decoder.spare(self.using) + self.encoder.spare(self.using)
-        res = common.reserve()
-        want = None if at_least is None else max(0, at_least + res - spare)
-        return common.obtainable(self.load_device, keep=[self], engines=engines, trim=trim, at_least=want) - res + spare
+        want = None if at_least is None else max(0, at_least - spare)
+        return common.obtainable(self.load_device, keep=[self], engines=engines, trim=trim, at_least=want) + spare
 
     def make_room(self, nbytes: int) -> int:
         free = common.make_room(nbytes, self.load_device, self._keep())
@@ -278,11 +279,9 @@ class VaeModel(common.ManagedModel):
         return free
 
     def free_all(self):
-        from ..runtime import trt_model
-
         self.decoder.drop(self.using)
         self.encoder.drop(self.using)
-        with trt_model.evictable():
+        with common.evictable():
             common.inference_mode(common.mm().free_memory)(sys.maxsize // 2, self.load_device, keep_loaded=self._keep())
         common.trim()
 
@@ -365,35 +364,24 @@ def invalidate_weights():
 
 
 def _key(vae, encoder: bool = False) -> str:
-    from ..engine.weights import _Same, checksum_tensor
+    from ..engine.weights import _Same, fingerprint_tensors
 
     fsm = vae.first_stage_model
     known = _weights_keys.get(encoder)
     if known is not None and known[0] == _Same(fsm) and known[1] == common.generation:
         return known[2]
     state = fsm.state_dict(keep_vars=True)
-    h = hashlib.sha1()
     if wan_vae.is_wan_vae(vae):
         items = sorted(wan_vae.weight_map(fsm, encoding=encoder, state=state).items())
     else:
         pred = is_encoder_weight if encoder else is_decoder_weight
         items = [(n, n) for n in sorted(n for n in state if pred(n))]
-    metas, sums, by_dev = [], [None] * len(items), {}
-    for idx, (canon, src) in enumerate(items):
+    tensors, meta = [], []
+    for canon, src in items:
         t = state[src].data
-        metas.append((canon, t.dtype, tuple(t.shape)))
-        cs = checksum_tensor(t)
-        if cs.device.type == "cpu":
-            sums[idx] = int(cs)
-        else:
-            by_dev.setdefault(cs.device, []).append((idx, cs))
-    for dev_items in by_dev.values():
-        vals = torch.stack([cs for _, cs in dev_items]).cpu().tolist()
-        for (idx, _), v in zip(dev_items, vals):
-            sums[idx] = int(v)
-    for (canon, dt, shp), v in zip(metas, sums):
-        h.update(f"{canon} {dt} {shp} {v};".encode())
-    key = h.hexdigest()
+        tensors.append(t)
+        meta.append(f"{canon} {t.dtype} {tuple(t.shape)};")
+    key = fingerprint_tensors(tensors, extra_meta="".join(meta).encode())
     _weights_keys[encoder] = (_Same(fsm), common.generation, key)
     return key
 
@@ -581,17 +569,22 @@ def _ensure_room(model: VaeModel, i: int, need: int, *, release: bool = False) -
     return True
 
 
-def _check_finite(ok_fin, record: Record, encoding: bool, *, is_pre: bool = False, src=None) -> bool:
+_DEFAULT_OVERFLOW = object()
+
+
+def _check_finite(ok_fin, record: Record, encoding: bool, *, where: str = "engines", overflow=_DEFAULT_OVERFLOW, src=None) -> bool:
     if bool(ok_fin):
         return True
     role, noun = ("encoder", "encode") if encoding else ("decoder", "decode")
     if src is not None and not bool(torch.isfinite(src).all()):
         notify(f"The VAE {role} received NaN/Inf input, so this {noun} runs on PyTorch.")
         return False
-    if record.whole_exponent:
-        raise _WholeOverflow()
-    which = f"The VAE {role}'s pre engine" if is_pre else f"The VAE {role} engines"
-    notify(f"{which} produced NaN/Inf values in {_whole_label(record)}, so this {noun} runs on PyTorch.")
+    exc = (_WholeOverflow if record.whole_exponent else None) if overflow is _DEFAULT_OVERFLOW else overflow
+    if exc is not None:
+        raise exc()
+    prec = precision_label(record.dtype) if where == "strip engines" else _whole_label(record)
+    which = f"The VAE {role}'s {where}" if where != "engines" else f"The VAE {role} engines"
+    notify(f"{which} produced NaN/Inf values in {prec}, so this {noun} runs on PyTorch.")
     return False
 
 
@@ -1120,7 +1113,6 @@ def _await_prewarm():
 
 
 def _bmm_attention(q, k, v):
-    global _triton_softmax
     # Head dim >= 384 exceeds FlashAttention/cuDNN limits (256); chunked cuBLAS bmm + in-place Triton softmax avoids
     # a separate probs buffer (2-3x less peak VRAM), with pure PyTorch bmm+softmax fallback.
     b, c, h, w = q.shape
@@ -1255,7 +1247,7 @@ def _run_whole(model: VaeModel, vae, encoding: bool, data, n: int):
                 out = _finish_encode_latent(vae, vae.first_stage_model, raw)
         else:
             if record.is_wan:
-                raw = raw.clamp(-1.0, 1.0)
+                raw.clamp_(-1.0, 1.0)
             out = _finish_output(vae, raw, device)
         del raw
         if not _check_finite(ok_fin, record, encoding, src=chunk):
@@ -1302,20 +1294,17 @@ def _run_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engines: bool):
         mid = side.engine(PRE).infer({"latent": z}, 0, stream)
         del z
         x = mid.pop("x")
-        attended = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"))
+        attended = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"), out_scale=side.scale)
         del mid
-        if record.whole_exponent and not bool(torch.isfinite(x).all() & torch.isfinite(attended).all()):
-            notify(f"The VAE decoder's pre engine produced NaN/Inf values in {_whole_label(record)}, so this decode runs on PyTorch.")
+        if not _check_finite(torch.isfinite(x).all() & torch.isfinite(attended).all(), record, False, where="pre engine", overflow=None, src=samples_in[i:i + 1]):
             return None, ""
         model.release()
         plan = _plan_or_trim(model, decoder, plan, h, w, beside, engines)
         if plan is None:
             return _NO_ROOM
         x_factor = side.scale / wscale
-        if x_factor != 1.0:  # scale in FP32 before strips convert to FP16
-            x = x.float() * x_factor
-        if side.scale != 1.0:
-            attended = attended.float() * side.scale
+        if x_factor != 1.0:  # scale in FP32 and cast back to engine dtype before strip slab allocates
+            x = (x.float() * x_factor).to(dtype)
         inputs = [x, attended]
         del x, attended
         with _Peak() as peak:
@@ -1325,14 +1314,8 @@ def _run_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engines: bool):
             report = _strips_report(plan, peak.held, plan.vram + beside)
         out = _finish_output(vae, image_out, device)
         del image_out
-        if not bool(ok_fin):
+        if not _check_finite(ok_fin, record, False, where="strip engines", overflow=_Overflow if record.scaled else None, src=samples_in[i:i + 1]):
             del out
-            if not bool(torch.isfinite(samples_in[i:i + 1]).all()):
-                notify("The VAE decoder received NaN/Inf input, so this decode runs on PyTorch.")
-                return None, ""
-            if record.scaled:
-                raise _Overflow()
-            notify(f"The VAE decoder's strip engines produced NaN/Inf values in {precision_label(dtype)}, so this decode runs on PyTorch.")
             return None, ""
         if b == 1:
             return out, report
@@ -1373,11 +1356,8 @@ def _encode_strips(model: VaeModel, vae, pixels, engines: bool):
         with _Peak() as peak:
             x, stats = encoder.run(inputs, plan)
         model.release()
-        if record.scaled and not torch.isfinite(x).all():
-            if not bool(torch.isfinite(pixels[i:i + 1]).all()):
-                notify("The VAE encoder received NaN/Inf input, so this encode runs on PyTorch.")
-                return None, ""
-            raise _Overflow()
+        if not _check_finite(torch.isfinite(x).all(), record, True, where="strip engines", overflow=_Overflow if record.scaled else None, src=pixels[i:i + 1]):
+            return None, ""
         if not _ensure_room(model, i, after):
             return _NO_ROOM
         center, factor, shift = stats.affine(norm, side.scale)
@@ -1395,9 +1375,8 @@ def _encode_strips(model: VaeModel, vae, pixels, engines: bool):
         ok_fin = torch.isfinite(moments).all()
         out = _finish_encode_latent(vae, fsm, moments)
         del moments
-        if not bool(ok_fin):
+        if not _check_finite(ok_fin, record, True, overflow=None, src=pixels[i:i + 1]):
             del out
-            notify(f"The VAE encoder engines produced NaN/Inf values in {_whole_label(record)}, so this encode runs on PyTorch.")
             return None, ""
         if b == 1:
             return out, report
@@ -1498,7 +1477,7 @@ def _run_wan_decode_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engi
         x = mid.pop("x")
         attended = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"), out_scale=wscale)
         del mid
-        if not _check_finite(torch.isfinite(x).all() & torch.isfinite(attended).all(), record, False, is_pre=True, src=samples_in[i:i + 1]):
+        if not _check_finite(torch.isfinite(x).all() & torch.isfinite(attended).all(), record, False, where="pre engine", src=samples_in[i:i + 1]):
             return None, ""
         model.release()
         if not _ensure_room(model, i, strip_room):
@@ -1516,7 +1495,7 @@ def _run_wan_decode_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engi
                 )["image"]
                 fin = torch.isfinite(raw).all()
                 all_fin = fin if all_fin is None else (all_fin & fin)
-                core = raw[:, :, (a - lo) * s : (b_row - lo) * s, :].clamp(-1.0, 1.0)
+                core = raw[:, :, (a - lo) * s : (b_row - lo) * s, :].clamp_(-1.0, 1.0)
                 pixels[i:i + 1, a * s : b_row * s, :, :] = _finish_output(vae, core, device)
                 del raw, core
         if all_fin is not None and not _check_finite(all_fin, record, False, src=samples_in[i:i + 1]):
@@ -1581,7 +1560,7 @@ def _run_wan_encode_strips(model: VaeModel, vae, pixels, engines: bool):
             peak_held = peak.held + s_act
         model.release()
         pre_fin = torch.isfinite(x_full).all() & torch.isfinite(q_full).all() & torch.isfinite(k_full).all() & torch.isfinite(v_full).all()
-        if not _check_finite(pre_fin, record, True, is_pre=True, src=pixels[i:i + 1]):
+        if not _check_finite(pre_fin, record, True, where="pre engine", src=pixels[i:i + 1]):
             return None, ""
         if not _ensure_room(model, i, after_extra):
             return _NO_ROOM
