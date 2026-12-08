@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 from dataclasses import dataclass, field
 
 from . import common
@@ -23,6 +24,7 @@ PER_PROFILE, MERGED = "per_profile", "merged"
 SHALLOW = ".shallow.plan"
 MODES = (PER_PROFILE, MERGED)
 ENGINE_VERSION = 6
+_SETTINGS_LOCK = threading.Lock()
 
 
 def root() -> str:
@@ -84,12 +86,15 @@ def _read_settings() -> dict:
         return {}
 
 
-def _update_settings(key: str, value):
-    common.write_json(_settings_path(), {**_read_settings(), key: value})
+def _update_settings(updater):
+    with _SETTINGS_LOCK:
+        data = _read_settings()
+        updater(data)
+        common.write_json(_settings_path(), data)
 
 
-def mode() -> str:
-    found = {r.mode for r in records()}
+def mode(all_records: list = None) -> str:
+    found = {r.mode for r in (records() if all_records is None else all_records)}
     if len(found) == 1:
         return found.pop()
     saved = _read_settings().get("mode")
@@ -101,7 +106,7 @@ def set_mode(new: str):
         raise ValueError(f"Unknown engine mode {new!r}")
     if records():
         raise RuntimeError("The engine mode can only change while there are no engines: delete them all first.")
-    _update_settings("mode", new)
+    _update_settings(lambda d: d.__setitem__("mode", new))
 
 
 def keep_precisions() -> bool:
@@ -110,7 +115,7 @@ def keep_precisions() -> bool:
 
 
 def set_keep_precisions(keep: bool):
-    _update_settings("keep_precisions", bool(keep))
+    _update_settings(lambda d: d.__setitem__("keep_precisions", bool(keep)))
 
 
 def saved_precision(arch_id: str) -> str:
@@ -125,15 +130,14 @@ def saved_precision(arch_id: str) -> str:
 def set_precision(arch_id: str, precision: str):
     if precision not in quant.ALL_PRECISIONS:
         raise ValueError(f"Unknown engine precision {precision!r}")
-    prefs = _read_settings().get("precision")
-    _update_settings("precision", {**(prefs if isinstance(prefs, dict) else {}), arch_id: precision})
+    _update_settings(lambda d: d.__setitem__("precision", {**(d.get("precision") if isinstance(d.get("precision"), dict) else {}), arch_id: precision}))
 
 
-def active_precision(arch: Arch, patcher=None, requested: str = None) -> str:
+def active_precision(arch: Arch, patcher=None, requested: str = None, *, ckpt_info=None) -> str:
     if arch is None:
         return quant.FP16
     req = requested if requested is not None else saved_precision(arch.id)
-    return quant.resolve_precision(arch, patcher, requested=req)
+    return quant.resolve_precision(arch, patcher, requested=req, ckpt_info=ckpt_info)
 
 
 def resolve_runtime_engines(arch: Arch, patcher=None, *, sm: tuple = None, total_vram: int = None, precision_override: str = None) -> tuple:
@@ -429,8 +433,6 @@ def save(arch: Arch, plan_tmp: str, meta: dict, shallow_tmp: str = None) -> Reco
     record = Record("", {"arch": arch.to_dict(), **meta})
     base = f"{_prefix(arch.id)}-{record.engine_key}"
     os.makedirs(os.path.dirname(base), exist_ok=True)
-    with contextlib.suppress(FileNotFoundError):
-        os.remove(base + SHALLOW)
     if shallow_tmp:
         os.replace(shallow_tmp, base + SHALLOW)
         record.meta["speed_hacks"] = {**record.meta["speed_hacks"], "plan": os.path.basename(base) + SHALLOW}
@@ -438,6 +440,9 @@ def save(arch: Arch, plan_tmp: str, meta: dict, shallow_tmp: str = None) -> Reco
         record.meta.pop("speed_hacks", None)
     os.replace(plan_tmp, base + ".plan")
     common.write_json(base + ".json", record.meta)
+    if not shallow_tmp:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(base + SHALLOW)
     return Record(base + ".plan", record.meta)
 
 
@@ -504,7 +509,7 @@ def clear_draft(arch_id: str):
 def delete(group: list):
     for record in group:
         _remove_engine(record.plan[: -len(".plan")])
-    for arch_id in {r.meta["arch"]["id"] for r in group if r.loadable}:
+    for arch_id in {r.meta["arch"]["id"] for r in group if r.same_env}:
         if not engines(arch_id):
             clear_draft(arch_id)
     for folder in {os.path.dirname(r.plan) for r in group}:

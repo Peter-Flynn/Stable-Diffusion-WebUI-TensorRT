@@ -68,6 +68,7 @@ class FeedBuilder:
         self._ctrl_has_mid = any(kind == "middle" for _, kind, _, _, _ in self.ctrl_slots)
         self._ctrl_zero_slab = None
         self._ctrl_zero_cache = None
+        self._ctrl_dims_cache = None
         self._rope_cache = {}
         self._ctx_rep_cache = None
         self._skip_masks = {}
@@ -79,6 +80,7 @@ class FeedBuilder:
         self._skip_masks.clear()
         self._ctrl_zero_slab = None
         self._ctrl_zero_cache = None
+        self._ctrl_dims_cache = None
         self._ctx_rep_cache = None
         self._moss_ref_kv_cache = None
         self._moss_dyn_kv_cache = None
@@ -134,6 +136,7 @@ class FeedBuilder:
                 if dc is not None and dc[0] is rkv and dc[1] == cver and dc[2] == dev and dc[3] == dtype:
                     rkv = dc[4]
                 else:
+                    self._moss_dyn_kv_cache = None
                     conv = rkv.to(device=dev, dtype=dtype).contiguous()
                     self._moss_dyn_kv_cache = (rkv, cver, dev, dtype, conv)
                     rkv = conv
@@ -144,6 +147,7 @@ class FeedBuilder:
             if cached is not None and cached[0] == ref_sig and cached[1] == dev and cached[2] == dtype:
                 rkv = cached[4]
             else:
+                self._moss_ref_kv_cache = None
                 rkv = dit.moss_preprocess_refs_streaming(self.module, weights, refs, dtype, dev)
                 if rkv.device != dev or rkv.dtype != dtype or not rkv.is_contiguous():
                     rkv = rkv.to(device=dev, dtype=dtype).contiguous()
@@ -154,9 +158,10 @@ class FeedBuilder:
         need = max(int(max_bytes), 16)
         slab = self._ctrl_zero_slab
         if slab is None or slab.device != dev or slab.numel() < need:
+            self._ctrl_zero_slab = None
+            self._ctrl_zero_cache = None
             slab = torch.zeros((need,), dtype=torch.uint8, device=dev)
             self._ctrl_zero_slab = slab
-            self._ctrl_zero_cache = None
         return slab
 
     @staticmethod
@@ -180,25 +185,31 @@ class FeedBuilder:
             if zc is not None and zc[0] == ckey:
                 feed.update(zc[1])
                 return
+        dkey = (model.record.key, profile, padded, h, w)
+        dc = self._ctrl_dims_cache
+        if dc is not None and dc[0] == dkey:
+            slot_dims, max_elems = dc[1], dc[2]
+        else:
+            prof_shapes = model.record.profile_shapes[profile]
+            slot_dims = []
+            max_elems = 0
+            for cname, kind, idx, ch, sc in slots:
+                th, tw = max(1, math.ceil(h / sc)), max(1, math.ceil(w / sc))
+                bounds = prof_shapes.get(cname)
+                if bounds is not None and (
+                    padded < bounds[0][0] or padded > bounds[2][0]
+                    or th < bounds[0][2] or th > bounds[2][2]
+                    or tw < bounds[0][3] or tw > bounds[2][3]
+                ):
+                    raise FeedError(f"ControlNet tensor for {cname} ({padded}x{ch}x{th}x{tw}) is outside profile bounds")
+                slot_dims.append((cname, kind, idx, ch, th, tw))
+                elems = padded * ch * th * tw
+                if elems > max_elems:
+                    max_elems = elems
+            self._ctrl_dims_cache = (dkey, slot_dims, max_elems)
         itemsize = dtype.itemsize
-        prof_shapes = model.record.profile_shapes[profile]
-        slot_dims = []
-        max_zero_bytes = 0
-        for cname, kind, idx, ch, sc in slots:
-            th, tw = max(1, math.ceil(h / sc)), max(1, math.ceil(w / sc))
-            bounds = prof_shapes.get(cname)
-            if bounds is not None and (
-                padded < bounds[0][0] or padded > bounds[2][0]
-                or th < bounds[0][2] or th > bounds[2][2]
-                or tw < bounds[0][3] or tw > bounds[2][3]
-            ):
-                raise FeedError(f"ControlNet tensor for {cname} ({padded}x{ch}x{th}x{tw}) is outside profile bounds")
-            slot_dims.append((cname, kind, idx, ch, th, tw))
-            nbytes = padded * ch * th * tw * itemsize
-            if nbytes > max_zero_bytes:
-                max_zero_bytes = nbytes
         if control is None:
-            slab = self._ensure_ctrl_zero_slab(max_zero_bytes, dev)
+            slab = self._ensure_ctrl_zero_slab(max_elems * itemsize, dev)
             zeros = {cname: self._ctrl_zero_view(slab, padded, ch, th, tw, dtype) for cname, _, _, ch, th, tw in slot_dims}
             self._ctrl_zero_cache = (ckey, zeros)
             feed.update(zeros)
@@ -224,7 +235,8 @@ class FeedBuilder:
         for idx in range(min(n_out, len(out_list))):
             if out_list[len(out_list) - 1 - idx] is not None and idx not in supported_out:
                 raise FeedError(f"ControlNet output injection at block {idx} isn't supported by this engine")
-        slab = None
+        resolved = []
+        max_zero_bytes = 0
         for cname, kind, idx, ch, th, tw in slot_dims:
             if kind == "input":
                 raw = in_list[len(in_list) - 1 - idx] if idx < len(in_list) else None
@@ -232,9 +244,14 @@ class FeedBuilder:
                 raw = mid_list[-1] if mid_list else None
             else:
                 raw = out_list[len(out_list) - 1 - idx] if idx < len(out_list) else None
+            resolved.append((cname, ch, th, tw, raw))
             if raw is None:
-                if slab is None:
-                    slab = self._ensure_ctrl_zero_slab(max_zero_bytes, dev)
+                nbytes = padded * ch * th * tw * itemsize
+                if nbytes > max_zero_bytes:
+                    max_zero_bytes = nbytes
+        slab = self._ensure_ctrl_zero_slab(max_zero_bytes, dev) if max_zero_bytes > 0 else None
+        for cname, ch, th, tw, raw in resolved:
+            if raw is None:
                 feed[cname] = self._ctrl_zero_view(slab, padded, ch, th, tw, dtype)
                 continue
             if not isinstance(raw, torch.Tensor) or raw.ndim != 4 or raw.shape[1] != ch or raw.shape[0] not in (1, b):
@@ -258,10 +275,13 @@ class FeedBuilder:
             if cver is not None and hit is not None and hit[0] is context and hit[1] == cver and hit[2] == repeats:
                 ctx_t = hit[3]
             else:
+                self._ctx_rep_cache = None
                 ctx_t = context.repeat(1, repeats, 1)
                 self._ctx_rep_cache = (context, cver, repeats, ctx_t) if cver is not None else None
         else:
             ctx_t = context
+        if ctx_t.shape[0] == 1 and b > 1:
+            ctx_t = ctx_t.expand(b, *ctx_t.shape[1:])
         feed = {
             "sample": x,
             "timesteps": t if t.shape[0] == b else t.expand(b),
@@ -274,7 +294,10 @@ class FeedBuilder:
             feed["guidance"] = g if g.shape[0] == b else g.expand(b)
         spec = self.dit_spec
         if spec is not None and spec.runtime_extra_feed is not None:
-            spec.runtime_extra_feed(self.arch, self.module, feed, h, w, self._rope_cache, model.load_device, extra_conds=extra_conds)
+            spec.runtime_extra_feed(
+                self.arch, self.module, feed, h, w, self._rope_cache, model.load_device,
+                extra_conds=extra_conds, dtype=model.model_dtype(),
+            )
         if not self.arch.is_dit:
             self.populate_control(feed, (extra_conds or {}).get("control"), model, b, padded, h, w, profile)
         if skip_blocks and self.skip_count > 0:

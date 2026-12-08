@@ -12,7 +12,7 @@ import sys
 import torch
 
 from . import diagnostics, guards, sampling, torch_fallback, trt_model
-from .. import common, compat, profiles
+from .. import common, compat
 from ..dit import specs as dit_specs
 from ..engine import refits, staging
 from ..vae import strips, run as vae_run

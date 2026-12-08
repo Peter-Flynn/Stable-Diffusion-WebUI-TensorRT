@@ -126,11 +126,28 @@ class EffectiveWeights:
         self._last_act_scale_sig = None
         self._act_scale_frozen_sig = None
 
+    def _index_wrappers(self):
+        plen = len(PREFIX)
+        by_key = {}
+        entries = []
+        for k, ws in self.wrappers.items():
+            if not k.startswith(PREFIX) or not ws:
+                continue
+            online = [entry for w in ws if compat.is_online_lora_patch(w) for entry in w.patch]
+            if online:
+                by_key[k] = online
+                if k[plen:] in self.params:
+                    entries.extend(online)
+        self._online_by_key = by_key
+        self._online_entries = entries
+        self._wrappers_len = len(self.wrappers)
+
     def refresh(self, *, keep_act_scales: bool = False):  # reForge/Neo replaces the module's parameters when it loads or unloads it
         self.params = compat.module_params(self.module)
         self.backup = getattr(self.patcher, "backup", {}) or {}
         self.patches = getattr(self.patcher, "patches", {}) or {}
         self.wrappers = getattr(self.patcher, "weight_wrapper_patches", {}) or {}
+        self._index_wrappers()
         self._all_patches_sig = None
         self._sig_cache = {}
         if keep_act_scales:
@@ -154,11 +171,30 @@ class EffectiveWeights:
             return baked
         return (list(baked) if baked else []) + online
 
+    def _has_any_patch(self) -> bool:
+        plen = len(PREFIX)
+        for k, v in self.patches.items():
+            if v and k.startswith(PREFIX) and k[plen:] in self.params:
+                return True
+        if self.wrappers:
+            if len(self.wrappers) != self._wrappers_len:
+                self._index_wrappers()
+            if self._online_entries:
+                return True
+        return False
+
     def all_patches_signature(self):
         if not self.patches and not self.wrappers:
             return ()
-        if not self.wrappers and self._all_patches_sig is not None:
-            return self._all_patches_sig
+        if self.wrappers:
+            if len(self.wrappers) != self._wrappers_len:
+                self._index_wrappers()
+            stamp = (self._wrappers_len, tuple((id(e), e[0] if isinstance(e, (list, tuple)) and e else None) for e in self._online_entries))
+        else:
+            stamp = None
+        cached = self._all_patches_sig
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
         candidates = set()
         plen = len(PREFIX)
         for src in (self.patches, self.wrappers):
@@ -173,8 +209,7 @@ class EffectiveWeights:
             if patches:
                 items.append((base_name, _identity(patches)))
         sig = tuple(items)
-        if not self.wrappers:
-            self._all_patches_sig = sig
+        self._all_patches_sig = (stamp, sig)
         return sig
 
     def has(self, name: str) -> bool:
@@ -231,14 +266,19 @@ class EffectiveWeights:
         full = PREFIX + base_name
         if full not in self.patches and full not in self.wrappers:
             return self._base_sig
-        if full not in self.wrappers:
-            cached = self._sig_cache.get(base_name)
-            if cached is not None:
-                return cached
+        if full in self.wrappers:
+            if len(self.wrappers) != self._wrappers_len:
+                self._index_wrappers()
+            entries = self._online_by_key.get(full, ())
+            kstamp = tuple((id(e), e[0] if isinstance(e, (list, tuple)) and e else None) for e in entries)
+        else:
+            kstamp = None
+        cached = self._sig_cache.get(base_name)
+        if cached is not None and cached[0] == kstamp:
+            return cached[1]
         patches = self._patches_for(base_name)
         sig = (self.base_version, _identity(patches) if patches else None)
-        if full not in self.wrappers:
-            self._sig_cache[base_name] = sig
+        self._sig_cache[base_name] = (kstamp, sig)
         return sig
 
     _LORA_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -318,7 +358,7 @@ class EffectiveWeights:
             return torch.tensor(max(min_scale, val), dtype=dtype)
         base_name = quant.base_weight_name(name)
         min_scale = staging.min_scale_for(dtype)
-        if not self.all_patches_signature():
+        if not self._has_any_patch():
             native_val = self._native_act_scales(kind).get(base_name)
             if native_val is not None and native_val > 0.0:
                 return torch.tensor(max(min_scale, float(native_val)), dtype=dtype)
@@ -497,14 +537,17 @@ class EffectiveWeights:
                 and not quant.is_transposed_weight(name)
                 and not any(self._patches_for(p) for p in parts)
             ):
-                passed = [
-                    staging.passthrough_quant(
+                passed = []
+                for p, gb in zip(parts, gparts):
+                    r = staging.passthrough_quant(
                         gb, quant_kind, scale_dtype, gscale_dtype=gscale_dtype,
                         module=self.weight_modules.get(p), orig_base=self.base(p),
                     )
-                    for p, gb in zip(parts, gparts)
-                ]
-                if all(r is not None for r in passed):
+                    if r is None:
+                        passed = None
+                        break
+                    passed.append(r)
+                if passed is not None:
                     self.passthrough_count += 1
                     return staging.cat_raw([r[0] for r in passed], dim=0), torch.cat([r[1] for r in passed], dim=0)
             w_fp32 = self.apply_on_gpu(name, staging.FusedBase(gparts), torch.float32, gpu_lora=gpu_lora, device=device)

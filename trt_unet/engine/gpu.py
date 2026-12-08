@@ -205,11 +205,11 @@ def _allocate(size: int, alignment: int) -> int:
         oom = False
         for again in (False, True):
             try:
-                base = torch.cuda.caching_allocator_alloc(req, dev.index)
+                base = torch.cuda.caching_allocator_alloc(req, common.device_index(dev))
                 if not extra and base % alignment:
                     torch.cuda.caching_allocator_delete(base)
                     base, extra, req = None, alignment - 1, size + alignment - 1
-                    base = torch.cuda.caching_allocator_alloc(req, dev.index)
+                    base = torch.cuda.caching_allocator_alloc(req, common.device_index(dev))
                 break
             except torch.cuda.OutOfMemoryError:
                 oom = True
@@ -242,9 +242,8 @@ _synced_free_depth = {}  # dev_index -> refcount when caller already synchronize
 
 @contextlib.contextmanager
 def synced_free(dev=None):
-    if dev is None:
-        dev = common.device()
-    if not isinstance(dev, torch.device) or dev.type != "cuda":
+    dev = common.device() if dev is None else torch.device(dev)
+    if dev.type != "cuda":
         yield
         return
     key = common.device_index(dev)

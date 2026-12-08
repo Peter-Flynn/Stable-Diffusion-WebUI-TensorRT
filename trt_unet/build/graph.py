@@ -488,10 +488,11 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
             return None
         if len(user_nodes[name]) != 1 or name in graph_outputs:
             return None
-        dims = weights[name]
+        t = inputs_map[name].type.tensor_type
+        dims = [d.dim_value for d in t.shape.dim]
         if len(dims) != expect_rank or any(d <= 0 for d in dims):
             return None
-        return dims, inputs_map[name].type.tensor_type.elem_type
+        return dims, t.elem_type
 
     def _parent_scope(w_name: str) -> str:
         # Restrict horizontal fusion to siblings within the same module/block so cross-block projections

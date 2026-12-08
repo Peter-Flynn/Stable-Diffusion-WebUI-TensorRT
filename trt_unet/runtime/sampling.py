@@ -60,8 +60,7 @@ def took_key(model: TrtModel, x, unet_batch: int = None, *, has_control: bool = 
 
 
 def call_bytes_for(arch, patcher, batch: int, h: int, w: int, precision=None) -> int:
-    kw = {"precision": precision} if precision is not None else {}
-    return working.call_bytes(arch, patcher, batch, w * arch.downscale, h * arch.downscale, **kw)
+    return working.call_bytes(arch, patcher, batch, w * arch.downscale, h * arch.downscale, precision=precision)
 
 
 def call_vram(model: TrtModel, patcher, x, unet_batch: int = None, *, with_took: bool = True) -> int:
@@ -683,7 +682,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         def memory_required(input_shape, cond_shapes={}):
             b, _, h, w = arch.spatial(input_shape)
             h, w = guards.padded_hw(arch, h, w)
-            lengths = [int(s[1]) if arch.context_extra else math.prod(s[1:-1]) for s in cond_shapes.get("c_crossattn", ()) if len(s) >= 3]
+            lengths = [int(s[1]) if arch.context_extra else math.prod(s[1:-1]) for s in (cond_shapes or {}).get("c_crossattn", ()) if len(s) >= 3]
             if not arch.allow_context_repeat:
                 if len(set(lengths)) > 1:
                     return float("inf")
@@ -694,7 +693,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             ckey = (b, h, w, context, tuple(sorted(ekw.items())) if ekw else ())
             fits_any = fit_cache.get(ckey)
             if fits_any is None:
-                fits_any = profiles.select(shapes, b, h, w, context, allow_context_repeat=arch.allow_context_repeat, **ekw) is not None
+                fits_any = any(profiles.fit(s, b, h, w, context, allow_context_repeat=arch.allow_context_repeat, **ekw) is not None for s in shapes)
                 if len(fit_cache) < 32:
                     fit_cache[ckey] = fits_any
             if not fits_any:
@@ -827,7 +826,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         if prev_model is None or prev_model.record.key != record.key or not prev_model.loaded:
             target = trt_model.model_for(record)
             want_shallow = self._wants_shallow(target)
-            upgraded, was_anchor_recent, stay = False, anchor_recent, None
+            upgraded, stay = False, None
             returning_to_anchor = prev_model is not None and self._covers_anchor(record) and not self._covers_anchor(prev_model.record)
             if (
                 anchor_recent
@@ -869,7 +868,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     trt_model.drop_unloaded(record)
                     self.fall_back(f"Couldn't load the {record.arch.name} {record.label} ({e})", unexpected(e))
                 evicted = [k for k, m in active_before.items() if k != record.key and not m.loaded]
-                if not upgraded and evicted and was_anchor_recent and self._anchor is not None:
+                if not upgraded and evicted and anchor_recent and self._anchor is not None:
                     self._note_evictions(evicted, record, b * h * w)
                 if not anchor_recent and prev_model is not None and prev_model is not self.model:
                     self._anchor = None
@@ -882,10 +881,60 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 self.fall_back(f"Couldn't refit scheduled LoRA ({e})", unexpected(e))
         return record, profile, padded, repeats
 
+    @staticmethod
+    def _tensor_sig(t: torch.Tensor) -> tuple:
+        return (tuple(t.shape), t.data_ptr(), common.tensor_version(t))
+
+    def _unpack(self, out_t, h: int, w: int, limit: int):
+        spec = self._dit_spec
+        if spec is not None and spec.unpack_output is not None:
+            return spec.unpack_output(self.module, self.arch, out_t[:limit], h, w)
+        return out_t
+
+    @staticmethod
+    def _finish(out_tensor, b: int, dtype, orig_spatial):
+        res = out_tensor[:b].to(dtype)
+        if orig_spatial is not None:
+            if len(orig_spatial) == 3:
+                ot, oh, ow = orig_spatial
+                return res[:, :, :ot, :oh, :ow]
+            oh, ow = orig_spatial
+            return res[:, :, :oh, :ow]
+        return res
+
+    def _touch_anchor(self, engine_key, b: int, h: int, w: int, ctx_len: int):
+        vol_cur = b * h * w
+        self._engine_eval[engine_key] = self._eval_id
+        expired = self._anchor is not None and (self._eval_id - self._last_anchor_eval) > 2
+        if self._anchor is None or expired or vol_cur > self._anchor[4] or (vol_cur == self._anchor[4] and (h, w) == self._anchor[1:3]):
+            if expired:
+                self._evicts_anchor.clear()
+            self._anchor = (b, h, w, ctx_len, vol_cur)
+            self._last_anchor_eval = self._eval_id
+        elif (h, w) == self._anchor[1:3]:
+            self._last_anchor_eval = self._eval_id
+
+    def _check_finite(self, engine_key, out_t):
+        if engine_key not in self.checked:
+            self.checked.add(engine_key)
+            if not torch.isfinite(out_t).all():
+                self.fall_back("The engine produced NaN/Inf values")
+
+    def _try_dit_out(self, engine_key, out_t, mode_name, b: int, h: int, w: int, ctx_len: int, dtype, orig_spatial):
+        chk_key = (engine_key, mode_name)
+        if chk_key not in self.shallow_checked:
+            self.shallow_checked.add(chk_key)
+            if not torch.isfinite(out_t).all():
+                self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
+                return None
+        self.dit_speed.note_counts(mode_name)
+        self._touch_anchor(engine_key, b, h, w, ctx_len)
+        return self._finish(out_t, b, dtype, orig_spatial)
+
     def _run_dit_speed(
         self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, ctx_len: int,
         edit_kw: dict, refs, extra_conds, cond_or_uncond, skip_blocks: tuple, prompt_ids: tuple,
-        record, stream, unpack, check_finite, try_dit_out,
+        record, stream, engine_key, orig_spatial,
     ) -> tuple:
         if not (self.arch.is_dit and self.dit_speed is not None and not self.dit_speed.idle):
             return None, None, None
@@ -895,30 +944,29 @@ class Pass(torch_fallback.TorchFallbackMixin):
         dit_plan = dit_sigma = batched_cfg = None
         ref_sig = ()
         if refs or (extra_conds and (extra_conds.get("ref_kv") is not None or extra_conds.get("lq_latent") is not None)):
-            rkv = (extra_conds or {}).get("ref_kv")
-            lq = (extra_conds or {}).get("lq_latent")
-            dsig = (extra_conds or {}).get("degrade_sigma")
+            ec = extra_conds or {}
+            rkv, lq, dsig = ec.get("ref_kv"), ec.get("lq_latent"), ec.get("degrade_sigma")
             ref_sig = (
-                tuple((tuple(r.shape), r.data_ptr(), common.tensor_version(r)) for r in refs),
-                (extra_conds or {}).get("ref_latents_method"),
-                tuple((extra_conds or {}).get("image_slots") or ()),
-                (tuple(rkv.shape), rkv.data_ptr(), common.tensor_version(rkv)) if rkv is not None else None,
-                (tuple(lq.shape), lq.data_ptr(), common.tensor_version(lq)) if isinstance(lq, torch.Tensor) else None,
-                (tuple(dsig.shape), dsig.data_ptr(), common.tensor_version(dsig)) if isinstance(dsig, torch.Tensor) else (float(dsig) if isinstance(dsig, (int, float)) and not isinstance(dsig, bool) else None),
+                tuple(self._tensor_sig(r) for r in refs),
+                ec.get("ref_latents_method"),
+                tuple(ec.get("image_slots") or ()),
+                self._tensor_sig(rkv) if rkv is not None else None,
+                self._tensor_sig(lq) if isinstance(lq, torch.Tensor) else None,
+                self._tensor_sig(dsig) if isinstance(dsig, torch.Tensor) else (float(dsig) if isinstance(dsig, (int, float)) and not isinstance(dsig, bool) else None),
             )
         with self._speed_hacks():
             dit_sigma = self._dit_sigma_for(timesteps, b)
             dit_plan = self.dit_speed.plan_call(x, dit_sigma, context, cond_or_uncond, prompt_ids, skip_blocks=skip_blocks, ref_sig=ref_sig)
             mode = dit_plan["mode"]
             if mode == "skip_all":
-                res = try_dit_out(self.dit_speed.forecast_step(dit_plan, x, dit_sigma), "skip_all")
+                res = self._try_dit_out(engine_key, self.dit_speed.forecast_step(dit_plan, x, dit_sigma), "skip_all", b, h, w, ctx_len, x.dtype, orig_spatial)
                 if res is not None:
                     return res, None, None
                 dit_plan = None
             elif mode in ("unbatched_cfg_drop", "unbatched_fastercache"):
                 cond_out = self.dit_speed.fresh_cond_for(dit_plan["skey"])
                 if cond_out is not None:
-                    res = try_dit_out(self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype), mode)
+                    res = self._try_dit_out(engine_key, self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype), mode, b, h, w, ctx_len, x.dtype, orig_spatial)
                     if res is not None:
                         return res, None, None
                     dit_plan = None
@@ -940,12 +988,12 @@ class Pass(torch_fallback.TorchFallbackMixin):
                         ctx_sub = take(context)
                         y_sub = None if y is None else take(y if y.shape[0] == b else y.expand(b, *y.shape[1:]))
                         extra_sub = feeds.slice_extra_conds(extra_conds, b, take)
-                        feed_sub = self._build_feed(x_sub, t_sub, ctx_sub, y_sub, b_sub, h, w, sub_padded, sub_repeats, extra_sub, skip_blocks=skip_blocks)
+                        feed_sub = self._build_feed(x_sub, t_sub, ctx_sub, y_sub, b_sub, h, w, sub_padded, sub_repeats, extra_sub, skip_blocks=skip_blocks, profile=sub_profile)
                         batched_cfg = (mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub)
         if batched_cfg is not None and self.dit_speed is not None:
             mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub = batched_cfg
-            out_sub = unpack(self._infer_with_room(feed_sub, sub_profile, stream, vol=b_sub * h * w)[:b_sub], b_sub)
-            check_finite(out_sub)
+            out_sub = self._unpack(self._infer_with_room(feed_sub, sub_profile, stream, vol=b_sub * h * w)[:b_sub], h, w, b_sub)
+            self._check_finite(engine_key, out_sub)
             with self._speed_hacks():
                 assembled, off, cond_out = [None] * len(dit_plan["groups"]), 0, None
                 for gi, slc, bkey in run_groups:
@@ -960,7 +1008,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 else:
                     for gi in synth_groups:
                         assembled[gi] = self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype)
-                    res = try_dit_out(torch.cat(assembled, dim=0), mode)
+                    res = self._try_dit_out(engine_key, torch.cat(assembled, dim=0), mode, b, h, w, ctx_len, x.dtype, orig_spatial)
                     if res is not None:
                         return res, None, None
                     dit_plan = None
@@ -1000,8 +1048,10 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 deep = origin = None
                 planned_shallow = False
                 self.schedule.ran_full()
-            if deep is not None:
-                self.schedule.compare(slot, key, prompt)
+            if deep is not None and not self.schedule.compare(slot, key, prompt):
+                deep = origin = None
+                planned_shallow = False
+                self.schedule.ran_full()
             hack = [slot, key, deep, origin, stale, kind, entry, cond_or_uncond, b]
         if hack is None and planned_shallow and self.started is not None:
             self.started.ran_full()
@@ -1012,23 +1062,29 @@ class Pass(torch_fallback.TorchFallbackMixin):
             return
         with self._speed_hacks():
             b1to1 = bool(dit_plan.get("batched_1to1", False))
+            same_lat = bool(dit_plan.get("same_latent", b1to1))
             w_ref = x[dit_plan["groups"][0][0]] if (b1to1 and dit_plan["groups"]) else None
             for slc, bkey, _, _ in dit_plan["groups"]:
                 self.dit_speed.record_full(
-                    bkey, x[slc], dit_sigma[slc], out[slc], context[slc], dit_plan["u"], same_latent=b1to1, wiener_x_ref=w_ref, skip_blocks=skip_blocks
+                    bkey, x[slc], dit_sigma[slc], out[slc], context[slc], dit_plan["u"],
+                    same_latent=same_lat, batched=b1to1, wiener_x_ref=w_ref, skip_blocks=skip_blocks,
                 )
             self.dit_speed.note_counts("full")
 
     def run(self, x, timesteps, context, y, cond_or_uncond=None, extra_conds=None, skip_blocks: tuple = (), prompt_ids: tuple = ()):
         self._sync_scheduled_loras()
+        if not isinstance(context, torch.Tensor):
+            self.fall_back("The model was given no prompt conditioning")
         x, context, orig_spatial = self._feeds.pad_dit_input(x, context)
         spec = self._dit_spec
         b, c, h, w = self.arch.spatial(x.shape)
+        if not isinstance(timesteps, torch.Tensor) or timesteps.numel() not in (1, b):
+            self.fall_back(f"The model was given timesteps of shape {tuple(timesteps.shape) if isinstance(timesteps, torch.Tensor) else type(timesteps).__name__}, which doesn't match batch size {b}")
         exp_ctx_ndim = spec.context_ndim if spec is not None else 3
-        if c != self.channels or context.ndim != exp_ctx_ndim or context.shape[-1] != self.context_dim or tuple(context.shape[2:-1]) != self.arch.context_extra:
-            self.fall_back(f"The model was given {c} input channels and {tuple(context.shape[2:])}-wide prompts, but the engine takes {self.channels} and {(*self.arch.context_extra, self.context_dim)}")
-        if y is not None and self.takes_y and (y.ndim != 2 or y.shape[0] not in (1, b) or y.shape[1] != self.arch.adm_channels):
-            self.fall_back(f"The model was given a conditioning vector of shape {tuple(y.shape)}, which doesn't match the engine's ({b}, {self.arch.adm_channels})")
+        if c != self.channels or context.ndim != exp_ctx_ndim or context.shape[0] not in (1, b) or context.shape[-1] != self.context_dim or tuple(context.shape[2:-1]) != self.arch.context_extra:
+            self.fall_back(f"The model was given {c} input channels and {tuple(context.shape)}-shaped prompts, but the engine takes {self.channels} channels and {(*self.arch.context_extra, self.context_dim)}-wide prompts")
+        if self.takes_y and (not isinstance(y, torch.Tensor) or y.ndim != 2 or y.shape[0] not in (1, b) or y.shape[1] != self.arch.adm_channels):
+            self.fall_back(f"The model was given a conditioning vector of shape {tuple(y.shape) if isinstance(y, torch.Tensor) else None}, which doesn't match the engine's ({b}, {self.arch.adm_channels})")
         ctx_len = context.shape[1]
         refs = (extra_conds or {}).get("ref_latents") or ()
         edit_kw = self._edit_dims(h, w, refs)
@@ -1052,64 +1108,19 @@ class Pass(torch_fallback.TorchFallbackMixin):
             try:
                 extra_conds = self._feeds.prepare_moss_ref_kv(
                     self.weights, extra_conds, self.model.load_device, self.model.model_dtype(),
-                    lora_transitioned=self._lora_transitioned,
+                    lora_transitioned=self._lora_transitioned or bool(self._sched_lora_handles),
                 )
             except Exception as e:
                 self.fall_back(f"Couldn't encode MOSS reference images ({e})", unexpected(e))
-
-        def _unpack(out_t, limit=b):
-            if spec is not None and spec.unpack_output is not None:
-                return spec.unpack_output(self.module, self.arch, out_t[:limit], h, w)
-            return out_t
-
-        def _finish(out_tensor):
-            res = out_tensor[:b].to(x.dtype)
-            if orig_spatial is not None:
-                if len(orig_spatial) == 3:
-                    ot, oh, ow = orig_spatial
-                    res = res[:, :, :ot, :oh, :ow]
-                else:
-                    oh, ow = orig_spatial
-                    res = res[:, :, :oh, :ow]
-            return res
-
-        def _touch_anchor(engine_key):
-            vol_cur = b * h * w
-            self._engine_eval[engine_key] = self._eval_id
-            expired = self._anchor is not None and (self._eval_id - self._last_anchor_eval) > 2
-            if self._anchor is None or expired or vol_cur > self._anchor[4] or (vol_cur == self._anchor[4] and (h, w) == self._anchor[1:3]):
-                if expired:
-                    self._evicts_anchor.clear()
-                self._anchor = (b, h, w, ctx_len, vol_cur)
-                self._last_anchor_eval = self._eval_id
-            elif (h, w) == self._anchor[1:3]:
-                self._last_anchor_eval = self._eval_id
 
         stream = torch.cuda.current_stream(self.model.load_device).cuda_stream
         engine_key = self.model.record.key
         vol = b * h * w
 
-        def _check_finite(out_t):
-            if engine_key not in self.checked:
-                self.checked.add(engine_key)
-                if not torch.isfinite(out_t).all():
-                    self.fall_back("The engine produced NaN/Inf values")
-
-        def _try_dit_out(out_t, mode_name):
-            chk_key = (engine_key, mode_name)
-            if chk_key not in self.shallow_checked:
-                self.shallow_checked.add(chk_key)
-                if not torch.isfinite(out_t).all():
-                    self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
-                    return None
-            self.dit_speed.note_counts(mode_name)
-            _touch_anchor(engine_key)
-            return _finish(out_t)
-
         early, dit_plan, dit_sigma = self._run_dit_speed(
             x, timesteps, context, y, b, h, w, padded, ctx_len,
             edit_kw, refs, extra_conds, cond_or_uncond, skip_blocks, prompt_ids,
-            record, stream, _unpack, _check_finite, _try_dit_out,
+            record, stream, engine_key, orig_spatial,
         )
         if early is not None:
             self._note_trt_call()
@@ -1119,22 +1130,22 @@ class Pass(torch_fallback.TorchFallbackMixin):
         feed = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds, skip_blocks=skip_blocks, profile=profile)
         hack = self._plan_unet_shallow(feed, b, cond_or_uncond, prompt_ids, control)
 
-        out = _unpack(self._infer_with_room(feed, profile, stream, hack, vol=vol))
+        out = self._unpack(self._infer_with_room(feed, profile, stream, hack, vol=vol), h, w, b)
         shallow = bool(hack) and hack[2] is not None and self.schedule is not None
         if not shallow:
-            _check_finite(out)
+            self._check_finite(engine_key, out)
         if shallow and engine_key not in self.shallow_checked:
             self.shallow_checked.add(engine_key)
             if not torch.isfinite(out).all():
                 if self.started is not None:
                     self.started.ran_full()
                 self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
-                out = _unpack(self._infer_with_room(feed, profile, stream, vol=vol))
-                _check_finite(out)
+                out = self._unpack(self._infer_with_room(feed, profile, stream, vol=vol), h, w, b)
+                self._check_finite(engine_key, out)
         self._record_dit_full(dit_plan, x, dit_sigma, out, context, skip_blocks)
-        _touch_anchor(engine_key)
+        self._touch_anchor(engine_key, b, h, w, ctx_len)
         self._note_trt_call()
-        return _finish(out)
+        return self._finish(out, b, x.dtype, orig_spatial)
 
     def _note_trt_call(self):
         self._calls_trt += 1

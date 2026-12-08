@@ -9,6 +9,9 @@ from . import models as dit
 from .. import common
 
 
+_BATCH_INPUTS = frozenset({"y", "guidance", "ref_kv", "ref_tokens", "lq_aligned", "degrade_sigma"})
+
+
 @dataclass(frozen=True)
 class DitSpec:
     kind: str
@@ -46,8 +49,14 @@ class DitSpec:
 
     def __post_init__(self):
         if self.input_names is None:
-            ks = ("sample", "timesteps", "encoder_hidden_states", *self.extra_input_ranks)
-            object.__setattr__(self, "input_names", lambda _a, _ks=ks: list(_ks))
+            ks = tuple(self.extra_input_ranks)
+
+            def _names(arch, _ks=ks):
+                return ["sample", "timesteps", "encoder_hidden_states", *(k for k in _ks if (k != "y" or arch.adm_channels) and (k != "guidance" or arch.has_guidance))]
+
+            object.__setattr__(self, "input_names", _names)
+        if not self.no_batch_repeat and self.extra_input_ranks:
+            object.__setattr__(self, "no_batch_repeat", frozenset(self.extra_input_ranks) - _BATCH_INPUTS)
 
     def detect_arch(self, module, config, ratio):
         if ratio not in (None, self.downscale):
@@ -94,6 +103,27 @@ def _base_trace_inputs(arch, act_dtype, dev, b: int, sample_shape: tuple, s_txt:
         mk(b, s_txt, *arch.context_extra, arch.context_dim, dtype=act_dtype, device=dev),
     ]
     return names, tensors, _base_axes(arch, flat=flat), mk, mk_t, is_meta
+
+
+def _append_trace(names: list, tensors: list, axes: dict, items):
+    for name, tensor, dyn in items:
+        names.append(name)
+        tensors.append(tensor)
+        if dyn:
+            axes[name] = dyn
+    return names, tuple(tensors), axes
+
+
+def _rope5(lengths, rh: int) -> list:
+    return [[1, n, 1, rh, 2] for n in lengths]
+
+
+def _rope6(heights, widths, rh: int, div: int = 16) -> list:
+    return [[1, h // div, w // div, 1, rh, 2] for h, w in zip(heights, widths)]
+
+
+def _max_ref_tokens(profile) -> int:
+    return max(4096, (profile.height[2] // 16) * (profile.width[2] // 16))
 
 
 def _linear_in(mod, fallback: int = 0) -> int:
@@ -144,7 +174,7 @@ def _make_extract_call(ndim: int, *, ctx_ndim: int = 3, t_name: str = "timesteps
         context = kwargs.pop("context", None)
         if x is None or not _valid_base_call(x, timesteps, context, kwargs, ndim=ndim, ctx_ndim=ctx_ndim, allowed=allowed):
             return None
-        extra = {k: kwargs[k] for k in extra_keys if kwargs.get(k)} or None
+        extra = {k: v for k in extra_keys if (v := kwargs.get(k)) is not None and (isinstance(v, torch.Tensor) or bool(v))} or None
         return x, timesteps, context, None, extra, kwargs.get("transformer_options")
 
     return _extract
@@ -167,30 +197,19 @@ def _flat_ops(
     default_s_txt: int = 256,
     tiny_s_txt: int = 6,
 ) -> dict:
-    def _input_names(arch) -> list:
-        names = ["sample", "timesteps", "encoder_hidden_states"]
-        if arch.adm_channels:
-            names.append("y")
-        if arch.has_guidance:
-            names.append("guidance")
-        names.append(rope_name)
-        if with_txt:
-            names.append("rope_txt")
-        return names
-
     def _engine_extra(arch, profile, module, batch) -> dict:
         rh = head_dim_fn(module) // 2
         ns = _flat_token_bounds(profile, arch.downscale * ps)
         out = {
             "sample": [[b, n, arch.in_channels * ps * ps] for b, n in zip(batch, ns)],
-            rope_name: [[1, n, 1, rh, 2] for n in ns],
+            rope_name: _rope5(ns, rh),
         }
         if arch.adm_channels:
             out["y"] = [[b, arch.adm_channels] for b in batch]
         if arch.has_guidance:
             out["guidance"] = [[b] for b in batch]
         if with_txt:
-            out["rope_txt"] = [[1, t, 1, rh, 2] for t in profile.tokens]
+            out["rope_txt"] = _rope5(profile.tokens, rh)
         return out
 
     def _call_extra(s, h, w, ctx_opt, module, *, arch=None, batch: int = 1, img_tokens: int = None) -> dict:
@@ -207,28 +226,20 @@ def _flat_ops(
         n_tok = h_p * h_p
         s_txt = default_s_txt if side is not None else tiny_s_txt
         names, tensors, axes, mk, mk_t, _ = _base_trace_inputs(arch, act_dtype, dev, b, (b, n_tok, arch.in_channels * ps * ps), s_txt, flat=True)
+        items = []
         if arch.adm_channels:
-            names.append("y")
-            tensors.append(mk(b, arch.adm_channels, dtype=act_dtype, device=dev))
-            axes["y"] = {0: "batch"}
+            items.append(("y", mk(b, arch.adm_channels, dtype=act_dtype, device=dev), {0: "batch"}))
         if arch.has_guidance:
-            names.append("guidance")
-            tensors.append(mk_t(b, device=dev, dtype=torch.float32))
-            axes["guidance"] = {0: "batch"}
-        names.append(rope_name)
-        tensors.append(mk(1, n_tok, 1, rh, 2, dtype=torch.float32, device=dev))
-        axes[rope_name] = {1: "img_tokens"}
+            items.append(("guidance", mk_t(b, device=dev, dtype=torch.float32), {0: "batch"}))
+        items.append((rope_name, mk(1, n_tok, 1, rh, 2, dtype=torch.float32, device=dev), {1: "img_tokens"}))
         if with_txt:
-            names.append("rope_txt")
-            tensors.append(mk(1, s_txt, 1, rh, 2, dtype=torch.float32, device=dev))
-            axes["rope_txt"] = {1: "context"}
-        return names, tuple(tensors), axes
+            items.append(("rope_txt", mk(1, s_txt, 1, rh, 2, dtype=torch.float32, device=dev), {1: "context"}))
+        return _append_trace(names, tensors, axes, items)
 
     def _unpack(module, arch, out, h, w):
         return unpack_fn(out, h, w, int(getattr(module, ps_attr, ps) or ps), out_channels(module, arch))
 
     return dict(
-        input_names=_input_names,
         engine_extra_shapes=_engine_extra,
         call_extra_shapes=_call_extra,
         trace_inputs=_trace_inputs,
@@ -257,9 +268,12 @@ def _head_dim_anima(module) -> int:
     return 128
 
 
-def _anima_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None):
+def _anima_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     refs = (extra_conds or {}).get("ref_latents") or ()
-    feed["sample"], feed["rope"] = dit.anima_pack_and_rope(module, feed["sample"], refs, device, rope_cache)
+    x = feed["sample"]
+    if dtype is not None and (x.dtype != dtype or x.device != device):
+        x = x.to(device=device, dtype=dtype)
+    feed["sample"], feed["rope"] = dit.anima_pack_and_rope(module, x, refs, device, rope_cache)
 
 
 def _detect_moss(module, config):
@@ -285,18 +299,17 @@ def _moss_layers(module) -> int:
 
 def _moss_hidden_dim(module) -> int:
     if module is not None and getattr(module, "layers", None):
-        return int(getattr(module.layers[0], "num_heads", 32)) * _head_dim_moss(module)
+        return int(getattr(module.layers[0], "num_heads", 24)) * _head_dim_moss(module)
     return 3072
 
 
 def _moss_engine_extra(arch, profile, module, batch) -> dict:
     rh, n_layers, hidden_dim = _head_dim_moss(module) // 2, _moss_layers(module), _moss_hidden_dim(module)
-    max_ref = max(4096, (profile.height[2] // 16) * (profile.width[2] // 16))
     return {
-        "rope_img": [[1, h // 16, w // 16, 1, rh, 2] for h, w in zip(profile.height, profile.width)],
-        "rope_txt": [[1, t, 1, rh, 2] for t in profile.tokens],
+        "rope_img": _rope6(profile.height, profile.width, rh),
+        "rope_txt": _rope5(profile.tokens, rh),
         "skip": [[n_layers] for _ in range(3)],
-        "ref_kv": [[1, n_layers, 2, 0, hidden_dim], [1, n_layers, 2, 0, hidden_dim], [batch[2], n_layers, 2, max_ref, hidden_dim]],
+        "ref_kv": [[1, n_layers, 2, 0, hidden_dim], [1, n_layers, 2, 0, hidden_dim], [batch[2], n_layers, 2, _max_ref_tokens(profile), hidden_dim]],
     }
 
 
@@ -314,32 +327,32 @@ def _moss_trace_inputs(arch, module, act_dtype, dev, side=None):
     rh, n_layers, hidden_dim = _head_dim_moss(module) // 2, _moss_layers(module), _moss_hidden_dim(module)
     b, h_lat, s_txt, n_ref = (1, side, 256, 0) if side is not None else (2, 4, 6, 2)
     names, tensors, axes, mk, _, is_meta = _base_trace_inputs(arch, act_dtype, dev, b, (b, arch.in_channels, h_lat, h_lat), s_txt)
-    tensors.extend((
-        mk(1, h_lat, h_lat, 1, rh, 2, dtype=torch.float32, device=dev),
-        mk(1, s_txt, 1, rh, 2, dtype=torch.float32, device=dev),
-        (torch.empty if is_meta else torch.zeros)(n_layers, dtype=torch.bool, device=dev),
-        (torch.empty if (is_meta or n_ref == 0) else torch.randn)(1, n_layers, 2, n_ref, hidden_dim, dtype=act_dtype, device=dev),
+    return _append_trace(names, tensors, axes, (
+        ("rope_img", mk(1, h_lat, h_lat, 1, rh, 2, dtype=torch.float32, device=dev), {1: "height", 2: "width"}),
+        ("rope_txt", mk(1, s_txt, 1, rh, 2, dtype=torch.float32, device=dev), {1: "context"}),
+        ("skip", (torch.empty if is_meta else torch.zeros)(n_layers, dtype=torch.bool, device=dev), None),
+        ("ref_kv", (torch.empty if (is_meta or n_ref == 0) else torch.randn)(1, n_layers, 2, n_ref, hidden_dim, dtype=act_dtype, device=dev), {0: "ref_b", 3: "ref_tokens"}),
     ))
-    names.extend(("rope_img", "rope_txt", "skip", "ref_kv"))
-    axes.update(rope_img={1: "height", 2: "width"}, rope_txt={1: "context"}, ref_kv={0: "ref_b", 3: "ref_tokens"})
-    return names, tuple(tensors), axes
 
 
-def _moss_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None):
+def _moss_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     ec = extra_conds or {}
+    dt = dtype or feed["sample"].dtype
     feed["rope_img"], feed["rope_txt"] = dit.moss_rope(module, h, w, feed["encoder_hidden_states"].shape[1], device, rope_cache, f_offset=int(ec.get("f_offset", 0)))
     feed["skip"] = dit.no_skip(_moss_layers(module), device, rope_cache)
     rkv = ec.get("ref_kv")
     if rkv is not None and rkv.shape[0] > 1:
         rkv = dit.match_batch(rkv, feed["sample"].shape[0])
-    feed["ref_kv"] = rkv if rkv is not None else dit.moss_empty_ref_kv(_moss_layers(module), _moss_hidden_dim(module), feed["sample"].dtype, device, rope_cache)
+    feed["ref_kv"] = rkv if rkv is not None else dit.moss_empty_ref_kv(_moss_layers(module), _moss_hidden_dim(module), dt, device, rope_cache)
 
 
-def _make_detect_flux(ps: int, default_ctx: int, *, check_flux1: bool = False):
+def _make_detect_flux(ps: int, default_ctx: int, *, check_flux1: bool = False, is_chroma: bool = False):
     p2 = ps * ps
 
     def _detect(module, config):
         if getattr(module, "patch_size", config.get("patch_size", ps)) != ps or not getattr(module, "double_blocks", None):
+            return None
+        if is_chroma and not hasattr(module, "final_layer"):
             return None
         if check_flux1 and (getattr(module, "global_modulation", False) or getattr(module, "txt_ids_dims", None)):
             return None
@@ -351,8 +364,8 @@ def _make_detect_flux(ps: int, default_ctx: int, *, check_flux1: bool = False):
         return dict(
             in_channels=in_c,
             context_dim=int(ctx),
-            adm_channels=int(getattr(module, "vec_in_dim", 0) or 0),
-            has_guidance=bool(getattr(module, "guidance_embed", False)),
+            adm_channels=0 if is_chroma else int(getattr(module, "vec_in_dim", 0) or 0),
+            has_guidance=True if is_chroma else bool(getattr(module, "guidance_embed", False)),
             **_out_ch_extra(in_c, out_c),
         )
 
@@ -376,10 +389,13 @@ def _make_flux_trace_forward(with_txt: bool):
 
 
 def _flux_runtime_feed(with_txt: bool):
-    def _feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None):
+    def _feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
         ec = extra_conds or {}
+        x = feed["sample"]
+        if dtype is not None and (x.dtype != dtype or x.device != device):
+            x = x.to(device=device, dtype=dtype)
         img_all, rope_img, rope_txt = dit.flux_pack_and_rope(
-            module, feed["sample"], ec.get("ref_latents") or (), feed["encoder_hidden_states"].shape[1], device, rope_cache,
+            module, x, ec.get("ref_latents") or (), feed["encoder_hidden_states"].shape[1], device, rope_cache,
             with_txt=with_txt, ref_method=ec.get("ref_latents_method"),
         )
         feed["sample"], feed["rope_img"] = img_all, rope_img
@@ -410,22 +426,10 @@ def _flux_extract_call(module, arch, x, timestep, context, y=None, guidance=None
     return x, timestep, context, y if arch.adm_channels else None, extra or None, transformer_options
 
 
-def _detect_chroma(module, config):
-    if getattr(module, "patch_size", config.get("patch_size", 2)) != 2 or not getattr(module, "double_blocks", None) or not hasattr(module, "final_layer"):
-        return None
-    raw_in, raw_out = getattr(module, "in_channels", 0), getattr(module, "out_channels", 0)
-    ctx = _linear_in(getattr(module, "txt_in", None), config.get("context_in_dim", 4096))
-    if not (common.is_int(raw_in, 4) and raw_in % 4 == 0 and common.is_int(raw_out, 4) and raw_out % 4 == 0 and common.is_int(ctx, 1)):
-        return None
-    in_c, out_c = int(raw_in) // 4, int(raw_out) // 4
-    return dict(in_channels=in_c, context_dim=int(ctx), has_guidance=True, **_out_ch_extra(in_c, out_c))
-
-
 def _chroma_engine_extra(arch, profile, module, batch) -> dict:
-    rh = _pe_head_dim(module) // 2
     return {
         "guidance": [[b] for b in batch],
-        "rope_img": [[1, h // 16, w // 16, 1, rh, 2] for h, w in zip(profile.height, profile.width)],
+        "rope_img": _rope6(profile.height, profile.width, _pe_head_dim(module) // 2),
     }
 
 
@@ -437,13 +441,13 @@ def _chroma_trace_inputs(arch, module, act_dtype, dev, side=None):
     rh = _pe_head_dim(module) // 2
     b, h_p, s_txt = (1, side // 2, 256) if side is not None else (2, 4, 6)
     names, tensors, axes, mk, mk_t, _ = _base_trace_inputs(arch, act_dtype, dev, b, (b, arch.in_channels, h_p * 2, h_p * 2), s_txt)
-    tensors.extend((mk_t(b, device=dev, dtype=torch.float32), mk(1, h_p, h_p, 1, rh, 2, dtype=torch.float32, device=dev)))
-    names.extend(("guidance", "rope_img"))
-    axes.update(guidance={0: "batch"}, rope_img={1: "patch_h", 2: "patch_w"})
-    return names, tuple(tensors), axes
+    return _append_trace(names, tensors, axes, (
+        ("guidance", mk_t(b, device=dev, dtype=torch.float32), {0: "batch"}),
+        ("rope_img", mk(1, h_p, h_p, 1, rh, 2, dtype=torch.float32, device=dev), {1: "patch_h", 2: "patch_w"}),
+    ))
 
 
-def _chroma_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None):
+def _chroma_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     feed["rope_img"] = dit.chroma_rope(module, h, w, device, rope_cache)
 
 
@@ -466,8 +470,17 @@ def _detect_lumina2(module, config):
     return dict(in_channels=int(in_ch), context_dim=int(ctx))
 
 
-def _lumina2_pad_m(arch, module):
-    return getattr(module, "pad_tokens_multiple", None) if module is not None else (32 if getattr(arch, "family", None) == "ZImage" else None)
+def _lumina2_pad_m(arch, module, s: dict = None):
+    if module is not None:
+        return getattr(module, "pad_tokens_multiple", None)
+    if s is not None:
+        padded = any(
+            s["rope_cap"][i][1] != s["encoder_hidden_states"][i][1]
+            or s["rope_img"][i][1] != (s["sample"][i][-2] // 2) * (s["sample"][i][-1] // 2)
+            for i in range(3)
+        )
+        return 32 if padded else None
+    return 32 if getattr(arch, "family", None) == "ZImage" else None
 
 
 def _head_dim_lumina2(module) -> int:
@@ -477,13 +490,13 @@ def _head_dim_lumina2(module) -> int:
 def _lumina2_engine_extra(arch, profile, module, batch) -> dict:
     rh, pad_m = _head_dim_lumina2(module) // 2, _lumina2_pad_m(arch, module)
     return {
-        "rope_cap": [[1, dit._pad_mult(t, pad_m), 1, rh, 2] for t in profile.tokens],
-        "rope_img": [[1, dit._pad_mult((h // 16) * (w // 16), pad_m), 1, rh, 2] for h, w in zip(profile.height, profile.width)],
+        "rope_cap": _rope5((dit._pad_mult(t, pad_m) for t in profile.tokens), rh),
+        "rope_img": _rope5((dit._pad_mult((h // 16) * (w // 16), pad_m) for h, w in zip(profile.height, profile.width)), rh),
     }
 
 
 def _lumina2_call_extra(s, h, w, ctx_opt, module, *, arch=None, batch: int = 1) -> dict:
-    pad_m = _lumina2_pad_m(arch, module)
+    pad_m = _lumina2_pad_m(arch, module, s)
     return {
         "rope_cap": (1, dit._pad_mult(ctx_opt, pad_m), 1, s["rope_cap"][0][3], 2),
         "rope_img": (1, dit._pad_mult((h // 2) * (w // 2), pad_m), 1, s["rope_img"][0][3], 2),
@@ -494,16 +507,13 @@ def _lumina2_trace_inputs(arch, module, act_dtype, dev, side=None):
     rh, pad_m = _head_dim_lumina2(module) // 2, _lumina2_pad_m(arch, module)
     b, h_p, s_txt = (1, side // 2, 256) if side is not None else (2, 4, 6)
     names, tensors, axes, mk, _, _ = _base_trace_inputs(arch, act_dtype, dev, b, (b, arch.in_channels, h_p * 2, h_p * 2), s_txt)
-    tensors.extend((
-        mk(1, dit._pad_mult(s_txt, pad_m), 1, rh, 2, dtype=torch.float32, device=dev),
-        mk(1, dit._pad_mult(h_p * h_p, pad_m), 1, rh, 2, dtype=torch.float32, device=dev),
+    return _append_trace(names, tensors, axes, (
+        ("rope_cap", mk(1, dit._pad_mult(s_txt, pad_m), 1, rh, 2, dtype=torch.float32, device=dev), {1: "cap_pad"}),
+        ("rope_img", mk(1, dit._pad_mult(h_p * h_p, pad_m), 1, rh, 2, dtype=torch.float32, device=dev), {1: "img_pad"}),
     ))
-    names.extend(("rope_cap", "rope_img"))
-    axes.update(rope_cap={1: "cap_pad"}, rope_img={1: "img_pad"})
-    return names, tuple(tensors), axes
 
 
-def _lumina2_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None):
+def _lumina2_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     feed["rope_cap"], feed["rope_img"] = dit.lumina2_rope(module, h, w, feed["encoder_hidden_states"].shape[1], device, rope_cache)
 
 
@@ -518,10 +528,13 @@ def _detect_qwen(module, config):
     return dict(in_channels=in_c, context_dim=int(ctx), **_out_ch_extra(in_c, int(out_ch)))
 
 
-def _qwen_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None):
+def _qwen_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     ec = extra_conds or {}
+    x = feed["sample"]
+    if dtype is not None and (x.dtype != dtype or x.device != device):
+        x = x.to(device=device, dtype=dtype)
     feed["sample"], feed["rope_img"], feed["rope_txt"] = dit.qwen_pack_and_rope(
-        module, feed["sample"], ec.get("ref_latents") or (), feed["encoder_hidden_states"].shape[1], device, rope_cache, ref_method=ec.get("ref_latents_method"),
+        module, x, ec.get("ref_latents") or (), feed["encoder_hidden_states"].shape[1], device, rope_cache, ref_method=ec.get("ref_latents_method"),
     )
 
 
@@ -538,12 +551,12 @@ def _detect_qwen21(module, config):
 
 def _qwen21_engine_extra(arch, profile, module, batch) -> dict:
     rh = _pe_head_dim(module) // 2
-    max_ref = max(4096, (profile.height[2] // 16) * (profile.width[2] // 16))
+    max_ref = _max_ref_tokens(profile)
     t_lo, t_opt, t_hi = profile.tokens
     l_hi = t_hi + max_ref
     return {
-        "rope_img": [[1, h // 16, w // 16, 1, rh, 2] for h, w in zip(profile.height, profile.width)],
-        "rope_txt": [[1, t_lo, 1, rh, 2], [1, t_opt, 1, rh, 2], [1, l_hi, 1, rh, 2]],
+        "rope_img": _rope6(profile.height, profile.width, rh),
+        "rope_txt": _rope5((t_lo, t_opt, l_hi), rh),
         "ref_tokens": [[1, 1, arch.in_channels], [1, 1, arch.in_channels], [batch[2], max_ref, arch.in_channels]],
         "prefix_gather": [[t_lo], [t_opt], [l_hi]],
         "prefix_mask": [[1, 1, t_lo, t_lo], [1, 1, t_opt, t_opt], [1, 1, l_hi, l_hi]],
@@ -566,29 +579,20 @@ def _qwen21_trace_inputs(arch, module, act_dtype, dev, side=None):
     b, h_lat, s_txt, n_ref = (1, side, 256, 1) if side is not None else (2, 4, 6, 2)
     l_pref = s_txt if side is not None else (s_txt + n_ref)
     names, tensors, axes, mk, _, is_meta = _base_trace_inputs(arch, act_dtype, dev, b, (b, arch.in_channels, h_lat, h_lat), s_txt)
-    tensors.extend((
-        mk(1, h_lat, h_lat, 1, rh, 2, dtype=torch.float32, device=dev),
-        mk(1, l_pref, 1, rh, 2, dtype=torch.float32, device=dev),
-        mk(1, n_ref, arch.in_channels, dtype=act_dtype, device=dev),
-        torch.empty(l_pref, dtype=torch.int64, device=dev) if is_meta else torch.arange(l_pref, dtype=torch.int64, device=dev),
-        (torch.empty if is_meta else torch.zeros)(1, 1, l_pref, l_pref, dtype=act_dtype, device=dev),
+    return _append_trace(names, tensors, axes, (
+        ("rope_img", mk(1, h_lat, h_lat, 1, rh, 2, dtype=torch.float32, device=dev), {1: "height", 2: "width"}),
+        ("rope_txt", mk(1, l_pref, 1, rh, 2, dtype=torch.float32, device=dev), {1: "prefix_len"}),
+        ("ref_tokens", mk(1, n_ref, arch.in_channels, dtype=act_dtype, device=dev), {0: "ref_b", 1: "ref_tokens"}),
+        ("prefix_gather", torch.empty(l_pref, dtype=torch.int64, device=dev) if is_meta else torch.arange(l_pref, dtype=torch.int64, device=dev), {0: "prefix_len"}),
+        ("prefix_mask", (torch.empty if is_meta else torch.zeros)(1, 1, l_pref, l_pref, dtype=act_dtype, device=dev), {2: "prefix_len", 3: "prefix_len"}),
     ))
-    names.extend(("rope_img", "rope_txt", "ref_tokens", "prefix_gather", "prefix_mask"))
-    axes.update(
-        rope_img={1: "height", 2: "width"},
-        rope_txt={1: "prefix_len"},
-        ref_tokens={0: "ref_b", 1: "ref_tokens"},
-        prefix_gather={0: "prefix_len"},
-        prefix_mask={2: "prefix_len", 3: "prefix_len"},
-    )
-    return names, tuple(tensors), axes
 
 
-def _qwen21_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None):
+def _qwen21_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     ec = extra_conds or {}
     out = dit.qwen21_edit_inputs(
         module, h, w, feed["encoder_hidden_states"].shape[1], ec.get("ref_latents") or (), ec.get("image_slots"),
-        arch.in_channels, feed["sample"].dtype, device, rope_cache,
+        arch.in_channels, dtype or feed["sample"].dtype, device, rope_cache,
     )
     if out["ref_tokens"].shape[0] > 1:
         out["ref_tokens"] = dit.match_batch(out["ref_tokens"], feed["sample"].shape[0])
@@ -606,9 +610,12 @@ def _detect_krea2(module, config):
     return dict(in_channels=int(in_ch), context_dim=int(ctx), context_extra=(int(txt_layers),))
 
 
-def _krea2_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None):
+def _krea2_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     refs = (extra_conds or {}).get("ref_latents") or ()
-    feed["sample"], feed["rope_img"] = dit.krea2_pack_and_rope(module, feed["sample"], refs, device, rope_cache)
+    x = feed["sample"]
+    if dtype is not None and (x.dtype != dtype or x.device != device):
+        x = x.to(device=device, dtype=dtype)
+    feed["sample"], feed["rope_img"] = dit.krea2_pack_and_rope(module, x, refs, device, rope_cache)
 
 
 def _detect_pid(module, config):
@@ -664,9 +671,9 @@ def _pid_engine_extra(arch, profile, module, batch) -> dict:
     return {
         "lq_aligned": [[b, lq_ch, h_s, w_s] for b, h_s, w_s in zip(batch, hs, ws)],
         "degrade_sigma": [[b] for b in batch],
-        "rope_patch": [[1, l, 1, rh_p, 2] for l in ls],
-        "rope_pit": [[1, l, 1, rh_pit, 2] for l in ls],
-        "rope_txt": [[1, min(t, txt_max), 1, rh_p, 2] for t in profile.tokens],
+        "rope_patch": _rope5(ls, rh_p),
+        "rope_pit": _rope5(ls, rh_pit),
+        "rope_txt": _rope5((min(t, txt_max) for t in profile.tokens), rh_p),
         "pix_pos_w": [[1, 1, w, half_pix] for w in profile.width],
         "pix_pos_h": [[1, h, 1, half_pix] for h in profile.height],
     }
@@ -696,46 +703,45 @@ def _pid_trace_inputs(arch, module, act_dtype, dev, side=None):
     l_txt = min(128 if side is not None else 8, txt_max)
     rh_p, rh_pit, half_pix, lq_ch = _head_dim_pid(module) // 2, _pit_head_dim_pid(module) // 2, _pid_pixel_dim(module) // 2, _pid_lq_in_ch(module)
     names, tensors, axes, mk, mk_t, _ = _base_trace_inputs(arch, act_dtype, dev, b, (b, arch.in_channels, h, w), l_txt)
-    tensors.extend((
-        mk(b, lq_ch, hs, ws, dtype=act_dtype, device=dev),
-        mk_t(b, device=dev, dtype=torch.float32),
-        mk(1, l_img, 1, rh_p, 2, dtype=torch.float32, device=dev),
-        mk(1, l_img, 1, rh_pit, 2, dtype=torch.float32, device=dev),
-        mk(1, l_txt, 1, rh_p, 2, dtype=torch.float32, device=dev),
-        mk(1, 1, w, half_pix, dtype=act_dtype, device=dev),
-        mk(1, h, 1, half_pix, dtype=act_dtype, device=dev),
+    return _append_trace(names, tensors, axes, (
+        ("lq_aligned", mk(b, lq_ch, hs, ws, dtype=act_dtype, device=dev), {0: "batch", 2: "patch_h", 3: "patch_w"}),
+        ("degrade_sigma", mk_t(b, device=dev, dtype=torch.float32), {0: "batch"}),
+        ("rope_patch", mk(1, l_img, 1, rh_p, 2, dtype=torch.float32, device=dev), {1: "img_tokens"}),
+        ("rope_pit", mk(1, l_img, 1, rh_pit, 2, dtype=torch.float32, device=dev), {1: "img_tokens"}),
+        ("rope_txt", mk(1, l_txt, 1, rh_p, 2, dtype=torch.float32, device=dev), {1: "context"}),
+        ("pix_pos_w", mk(1, 1, w, half_pix, dtype=act_dtype, device=dev), {2: "width"}),
+        ("pix_pos_h", mk(1, h, 1, half_pix, dtype=act_dtype, device=dev), {1: "height"}),
     ))
-    names.extend(("lq_aligned", "degrade_sigma", "rope_patch", "rope_pit", "rope_txt", "pix_pos_w", "pix_pos_h"))
-    axes.update(
-        lq_aligned={0: "batch", 2: "patch_h", 3: "patch_w"},
-        degrade_sigma={0: "batch"},
-        rope_patch={1: "img_tokens"},
-        rope_pit={1: "img_tokens"},
-        rope_txt={1: "context"},
-        pix_pos_w={2: "width"},
-        pix_pos_h={1: "height"},
-    )
-    return names, tuple(tensors), axes
 
 
-def _pid_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None):
+def _pid_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     x = feed["sample"]
-    b, dt = x.shape[0], x.dtype
+    b, dt = x.shape[0], dtype or x.dtype
     ps = _pid_patch_size(module, arch)
     hs, ws = h // ps, w // ps
     l_txt = int(feed["encoder_hidden_states"].shape[1])
     ec = extra_conds or {}
     lq, ds = ec.get("lq_latent"), ec.get("degrade_sigma")
     if lq is not None and ds is not None:
-        lq_al = dit.match_batch(dit.pid_align_lq(module.lq_proj, lq.to(device=device, dtype=dt), hs, ws), b)
-        ds_t = dit.match_batch(torch.as_tensor(ds, device=device, dtype=torch.float32).reshape(-1), b)
+        if isinstance(ds, torch.Tensor):
+            lq_base, ds_base = dit._cached_tensors(
+                rope_cache, "pid_lq", (lq, ds), (id(module.lq_proj), hs, ws, str(dt), str(device)),
+                lambda: (dit.pid_align_lq(module.lq_proj, lq.to(device=device, dtype=dt), hs, ws).contiguous(), ds.to(device=device, dtype=torch.float32).reshape(-1).contiguous()),
+            )
+        else:
+            lq_base, ds_base = dit._cached_tensors(
+                rope_cache, "pid_lq", (lq,), (id(module.lq_proj), hs, ws, float(ds), str(dt), str(device)),
+                lambda: (dit.pid_align_lq(module.lq_proj, lq.to(device=device, dtype=dt), hs, ws).contiguous(), torch.tensor([float(ds)], device=device, dtype=torch.float32)),
+            )
+        lq_al = dit.match_batch(lq_base, b)
+        ds_t = dit.match_batch(ds_base, b)
     else:
         gen = torch.Generator(device=device).manual_seed(0)
         lq_al = torch.randn((b, _pid_lq_in_ch(module), hs, ws), generator=gen, device=device, dtype=dt)
         ds_t = torch.full((b,), 0.5, device=device, dtype=torch.float32)
     r_patch, r_pit, r_txt = dit.pid_ropes(module, hs, ws, l_txt, device, rope_cache)
     pix_w, pix_h = dit.pid_pixel_pos(module, h, w, dt, device, rope_cache)
-    feed.update(lq_aligned=lq_al.contiguous(), degrade_sigma=ds_t.contiguous(), rope_patch=r_patch, rope_pit=r_pit, rope_txt=r_txt, pix_pos_w=pix_w, pix_pos_h=pix_h)
+    feed.update(lq_aligned=lq_al, degrade_sigma=ds_t, rope_patch=r_patch, rope_pit=r_pit, rope_txt=r_txt, pix_pos_w=pix_w, pix_pos_h=pix_h)
 
 
 def _pid_extract_call(module, arch, x, timesteps, context=None, attention_mask=None, transformer_options={}, **kwargs):
@@ -784,7 +790,6 @@ SPECS = {
             fp4_fp8_fallback_suffixes=(".v_proj.weight",),
             calib_shape=(16, 16, 16, 0.25),
             extra_input_ranks={"rope": 5},
-            no_batch_repeat=frozenset({"rope"}),
             edit_mode="flat_tokens",
             detect=_detect_anima,
             trace_forward=dit.anima_traceable_forward,
@@ -807,7 +812,6 @@ SPECS = {
             sibling_groups=(("proj", ("q", "k", "v")), ("*", ("ffn_up", "ffn_gate"))),
             calib_shape=(8, 8, 32, 2.0),
             extra_input_ranks={"rope_img": 6, "rope_txt": 5, "skip": 1, "ref_kv": 5},
-            no_batch_repeat=frozenset({"rope_img", "rope_txt", "skip"}),
             skip_blocks=("dit", "single_block"),
             edit_mode="ref_kv",
             detect=_detect_moss,
@@ -831,13 +835,12 @@ SPECS = {
             sibling_groups=(("*", ("gate_proj", "up_proj")),),
             calib_shape=(16, 16, 16, 1.0),
             extra_input_ranks={"y": 2, "guidance": 1, "rope_img": 5},
-            no_batch_repeat=frozenset({"rope_img"}),
             edit_mode="flat_tokens",
             detect=_make_detect_flux(2, 4096, check_flux1=True),
             trace_forward=_make_flux_trace_forward(with_txt=False),
             runtime_extra_feed=_flux_runtime_feed(with_txt=False),
             extract_call=_flux_extract_call,
-            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=dit.flux_unpack, with_txt=False),
+            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=dit.unpack_flat_2d, with_txt=False),
         ),
         DitSpec(
             kind="flux2",
@@ -853,13 +856,12 @@ SPECS = {
             sibling_groups=(("*", ("gate_proj", "up_proj")),),
             calib_shape=(8, 8, 32, 1.0),
             extra_input_ranks={"y": 2, "guidance": 1, "rope_img": 5, "rope_txt": 5},
-            no_batch_repeat=frozenset({"rope_img", "rope_txt"}),
             edit_mode="flat_tokens",
             detect=_make_detect_flux(1, 7680),
             trace_forward=_make_flux_trace_forward(with_txt=True),
             runtime_extra_feed=_flux_runtime_feed(with_txt=True),
             extract_call=_flux_extract_call,
-            **_flat_ops(ps=1, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=dit.flux_unpack, with_txt=True),
+            **_flat_ops(ps=1, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=dit.unpack_flat_2d, with_txt=True),
         ),
         DitSpec(
             kind="chroma",
@@ -873,8 +875,7 @@ SPECS = {
             int8_skip_substrings=("img_mlp.2", "txt_mlp.2", "linear2"),
             calib_shape=(16, 16, 16, 1.0),
             extra_input_ranks={"guidance": 1, "rope_img": 6},
-            no_batch_repeat=frozenset({"rope_img"}),
-            detect=_detect_chroma,
+            detect=_make_detect_flux(2, 4096, is_chroma=True),
             engine_extra_shapes=_chroma_engine_extra,
             call_extra_shapes=_chroma_call_extra,
             trace_inputs=_chroma_trace_inputs,
@@ -895,7 +896,6 @@ SPECS = {
             sibling_groups=(("feed_forward", ("w1", "w3")),),
             calib_shape=(16, 16, 32, 1.0),
             extra_input_ranks={"rope_cap": 5, "rope_img": 5},
-            no_batch_repeat=frozenset({"rope_cap", "rope_img"}),
             detect=_detect_lumina2,
             engine_extra_shapes=_lumina2_engine_extra,
             call_extra_shapes=_lumina2_call_extra,
@@ -919,13 +919,12 @@ SPECS = {
             sibling_groups=(("attn", ("add_q_proj", "add_k_proj", "add_v_proj")),),
             calib_shape=(16, 16, 16, 1.0),
             extra_input_ranks={"rope_img": 5, "rope_txt": 5},
-            no_batch_repeat=frozenset({"rope_img", "rope_txt"}),
             edit_mode="flat_tokens",
             detect=_detect_qwen,
             trace_forward=dit.qwen_traceable_forward,
             runtime_extra_feed=_qwen_runtime_feed,
             extract_call=_make_extract_call(5, pos_names=("attention_mask", "guidance", "transformer_options", "control"), extra_keys=("ref_latents_method",)),
-            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=dit.qwen_unpack, with_txt=True),
+            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=lambda *a: dit.unpack_flat_2d(*a, unsqueeze_t=True), with_txt=True),
         ),
         DitSpec(
             kind="qwen21",
@@ -942,7 +941,6 @@ SPECS = {
             sibling_groups=(("img_mlp", ("proj", "gate_layer")),),
             calib_shape=(8, 8, 32, 1.0),
             extra_input_ranks={"rope_img": 6, "rope_txt": 5, "ref_tokens": 3, "prefix_gather": 1, "prefix_mask": 4},
-            no_batch_repeat=frozenset({"rope_img", "rope_txt", "prefix_gather", "prefix_mask"}),
             edit_mode="prefix_gather",
             detect=_detect_qwen21,
             engine_extra_shapes=_qwen21_engine_extra,
@@ -967,13 +965,12 @@ SPECS = {
             sibling_groups=(("attn", ("wq", "wk", "wv", "gate")), ("mlp", ("gate", "up"))),
             calib_shape=(16, 16, 16, 1.0),
             extra_input_ranks={"rope_img": 5},
-            no_batch_repeat=frozenset({"rope_img"}),
             edit_mode="flat_tokens",
             detect=_detect_krea2,
             trace_forward=dit.krea2_traceable_forward,
             runtime_extra_feed=_krea2_runtime_feed,
             extract_call=_make_extract_call(5, ctx_ndim=4, pos_names=("attention_mask", "transformer_options")),
-            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=dit.krea2_unpack, ps_attr="patch"),
+            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=lambda *a: dit.unpack_flat_2d(*a, unsqueeze_t=True, trailing=True), ps_attr="patch"),
         ),
         DitSpec(
             kind="pid",
@@ -990,7 +987,6 @@ SPECS = {
             sibling_groups=(("*", ("w1", "w3")),),
             calib_shape=(256, 256, 32, 1.0),
             extra_input_ranks={"lq_aligned": 4, "degrade_sigma": 1, "rope_patch": 5, "rope_pit": 5, "rope_txt": 5, "pix_pos_w": 4, "pix_pos_h": 4},
-            no_batch_repeat=frozenset({"rope_patch", "rope_pit", "rope_txt", "pix_pos_w", "pix_pos_h"}),
             allow_replicate_conv=True,
             max_tokens=300,
             detect=_detect_pid,
@@ -1034,16 +1030,4 @@ def edit_dims(spec, h: int, w: int, refs=()) -> dict:
 
 
 def out_channels(module, arch) -> int:
-    fallback = arch.out_channels or arch.in_channels
-    if module is None:
-        return fallback
-    if arch.kind in ("flux", "chroma"):
-        ps = int(getattr(module, "patch_size", 2) or 2)
-        raw_out = getattr(module, "out_channels", None)
-        if common.is_int(raw_out, 1) and raw_out % (ps * ps) == 0:
-            return int(raw_out) // (ps * ps)
-    for attr in ("out_channels", "channels", "latent_channels"):
-        val = getattr(module, attr, None)
-        if common.is_int(val, 1):
-            return int(val)
-    return fallback
+    return arch.out_channels or arch.in_channels

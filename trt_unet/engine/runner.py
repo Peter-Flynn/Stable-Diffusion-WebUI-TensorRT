@@ -71,12 +71,15 @@ def _is_packed_4bit(trt_dtype) -> bool:
     return trt_dtype is not None and trt_dtype in (_TRT_INT4, _TRT_FP4)
 
 
+_QUANT_KINDS = {_TRT_INT8: quant.INT8, _TRT_INT4: quant.INT4, _TRT_FP4: quant.FP4}
+
+
 def _quant_kind(trt_dtype, scale_dtype=None):
     if trt_dtype is None:
         return None
     if trt_dtype == _TRT_FP8:
         return quant.MXFP8 if scale_dtype is not None and scale_dtype in (_TRT_E8M0, _TRT_UINT8) else quant.FP8
-    return {_TRT_INT8: quant.INT8, _TRT_INT4: quant.INT4, _TRT_FP4: quant.FP4}.get(trt_dtype)
+    return _QUANT_KINDS.get(trt_dtype)
 
 
 def _proto_nbytes(proto) -> int:
@@ -290,15 +293,19 @@ class Engine:
     def _drop_alt(self):
         alt, self._alt = self._alt, None
         if alt is not None:
-            self._release_alt(alt)
+            alt.unload()
 
-    @staticmethod
-    def _release_alt(alt):
-        alt._drop_context()
-        alt.engine = None
-        if alt.extra:
-            gpu.unloaded(alt.owner, alt.extra)
-            alt.extra = 0
+    def _teardown_native(self):
+        if self._alt is not None or self.context is not None or self.engine is not None:
+            dev = common.device()
+            with common.on_device(dev), gpu.owner(self.owner), gpu.synced_free(dev):
+                self._drop_alt()
+                self.context = None  # before the engine it belongs to
+                self._profiler = None
+                self.engine = None
+        if self.extra:
+            gpu.unloaded(self.owner, self.extra)
+            self.extra = 0
 
     def _reset_context_state(self):
         self._drop_graph()
@@ -325,6 +332,8 @@ class Engine:
 
     def load(self, serialized=None) -> float:
         start = time.perf_counter()
+        self._drop_graph()
+        self._teardown_native()
         LOGGER.clear()
         with contextlib.ExitStack() as stack:
             plan = serialized
@@ -362,8 +371,6 @@ class Engine:
                     self.weight_names = list(trt.Refitter(self.engine, LOGGER).get_all_weights())
                 if version is not None:
                     _weight_names_cache[self.plan_path] = (version, tuple(self.weight_names))
-        self._drop_alt()
-        self.context = None  # created on first use, after the weights are refitted in
         self._last_evicted_key = None
         self._calls_on_key = 0
         self._graph_failed.clear()
@@ -422,6 +429,7 @@ class Engine:
             with common.on_device(dev), gpu.owner(self.owner), gpu.synced_free(dev):
                 before = gpu.ledger(self.owner)
                 self.context = None
+                self._profiler = None
                 freed = min(self.extra, max(0, before - gpu.ledger(self.owner)))
                 if freed:
                     self.extra -= freed
@@ -433,18 +441,11 @@ class Engine:
         self._last_evicted_key = None
         self._calls_on_key = 0
         self._graph_failed.clear()
-        if self._alt is not None or self.context is not None or self.engine is not None:
-            dev = common.device()
-            with common.on_device(dev), gpu.owner(self.owner), gpu.synced_free(dev):
-                self._drop_alt()
-                self.context = None  # before the engine it belongs to
-                self.engine = None
+        self._teardown_native()
         self._reset_context_state()
         self._zero_buf = None
-        self.arena.release()
-        if self.extra:
-            gpu.unloaded(self.owner, self.extra)
-            self.extra = 0
+        if not self._is_twin:
+            self.arena.release()
 
     def serialize(self):
         with common.on_device():
@@ -686,7 +687,7 @@ class Engine:
                 ctx.set_tensor_address(name, ptr)
                 bound[name] = ptr
         if not stream and dev.type == "cuda":
-            self._record_streams((_exec_entry(dev)[0],), (*feed.values(), *outputs.values(), self._zero_buf, self.arena.memory))
+            self._record_streams((_exec_entry(dev)[0],), (*(feed[n] for n, _ in self._inputs), *outputs.values(), self._zero_buf, self.arena.memory))
         LOGGER.clear()
         with _non_default_stream(dev, stream) as run_stream, (
             contextlib.nullcontext() if self.ran else self._taking("as it first ran")
@@ -731,9 +732,13 @@ class Engine:
                 else:
                     alternating = skey == self._last_evicted_key and self._calls_on_key <= 4
                     if self._alt is not None and (self._alt._active_key == skey or alternating):
+                        failures = gpu.failures()
                         try:
                             return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
-                        except torch.cuda.OutOfMemoryError:
+                        except Exception as e:
+                            if not (isinstance(e, torch.cuda.OutOfMemoryError) or LOGGER.out_of_memory or gpu.failures() != failures):
+                                raise
+                            common.clear_traceback(e)
                             self._drop_alt()
                     elif alternating and self._alt is None:
                         has_room = False
@@ -746,7 +751,7 @@ class Engine:
                                 self._alt = alt
                                 return out
                             except Exception:
-                                self._release_alt(alt)
+                                alt.unload()
                     self._last_evicted_key = self._active_key
                     self._calls_on_key = 1
 
@@ -839,7 +844,9 @@ class _RefitSession:
             pin_size = max(pin_size, min(staging._PIN_POOL_CAP, max(dma_pin_sizes)))
         return staging.WeightStager(self.dev, gpu_buf_size, pin_size, dual_gpu=True, dma=self.use_dma)
 
-    def _bind(self, name, proto, t, loc):
+    def _bind(self, name, proto, t, loc, *, count_budget: bool = True):
+        if not t.is_contiguous():
+            t = t.contiguous()
         if _is_packed_4bit(proto.dtype):
             expected = (int(proto.size) + 1) // 2
             if t.dtype != torch.uint8 or t.numel() != expected:
@@ -856,7 +863,8 @@ class _RefitSession:
         if not self.refitter.set_named_weights(name, trt.Weights(proto.dtype, t.data_ptr(), count), loc):
             raise RuntimeError(f"TensorRT rejected weight {name}")
         if loc == trt.TensorLocation.DEVICE:
-            self.device_bytes += t.numel() * t.element_size()
+            if count_budget:
+                self.device_bytes += t.numel() * t.element_size()
             self.has_device = True
 
     def _flush(self):
@@ -905,7 +913,7 @@ class _RefitSession:
                     self.gpu_batch.append((name, proto, t))
                     self.gpu_bytes += nb
         else:
-            self._bind(name, proto, t.contiguous(), trt.TensorLocation.HOST)
+            self._bind(name, proto, t, trt.TensorLocation.HOST)
 
     def _act_scale_kind(self, name):
         w_name = quant.base_weight_name(name)
@@ -970,7 +978,7 @@ class _RefitSession:
                 if self.can_pipe and callable(getattr(self.source, "act_scale", None))
                 else self.tensor_for(name, None)
             )
-            self._bind(name, proto, raw.to(device="cpu", dtype=dt).contiguous(), trt.TensorLocation.HOST)
+            self._bind(name, proto, raw.to(device="cpu", dtype=dt), trt.TensorLocation.HOST)
             return
         is_scale = quant.is_weight_scale_weight(name)
         if is_scale:
@@ -1001,10 +1009,16 @@ class _RefitSession:
             return
         if dt is None:
             dt = torch_dtype(proto.dtype)
+        if self.can_pipe and not self.source.needs_gpu(name, dt):
+            b = self.source.base(name)
+            if type(b) is torch.Tensor and b.is_cuda and b.device == self.dev and b.dtype == dt and b.is_contiguous():
+                # Already resident on this GPU in target dtype/layout: zero extra VRAM, so bind directly without spilling to CPU.
+                self._bind(name, proto, b, trt.TensorLocation.DEVICE, count_budget=False)
+                return
         raw = self.source.tensor(name, None, dt) if self.can_pipe else self.tensor_for(name, None)
         if raw.dtype != dt:
             raw = raw.to(dtype=dt)
-        self._bind_tensor(name, proto, raw.contiguous())
+        self._bind_tensor(name, proto, raw)
 
     def _run_chunk(self, pos: int, max_weights: int) -> int:
         self.keep, self.gpu_batch = [], []
@@ -1080,7 +1094,9 @@ class _RefitSession:
                     self.use_dma
                     and self.can_pipe
                     and (1 << 20) <= nb <= dma_budget
-                    and (self.stager.pin_nb >= nb or (isinstance(b := self.source.base(name), torch.Tensor) and b.is_pinned()))
+                    and isinstance(b := self.source.base(name), torch.Tensor)
+                    and not b.is_cuda
+                    and (self.stager.pin_nb >= nb or b.is_pinned())
                 ):
                     if est_device > 0 and est_device + nb > dma_budget:
                         break
@@ -1102,7 +1118,7 @@ class _RefitSession:
                         self._bind(name, proto, g, trt.TensorLocation.DEVICE)
                         has_dma = True
                         continue
-                self._bind_tensor(name, proto, raw.contiguous())
+                self._bind_tensor(name, proto, raw)
             if gpu_items:
                 stage = lambda n: (None, None, None) if quant.is_any_scale_weight(n) else self.stager.stage(self.source.base(n), self.fast_map.get(n))
                 staged = stage(gpu_items[0][0])
@@ -1126,7 +1142,7 @@ class _RefitSession:
                         self.source.apply_fast_lora(gpu_base, gpu_lora, dt)
                         if gpu_lora is not None
                         else self.source.apply_on_gpu(name, gpu_base, dt)
-                    ).contiguous()
+                    )
                     self.stager.mark_used(slot)
                     self._bind_tensor(name, proto, w)
                 if not self.has_device:
@@ -1182,7 +1198,6 @@ class _RefitSession:
 
     def run(self) -> float:
         with common.on_device(self.dev):
-            torch.cuda.synchronize(self.dev)
             with gpu.synced_free(self.dev):
                 for other in list(Engine.instances):
                     if other.engine is self.engine.engine:

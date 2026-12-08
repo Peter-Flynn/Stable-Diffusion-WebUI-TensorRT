@@ -5,7 +5,7 @@ import math
 import torch
 
 from .. import compat
-from ..common import Readback, same_tensor, tensor_version
+from ..common import Readback, tensor_version
 
 BRANCH = 0  # shallow engine = input blocks 0..BRANCH and output blocks from deep_block(BRANCH) on
 INTERVAL = 3
@@ -352,11 +352,8 @@ class Schedule:
             where, origin = a, b
             if value <= MOVED:
                 continue
-            prev = self._moved.get(where)
-            if prev is None or prev[1] != origin:  # two in-flight shallow calls on the same origin report one move
-                if prev is not None and self.index - prev[0] <= STALE:
-                    self.volatile.add(where)
-                self._moved[where] = (self.index, origin)
+            if is_volatile_move(self._moved, where, origin, self.index):
+                self.volatile.add(where)
             kept = self.deep.get(where)
             if kept is not None and kept[1] == origin:
                 del self.deep[where]
@@ -394,34 +391,36 @@ class Schedule:
         kind = None if (realign and age < 2) else self.kind
         return slot, None, None, (kept[0], kept[1]) if kind else None, kind
 
-    def compare(self, slot: int, key: tuple, prompt: tuple):
-        # For a shallow call: how far the prompt (its tensors: context and SDXL's y) moved from the one its deep feature
-        # saw, which callbacks can change without the scheduled prompts changing. Read like checks; a move past MOVED
-        # drops the deep feature.
-        kept = self.deep.get((slot, key))
+    def compare(self, slot: int, key: tuple, prompt: tuple) -> bool:
+        # For a shallow call: compare prompt tensors (context, SDXL y, extra channels) against the cached deep feature.
+        # Synchronous mismatches drop the entry immediately and return False so the caller runs full; async distance
+        # checks drop it on readback past MOVED.
+        where = (slot, key)
+        kept = self.deep.get(where)
         if kept is None:
-            return
+            return False
         moved = None
         if len(prompt) != len(kept[2]):
-            self.deep.pop((slot, key), None)
-            return
+            self.deep.pop(where, None)
+            self._missed.pop(where, None)
+            return False
         for t, reference in zip(prompt, kept[2]):
             r = reference[0]
             if (t is None) != (r is None):
-                self.deep.pop((slot, key), None)
-                return
+                self.deep.pop(where, None)
+                self._missed.pop(where, None)
+                return False
             if t is not None and r is not None:
-                if t.shape != r.shape or t.device != r.device:
-                    self.deep.pop((slot, key), None)
-                    return
-                if same_tensor(t, r, reference[2]):
-                    continue
-                if reference[1] is None:
-                    reference[1] = r.float().norm().clamp_min(1e-30)
-                m = torch.dist(t.float(), r.float()) / reference[1]
-                moved = m if moved is None else torch.maximum(moved, m)
+                status, dist, reference[1] = prompt_diff(t, r, reference[1], reference[2])
+                if status == "changed":
+                    self.deep.pop(where, None)
+                    self._missed.pop(where, None)
+                    return False
+                if status == "check":
+                    moved = dist if moved is None else torch.maximum(moved, dist)
         if moved is not None:
-            self._readback.send(("move", (slot, key), kept[1]), moved)
+            self._readback.send(("move", where, kept[1]), moved)
+        return True
 
     def ran_full(self):
         # A call the schedule gave a deep feature that the runtime ran in full instead
@@ -436,3 +435,28 @@ class Schedule:
         self.deep.clear()
         self._missed.clear()
         self._readback.clear()
+        self._undecided = None
+
+
+def prompt_diff(t: torch.Tensor, ref: torch.Tensor, ref_norm, ref_ver) -> tuple:
+    # Returns (status, distance_or_None, ref_norm): catches in-place mutations via _version and short-circuits
+    # immutable inference-tensor aliases without allocating FP32 copies on GPU.
+    if t.shape != ref.shape or t.device != ref.device:
+        return "changed", None, ref_norm
+    if t.dtype == ref.dtype and t.stride() == ref.stride() and t.data_ptr() == ref.data_ptr():
+        if ref_ver is not None:
+            return ("same" if tensor_version(t) == ref_ver else "changed"), None, ref_norm
+        return "same", None, ref_norm
+    rf = ref.float()
+    if ref_norm is None:
+        ref_norm = rf.norm().clamp_min(1e-30)
+    return "check", torch.dist(t.float(), rf) / ref_norm, ref_norm
+
+
+def is_volatile_move(moved: dict, key, origin: int, index) -> bool:
+    prev = moved.get(key)
+    if prev is not None and prev[1] == origin:
+        return False
+    volatile = prev is not None and index is not None and index - prev[0] <= STALE
+    moved[key] = (index, origin)
+    return volatile

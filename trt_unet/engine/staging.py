@@ -203,8 +203,8 @@ def plan_pack(tensors: list, dev, *, dry: bool = False):
 def fill_pinned(tensors, offsets, pbuf):
     for t, spec in zip(tensors, offsets):
         if spec is not None and spec[4] is not None:
-            _, nb, dt, sh, poff = spec
-            pbuf[poff : poff + nb].view(dt).view(sh).copy_(t)
+            _, nb, _, _, poff = spec
+            pbuf[poff : poff + nb].copy_(t.reshape(-1).view(torch.uint8))
 
 
 def dma_packed(tensors, offsets, total: int, pin_total: int, gbuf, pbuf):
@@ -213,8 +213,8 @@ def dma_packed(tensors, offsets, total: int, pin_total: int, gbuf, pbuf):
         return
     for t, spec in zip(tensors, offsets):
         if spec is not None and spec[4] is None:
-            goff, nb, dt, sh, _ = spec
-            gbuf[goff : goff + nb].view(dt).view(sh).copy_(t, non_blocking=True)
+            goff, nb, _, _, _ = spec
+            gbuf[goff : goff + nb].copy_(t.reshape(-1).view(torch.uint8), non_blocking=True)
     if pin_total > 0:
         deltas = {spec[0] - spec[4] for spec in offsets if spec is not None and spec[4] is not None}
         if len(deltas) == 1:
@@ -463,7 +463,7 @@ def _fp8_incompat_format(scale) -> tuple:
 
 
 def _dequant_fp8_tensor(qdata: torch.Tensor, scale) -> torch.Tensor:
-    out = qdata.to(torch.float32, copy=True)
+    out = qdata.to(torch.float32, copy=True, memory_format=torch.contiguous_format)
     if scale is None:
         return out
     if not isinstance(scale, torch.Tensor):
@@ -493,11 +493,13 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
     if gguf_cls is not None:
         from backend.operations_gguf import dequantize_tensor
 
+        if device is not None and isinstance(getattr(t, "data", None), torch.Tensor) and t.data.device != torch.device(device) and callable(getattr(t, "copy_with_data", None)):
+            t = t.copy_with_data(t.data.to(device))
         if not getattr(t, "baked", True):
             if callable(getattr(t, "copy_with_data", None)):
                 t = t.copy_with_data(t.data.clone())
             gguf_cls.bake(t)
-        return dequantize_tensor(t).to(torch.float32, copy=True)
+        return dequantize_tensor(t).float().contiguous()
     if _is_unknown_gguf(t):
         qname = getattr(getattr(t, "tensor_type", None), "name", "unknown")
         raise RuntimeError(f"Unsupported GGUF quantization format {qname}")
@@ -527,7 +529,7 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
                     v = getattr(s2, attr, None)
                     if isinstance(v, torch.Tensor) and v.device != dev:
                         setattr(s2, attr, v.to(dev))
-        return bnb_f.dequantize_4bit(raw, qs).to(torch.float32, copy=True)
+        return bnb_f.dequantize_4bit(raw, qs).float().contiguous()
     if _is_bnb_int8(t):
         scb = getattr(t, "SCB", None)
         if not isinstance(scb, torch.Tensor) and module is not None:
@@ -567,18 +569,21 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
                             if i:
                                 raise
                 return _dequant_fp8_tensor(q, scale)
-            qdev = qdata.device
+            qdev = torch.device(device) if device is not None else qdata.device
+            moved_q = qdata.device != qdev
+            if moved_q:
+                qdata = qdata.to(qdev)
             p_tensors = param_tensor_attrs(params)
-            if p_tensors and any(v.device != qdev for _, v in p_tensors):
+            if moved_q or (p_tensors and any(v.device != qdev for _, v in p_tensors)):
                 if callable(getattr(params, "to_device", None)):
-                    moved = params.to_device(qdev)
-                    if moved is not None:
-                        params = moved
+                    params_copy = copy.copy(params)
+                    moved = params_copy.to_device(qdev)
+                    params = moved if moved is not None else params_copy
                     p_tensors = param_tensor_attrs(params)
                 updates = [(k, v.to(qdev)) for k, v in (p_tensors or ()) if v.device != qdev]
                 t = _with_params(type(t), layout, params, updates, qdata)
         out = converter(t, inplace=False) if converter is not None else t.dequantize()
-        return out.to(torch.float32, copy=True)
+        return out.to(torch.float32, copy=(out is t), memory_format=torch.contiguous_format)
     raw = t.data if isinstance(t, torch.nn.Parameter) else t
     if device is not None and isinstance(raw, torch.Tensor) and raw.device != torch.device(device):
         raw = raw.to(device)
@@ -586,7 +591,7 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
         sw = getattr(module, "scale_weight", None)
         if isinstance(sw, torch.Tensor):
             return _dequant_fp8_tensor(raw, sw)
-    weight = raw.to(torch.float32, copy=True)
+    weight = raw.to(torch.float32, copy=True, memory_format=torch.contiguous_format)
     return converter(weight, inplace=True) if converter is not None else weight
 
 
@@ -743,9 +748,7 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
                 return None
             if block_scale.dtype not in (_FP8_E4M3, torch.uint8):
                 return None
-            bs = block_scale.to(device=qdata.device)
-            bs = bs.contiguous().view(_FP8_E4M3) if bs.dtype == torch.uint8 else bs
-            w_sf = quant.unswizzle_nvfp4_scales(bs, rows, cols // quant.FP4_BLOCK_SIZE)
+            w_sf = quant.unswizzle_nvfp4_scales(block_scale.to(device=qdata.device).contiguous().view(torch.uint8), rows, cols // quant.FP4_BLOCK_SIZE)
             if w_sf is None:
                 return None
             return quant.sanitize_fp4_block_scales(

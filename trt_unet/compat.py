@@ -13,7 +13,6 @@ from .engine.staging import logical_shape
 
 _is_neo = None
 _mm = None
-_devices_mod = None
 _attr_cache = {}
 _MISSING = object()
 
@@ -75,15 +74,13 @@ def setup_logger(logger):
 
 def device(mm_mod=None) -> torch.device:
     # Worker threads default torch.cuda.current_device() to 0; read the main-thread selected GPU first.
-    global _devices_mod
     try:
         m = mm_mod if mm_mod is not None else mm()
         dev = getattr(m, "current_device", None)
-        if dev is None and is_neo():
-            if _devices_mod is None:
-                _devices_mod = _import_attr(("modules.devices", None), default=False)
-            if _devices_mod:
-                dev = getattr(_devices_mod, "device", None)
+        if dev is None:
+            dev_mod = _import_attr(("modules.devices", None), default=None)
+            if dev_mod is not None:
+                dev = getattr(dev_mod, "device", None)
         if dev is None:
             dev = m.get_torch_device()
         dev = dev if isinstance(dev, torch.device) else torch.device(dev)
@@ -202,21 +199,20 @@ def _build_meta(cls, cfg: dict, device, dtype, *, shared: bool = False):
 
 
 def fresh_unet(config: dict, device, dtype=torch.float16, *, shared: bool = False):
-    try:
-        import ldm_patched.modules.ops as ops
-        from ldm_patched.ldm.modules.diffusionmodules.openaimodel import UNetModel
-
-        if shared and torch.device(device).type != "meta":
-            try:
-                m = UNetModel(**config, dtype=dtype, device="meta", operations=ops.disable_weight_init)
-                return materialize_shared(m, device)
-            except Exception:
-                pass
-        return UNetModel(**config, dtype=dtype, device=device, operations=ops.disable_weight_init).eval()
-    except ImportError:
+    if is_neo():
         from backend.nn.unet import IntegratedUNet2DConditionModel
 
         return _build_meta(IntegratedUNet2DConditionModel, config, device, dtype, shared=shared)
+    import ldm_patched.modules.ops as ops
+    from ldm_patched.ldm.modules.diffusionmodules.openaimodel import UNetModel
+
+    if shared and torch.device(device).type != "meta":
+        try:
+            m = UNetModel(**config, dtype=dtype, device="meta", operations=ops.disable_weight_init)
+            return materialize_shared(m, device)
+        except Exception:
+            pass
+    return UNetModel(**config, dtype=dtype, device=device, operations=ops.disable_weight_init).eval()
 
 
 _FRESH_DIT_SKIP = frozenset({"image_model", "allow_fp16", "nunchaku"})
@@ -251,7 +247,7 @@ def timestep_embedding(timesteps, dim, repeat_only: bool = False):
 
 
 def forward_block(module, h, emb, context, options, output_shape=None):
-    if not isinstance(module, torch.nn.Module):
+    if is_neo() or not isinstance(module, torch.nn.Module):
         return module(h, emb, context, options, output_shape)
     fn = _import_attr(("ldm_patched.ldm.modules.diffusionmodules.openaimodel", "forward_timestep_embed"), default=None)
     return fn(module, h, emb, context, options, output_shape) if fn is not None else module(h, emb, context, options, output_shape)
@@ -259,11 +255,7 @@ def forward_block(module, h, emb, context, options, output_shape=None):
 
 @contextlib.contextmanager
 def patch_attention(fn):
-    try:
-        import ldm_patched.ldm.modules.attention as attention
-
-        swaps = [(attention, name, fn) for name in ("optimized_attention", "optimized_attention_masked")]
-    except ImportError:
+    if is_neo():
         import backend.attention as attention
         import backend.nn.unet as neo_unet
         from .dit import specs as dit_specs
@@ -277,6 +269,10 @@ def patch_attention(fn):
                     mod = importlib.import_module(mod_name)
             if mod is not None and hasattr(mod, "attention_function"):
                 swaps.append((mod, "attention_function", fn))
+    else:
+        import ldm_patched.ldm.modules.attention as attention
+
+        swaps = [(attention, name, fn) for name in ("optimized_attention", "optimized_attention_masked")]
     originals = [(owner, name, getattr(owner, name)) for owner, name, _ in swaps]
     for owner, name, replacement in swaps:
         setattr(owner, name, replacement)
@@ -297,15 +293,15 @@ def sampling_module():
 
 def fresh_vae(cfg: dict, device, dtype, encoding: bool = False, *, shared: bool = False):
     cls_name = "Encoder" if encoding else "Decoder"
-    try:
+    if is_neo():
+        from backend.nn import vae as vae_mod
+
+        cls, conv_cls = getattr(vae_mod, cls_name), torch.nn.Conv2d
+    else:
         import ldm_patched.modules.ops as ops
         from ldm_patched.ldm.modules.diffusionmodules import model as vae_mod
 
         cls, conv_cls = getattr(vae_mod, cls_name), ops.disable_weight_init.Conv2d
-    except ImportError:
-        from backend.nn import vae as vae_mod
-
-        cls, conv_cls = getattr(vae_mod, cls_name), torch.nn.Conv2d
 
     def _construct():
         module = torch.nn.Module()
@@ -339,12 +335,8 @@ def module_params(module) -> dict:
 
 
 def vae_nonlinearity_module():
-    for name in ("ldm_patched.ldm.modules.diffusionmodules.model", "backend.nn.vae"):
-        with contextlib.suppress(ImportError):
-            mod = importlib.import_module(name)
-            if callable(getattr(mod, "nonlinearity", None)):
-                return mod
-    return None
+    mod = _import_attr(("ldm_patched.ldm.modules.diffusionmodules.model", None), ("backend.nn.vae", None), default=None)
+    return mod if callable(getattr(mod, "nonlinearity", None)) else None
 
 
 def vae_attention(fsm, encoding: bool = False):
@@ -463,29 +455,23 @@ def _lora_control_mapping() -> dict:
         mapping = getattr(_lora_control_cls, "mapping", None)
         return mapping if isinstance(mapping, dict) else {}
     merged = {}
-    try:
-        from modules import script_callbacks
 
-        for cb in (getattr(script_callbacks, "callback_map", None) or {}).get("callbacks_cfg_denoiser") or ():
-            owner = getattr(getattr(cb, "callback", None), "__self__", None)
+    def _collect(owners):
+        for owner in owners:
             if isinstance(owner, type) and owner.__name__ == "LoRAControl":
                 m = getattr(owner, "mapping", None)
                 if isinstance(m, dict) and m:
                     merged.update(m)
-    except Exception:
-        pass
+
+    with contextlib.suppress(Exception):
+        from modules import script_callbacks
+
+        _collect(getattr(getattr(cb, "callback", None), "__self__", None) for cb in (getattr(script_callbacks, "callback_map", None) or {}).get("callbacks_cfg_denoiser") or ())
     if not merged:
-        try:
+        with contextlib.suppress(Exception):
             from modules import scripts
 
-            for item in getattr(scripts, "scripts_data", None) or ():
-                cand = getattr(item, "script_class", None)
-                if cand is not None and cand.__name__ == "LoRAControl":
-                    m = getattr(cand, "mapping", None)
-                    if isinstance(m, dict) and m:
-                        merged.update(m)
-        except Exception:
-            pass
+            _collect(getattr(item, "script_class", None) for item in getattr(scripts, "scripts_data", None) or ())
     return merged
 
 
@@ -514,6 +500,8 @@ def _iter_online_loras(patcher, names=None):
 
 
 def scheduled_lora_matches(patcher=None) -> dict:
+    if patcher is not None and not getattr(patcher, "weight_wrapper_patches", None):
+        return {}
     mapping = _lora_control_mapping()
     if not mapping:
         return {}

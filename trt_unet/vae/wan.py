@@ -63,7 +63,7 @@ def _check_side(fsm, sub, dim_mult: list, base_dim, encoding: bool) -> str:
     is_w22 = _is_wan22(fsm)
     if _is_3d(fsm):
         conv_attr, seq_attr = ("conv1", "downsamples") if encoding else ("conv2", "upsamples")
-        if not (hasattr(fsm, conv_attr) and all(hasattr(sub, a) for a in ("conv1", "middle", seq_attr, "head"))):
+        if not (getattr(fsm, conv_attr, None) is not None and all(getattr(sub, a, None) is not None for a in ("conv1", "middle", seq_attr, "head"))):
             return err
         if len(sub.middle) != 3 or len(sub.head) != 3 or getattr(sub.conv1.weight, "ndim", 0) != 5:
             return err
@@ -96,7 +96,7 @@ def _check_side(fsm, sub, dim_mult: list, base_dim, encoding: bool) -> str:
             return err
         return ""
     conv_2d, blocks_2d = ("quant_conv", "down_blocks") if encoding else ("post_quant_conv", "up_blocks")
-    if not (hasattr(fsm, conv_2d) and all(hasattr(sub, a) for a in ("conv_in", "mid_block", blocks_2d, "norm_out", "conv_out"))):
+    if not (getattr(fsm, conv_2d, None) is not None and all(getattr(sub, a, None) is not None for a in ("conv_in", "mid_block", blocks_2d, "norm_out", "conv_out"))):
         return err
     if len(getattr(sub.mid_block, "attentions", ())) != 1 or len(getattr(sub.mid_block, "resnets", ())) != 2:
         return err

@@ -239,7 +239,7 @@ _SCALED_BIASES = (
     "encoder.conv_in.bias", "encoder.mid.attn_1.proj_out.bias",
 )
 _SCALED_ENDINGS = (
-    ".conv1.bias", ".conv2.bias", ".nin_shortcut.bias", ".conv_shortcut.bias", ".upsample.conv.bias", ".downsample.conv.bias",
+    ".conv1.bias", ".conv2.bias", ".nin_shortcut.bias", ".upsample.conv.bias", ".downsample.conv.bias",
 )
 
 
@@ -508,6 +508,13 @@ class Record:
     def _side_batch(self, encoding: bool) -> int:
         _, main_s, strip_s, _ = self._side_spans(encoding)
         return min(int(main_s[2][0]), int(strip_s[2][0]))
+
+    @property
+    def has_decode_strips(self) -> bool:
+        if self.is_wan:
+            cfg, main_s, strip_s, _ = self._side_spans(False)
+            return wan_has_strips(cfg, main_s, strip_s, encoding=False)
+        return bool(self.strips)
 
     def _side_reach(self, encoding: bool) -> str:
         cfg, main_s, strip_s, s = self._side_spans(encoding)

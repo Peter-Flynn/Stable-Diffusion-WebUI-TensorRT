@@ -210,6 +210,9 @@ def update_pass_diag(entry: dict, **fields):
         entry.update(fields)
 
 
+_MODE_RANK = {"PyTorch fallback": 0, AUTOMATIC: 1, SPEED_HACKS: 2}
+
+
 def write_infotext_pass(*, mode: str = None, precision: str = None, fallback: str = None):
     if not is_generation_thread():
         return
@@ -218,8 +221,8 @@ def write_infotext_pass(*, mode: str = None, precision: str = None, fallback: st
         return
     if mode is not None:
         cur = params.get("TensorRT")
-        # Preserve Speed Hacks / Automatic once any pass ran on TRT instead of overwriting with PyTorch fallback.
-        if not (mode == "PyTorch fallback" and cur in (AUTOMATIC, SPEED_HACKS)):
+        # Keep the highest-tier TRT mode seen across passes (Speed Hacks > Automatic > PyTorch fallback).
+        if _MODE_RANK.get(mode, 1) >= _MODE_RANK.get(cur, -1):
             params["TensorRT"] = _sanitize_infotext(mode)
     if precision:
         params["TensorRT precision"] = _sanitize_infotext(quant.LABELS.get(precision, precision))

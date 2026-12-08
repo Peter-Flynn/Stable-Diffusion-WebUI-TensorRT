@@ -156,7 +156,7 @@ def wrap_free_memory(original):
     def free_memory(memory_required, device, keep_loaded=[]):
         if _no_free:
             return []
-        keep = list(keep_loaded)
+        keep = list(keep_loaded or ())
         if _kept:
             extra = loaded_entries(*(m for group in list(_kept) for m in group))
             keep.extend(lm for lm in extra if lm not in keep)
@@ -165,7 +165,7 @@ def wrap_free_memory(original):
         if not getattr(mm, "DISABLE_SMART_MEMORY", False):
             engines = [lm for lm in mm.current_loaded_models if getattr(lm.model, "evicted_last", False) and common.same_device(lm.device, device) and lm not in keep]
         evicting = common.is_evicting()
-        if not engines or (evicting and len(engines) <= 1):
+        if not engines:
             return original(memory_required, device, keep)
         unloaded = original(memory_required, device, keep + engines)
         short = memory_required - mm.get_free_memory(device)
@@ -325,7 +325,6 @@ class TrtModel(common.ManagedModel):
                         engine = self._engines()
                         self.applied = {}
                         plan_seconds = self._load("unet", engine, kept)
-                    with gpu.loading(self.owner):
                         refit, more, kept = self._load_engines(kept, retry_oom=not attempt)
                     plan_seconds += more
                     break
@@ -544,8 +543,10 @@ class TrtModel(common.ManagedModel):
             torch.cuda.current_stream(self.load_device).synchronize()  # no inference in flight while the weights change
             can_retry_unet = role == "unet" and not gpu.counting(self.owner)
             if can_retry_unet and len(changed) >= 16 and common.free(self.load_device, at_least=1 << 30) < (1 << 30):
-                # Free evictable non-engines (CLIP/VAE) before a large live refit so GPU staging fits without touching other UNet engines.
-                common.make_room(1 << 30, self.load_device, loaded_entries(self, engines=True))
+                # Free activations and evictable non-engines (CLIP/VAE) before a large live refit so GPU staging fits without touching other UNet engines.
+                engine.release_activations()
+                if common.free(self.load_device, at_least=1 << 30) < (1 << 30):
+                    common.make_room(1 << 30, self.load_device, loaded_entries(self, engines=True))
             seconds, pt_count, dropped = None, 0, False
             for attempt in (0, 1) if can_retry_unet else (0,):
                 engine_mod.LOGGER.clear()
@@ -559,6 +560,7 @@ class TrtModel(common.ManagedModel):
                     ran_out = is_oom(e, failures)
                     if can_retry_unet and ran_out and not attempt:
                         common.clear_traceback(e)
+                        engine.release_activations()
                         free_all(self.load_device, loaded_entries(self))
                         continue
                     if role != "shallow" or not drop_shallow or (retry_shallow_oom and ran_out):
@@ -606,7 +608,7 @@ def drop_unloaded(record):
 
 def model_for(record: store.Record) -> TrtModel:
     model = _models.get(record.key)
-    if model is None or model.record.meta != record.meta:
+    if model is None or (model.record.meta is not record.meta and model.record.meta != record.meta):
         if model is not None:
             unload(model, keep=False)
             refits.drop(record.key)

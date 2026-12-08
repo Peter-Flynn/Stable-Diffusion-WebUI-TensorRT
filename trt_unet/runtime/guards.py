@@ -1,6 +1,7 @@
 # Runtime eligibility guards: patch/wrapper inspection, Skip Layer Guidance static bytecode check,
 # Edit Mode reference validation, ControlNet inspection, and spatial padding helpers.
 import dis
+import functools
 import inspect
 import math
 import types
@@ -97,12 +98,8 @@ def is_slg_cond_batch(fn) -> bool:
     )
 
 
-def skips_block(fn) -> bool:
-    # Static bytecode check matching Forge Neo's slg.py `def skip(args, extra_args): return args`
-    # without executing arbitrary third-party callbacks.
-    if not isinstance(fn, types.FunctionType) or fn.__closure__:
-        return False
-    code = fn.__code__
+@functools.lru_cache(maxsize=32)
+def _skips_code(code) -> bool:
     if (
         code.co_argcount != 2
         or code.co_kwonlyargcount != 0
@@ -121,6 +118,12 @@ def skips_block(fn) -> bool:
     except Exception:
         return False
     return len(ops) == 2 and ops[0][0] in _RETURN_ARG0_OPS and ops[0][1] == 0 and ops[1][0] == "RETURN_VALUE"
+
+
+def skips_block(fn) -> bool:
+    # Static bytecode check matching Forge Neo's slg.py `def skip(args, extra_args): return args`
+    # without executing arbitrary third-party callbacks.
+    return isinstance(fn, types.FunctionType) and not fn.__closure__ and _skips_code(fn.__code__)
 
 
 def skipped_blocks(p, transformer_options: dict):

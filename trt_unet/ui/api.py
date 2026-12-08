@@ -90,18 +90,18 @@ def precision_visible(arch) -> bool:
     return bool(arch is not None and len(quant.supported_precisions_for(arch)) > 1)
 
 
-def precision_choices(arch, patcher=None) -> tuple:
+def is_busy() -> bool:
+    return BUILDING.is_set() or PENDING_BUILD.is_set()
+
+
+def precision_choices(arch, patcher=None, *, ckpt_info=None) -> tuple:
     if not precision_visible(arch):
         return ["Auto"], "Auto"
-    auto_label = f"Auto ({prec_label(store.active_precision(arch, patcher, requested=quant.AUTO))})"
+    auto_label = f"Auto ({prec_label(store.active_precision(arch, patcher, requested=quant.AUTO, ckpt_info=ckpt_info))})"
     supported = quant.supported_precisions_for(arch)
     choices = [auto_label] + [quant.LABELS[p] for p in supported]
     saved = store.saved_precision(arch.id)
     return choices, (auto_label if saved == quant.AUTO or saved not in supported else quant.LABELS[saved])
-
-
-def precision_of(label) -> str:
-    return canonical_precision(label) or quant.AUTO
 
 
 def current():
@@ -116,21 +116,23 @@ def current():
     return sd_model, patcher, arch, records, precision
 
 
-def stale(arch) -> list:
+def stale(arch, arch_records=None) -> list:
     if arch is None:
         return []
     try:
-        others = [r for r in store.records(arch.id) if not r.loadable]
+        recs = store.records(arch.id) if arch_records is None else arch_records
+        others = [r for r in recs if not r.loadable]
         return [r for r in others if r.group == others[0].group] if others else []
     except Exception:
         return []
 
 
-def other_precision_count(arch, precision) -> int:
+def other_precision_count(arch, precision, arch_records=None) -> int:
     if arch is None or not precision or store.keep_precisions():
         return 0
     try:
-        return sum(1 for r in store.engines(arch.id) if r.precision != precision)
+        loadable = store.engines(arch.id) if arch_records is None else [r for r in arch_records if r.loadable]
+        return sum(1 for r in loadable if r.precision != precision)
     except Exception:
         return 0
 
@@ -154,14 +156,19 @@ def plan(profiles: list, records, mode, precision=None, *, force: bool = False):
     return todo, sum(1 for r in records if r.engine_key not in wanted)
 
 
-def baseline_draft(arch, records):
+def baseline_draft(arch, records, arch_records=None):
     saved = store.load_draft(arch.id)
     if saved is not None:
         return [p.to_dict() for p in saved]
-    other_built = store.engines(arch.id) if not records else []
+    if records:
+        other_built = []
+    elif arch_records is not None:
+        other_built = [r for r in arch_records if r.loadable]
+    else:
+        other_built = store.engines(arch.id)
     if other_built:
         other_built = [r for r in other_built if r.group == other_built[0].group]
-    source = records or other_built or stale(arch)
+    source = records or other_built or stale(arch, arch_records=arch_records)
     return [p.to_dict() for p in (store.profiles_of(source) if source else default_profiles(arch))]
 
 
@@ -307,7 +314,7 @@ def unload_memory(*, clear_ram_cache: bool = True) -> dict:
 
     from ..runtime import hooks as runtime
 
-    if BUILDING.is_set() or BUILD_LOCK.locked():
+    if is_busy() or BUILD_LOCK.locked():
         return {"ok": False, "busy": True, "error": "A TensorRT build is currently running."}
     # Forge/reForge FIFOLock supports acquire(blocking=False) but NOT .locked() or timeout=.
     if not queue_lock.acquire(blocking=False):
@@ -338,7 +345,10 @@ def unload_memory(*, clear_ram_cache: bool = True) -> dict:
 def status_snapshot() -> dict:
     from ..runtime import hooks as runtime
 
-    sd_model, _, arch, records, precision = current()
+    sd_model = arch_mod.loaded_model()
+    patcher = arch_mod.unet_patcher(sd_model)
+    arch = arch_mod.detect(patcher) if patcher is not None else None
+    precision = store.active_precision(arch, patcher) if arch is not None else None
     trt_ver = None
     with contextlib.suppress(Exception):
         trt_ver = common.trt_version()
@@ -348,27 +358,31 @@ def status_snapshot() -> dict:
 
         if torch.cuda.is_available():
             gpu_name = torch.cuda.get_device_name(common.device())
-    disk_engines = []
+    all_records = []
     with contextlib.suppress(Exception):
-        for r in store.records():
-            disk_engines.append({
-                "key": r.key,
-                "arch_id": r.arch.id,
-                "arch_name": r.arch.name,
-                "precision": r.precision,
-                "merged": bool(r.merged),
-                "loadable": bool(r.loadable),
-                "outdated": bool(r.outdated),
-                "disk_bytes": int(r.disk_bytes),
-                "weight_bytes": int(r.weight_bytes),
-                "created": r.meta.get("created"),
-            })
+        all_records = store.records()
+    disk_engines = [
+        {
+            "key": r.key,
+            "arch_id": r.arch.id,
+            "arch_name": r.arch.name,
+            "precision": r.precision,
+            "merged": bool(r.merged),
+            "loadable": bool(r.loadable),
+            "outdated": bool(r.outdated),
+            "disk_bytes": int(r.disk_bytes),
+            "weight_bytes": int(r.weight_bytes),
+            "created": r.meta.get("created"),
+        }
+        for r in all_records
+    ]
+    active_count = sum(1 for r in all_records if r.loadable and r.arch.id == arch.id and r.precision == precision) if arch is not None else 0
     return {
         "trt_version": trt_ver,
         "gpu_name": gpu_name,
         "gpu_sm": list(common.gpu_sm()),
         "sd_unet": runtime.setting(),
-        "mode": store.mode(),
+        "mode": store.mode(all_records),
         "checkpoint": getattr(getattr(sd_model, "sd_checkpoint_info", None), "model_name", None) if compat.is_loaded_sd_model(sd_model) else None,
         "arch": {
             "id": arch.id,
@@ -383,7 +397,7 @@ def status_snapshot() -> dict:
             "active": precision,
             "keep_other_precisions": bool(store.keep_precisions()),
         },
-        "active_engines_count": len(records),
+        "active_engines_count": active_count,
         "disk_engines": disk_engines,
         "timing_cache_bytes": store.timing_cache_bytes(),
         "memory": runtime.memory_snapshot(),
@@ -424,15 +438,6 @@ def outcome(arch, todo: int, deleted: int, result, mode, *, vae_only: bool = Fal
     if result.get("vae") is not None:
         vae_record = result["vae"]
         dec_reach = vae_record.reach()
-        has_strips = (
-            vae_mod.wan_has_strips(
-                vae_record.meta["config"],
-                vae_record.meta["shapes"][vae_mod.POST]["x"],
-                vae_record.meta["shapes"][vae_mod.PRE]["latent"],
-                encoding=False,
-            )
-            if vae_record.is_wan else bool(vae_record.strips)
-        )
         if dec_reach == "no sizes":
             tail = "no sizes fit both decoder engines, so decodes run on PyTorch."
         elif dec_reach.endswith(" in strips"):
@@ -441,7 +446,7 @@ def outcome(arch, todo: int, deleted: int, result, mode, *, vae_only: bool = Fal
                 if vae_record.is_wan
                 else "decodes run on them in strips, with what doesn't fit held in RAM."
             )
-        elif has_strips:
+        elif vae_record.has_decode_strips:
             tail = (
                 "decodes run on them whole whenever there can be room, else in overlapping strips."
                 if vae_record.is_wan
@@ -521,7 +526,8 @@ def run_build_locked(
                 if not draft:
                     raise RuntimeError("Add at least one profile.")
                 mode = store.mode()
-                profile_list = [(Profile.from_dict(d) if isinstance(d, dict) else d).validated_for(arch) for d in draft]
+                raw_validated = [(Profile.from_dict(d) if isinstance(d, dict) else d).validated_for(arch) for d in draft]
+                profile_list = list({store.profile_key(p): p for p in raw_validated}.values())
                 todo, extra = ([], 0) if vae_only else plan(profile_list, records, mode, precision=prec, force=bool(force_rebuild))
                 prune_other = 0 if vae_only else other_precision_count(arch, prec)
                 vpart = vae_part(profile_list, arch, force=bool(force_rebuild))
@@ -590,6 +596,27 @@ def run_build_locked(
     return message, draft, summary
 
 
+def run_ui_build(draft, draft_arch, optimization_level, *, force_rebuild: bool, vae_only: bool, progress_cb=None):
+    if not BUILD_LOCK.acquire(blocking=False):
+        PENDING_BUILD.clear()
+        return "### A build is already running\nWait for it to finish or cancel it.", draft
+    handed_off = False
+    try:
+        opt_level = int(optimization_level)
+        BUILDING.set()
+        PENDING_BUILD.clear()
+        handed_off = True
+        msg, out_draft, _ = run_build_locked(
+            draft, draft_arch, opt_level, force_rebuild=force_rebuild, vae_only=vae_only, progress_cb=progress_cb, check_arch=True,
+        )
+        return msg, out_draft
+    finally:
+        if not handed_off:
+            BUILDING.clear()
+            PENDING_BUILD.clear()
+            BUILD_LOCK.release()
+
+
 def start_api_build(data: dict) -> tuple:
     from ..build import export
 
@@ -604,7 +631,7 @@ def start_api_build(data: dict) -> tuple:
         prec_override = canonical_precision(data["precision"])
         if prec_override is None:
             return {"ok": False, "error": f"Unknown precision: {data['precision']!r}."}, 400
-        _, _, arch, _, _ = current()
+        arch = arch_mod.detect()
         if prec_override != quant.AUTO:
             allowed = quant.supported_precisions_for(arch) if arch is not None else quant.supported_precisions()
             if prec_override not in allowed:
@@ -650,7 +677,7 @@ def start_api_build(data: dict) -> tuple:
 def cancel_build():
     from ..build import export
 
-    if not (BUILDING.is_set() or BUILD_LOCK.locked() or PENDING_BUILD.is_set()):
+    if not is_busy():
         return
     export.CANCEL.set()
     if BUILDING.is_set():

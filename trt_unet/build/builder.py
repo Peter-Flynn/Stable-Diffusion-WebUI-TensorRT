@@ -388,7 +388,13 @@ def _watch_parent_death():
         with contextlib.suppress(Exception):
             import ctypes
 
-            ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
+            libc = ctypes.CDLL(None)
+            libc.prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+            libc.prctl.restype = ctypes.c_int
+            libc.prctl(1, signal.SIGKILL, 0, 0, 0)
+            ppid = int(os.environ.get("TRT_BUILDER_PARENT_PID") or 0)
+            if ppid and os.getppid() != ppid:
+                os._exit(3)
     elif os.name == "nt":
         # Worker mode reads stdin synchronously per job, so watch the WebUI PID directly (os.getppid() may be venvlauncher.exe).
         with contextlib.suppress(Exception):

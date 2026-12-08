@@ -37,13 +37,28 @@ def _norm_weight(norm):
     return norm.weight if getattr(raw, "weight", None) is not None else None
 
 
-def _rms_norm(x: torch.Tensor, norm, default_eps: float = _FP32_EPS, out_dtype: torch.dtype = None, *, add_one: bool = False) -> torch.Tensor:
+def _rms_norm(
+    x: torch.Tensor,
+    norm,
+    default_eps: float = _FP32_EPS,
+    out_dtype: torch.dtype = None,
+    *,
+    add_one: bool = False,
+    scale: torch.Tensor = None,
+    shift: torch.Tensor = None,
+    scale_is_plus_one: bool = False,
+) -> torch.Tensor:
     y = x.float()
     y = y * torch.rsqrt((y * y).mean(dim=-1, keepdim=True) + _norm_eps(norm, default_eps))
     weight = _norm_weight(norm)
-    if weight is not None:
-        w = weight.float()
-        y = y * (w + 1.0 if add_one else w)
+    w = (weight.float() + 1.0 if add_one else weight.float()) if weight is not None else None
+    if scale is not None:
+        sc = (scale if scale.dtype == torch.float32 else scale.float()) if scale_is_plus_one else (1.0 + scale.float())
+        y = y * (sc if w is None else w * sc)
+    elif w is not None:
+        y = y * w
+    if shift is not None:
+        y = y + (shift if shift.dtype == torch.float32 else shift.float())
     return _to_dtype(y, x.dtype if out_dtype is None else out_dtype)
 
 
@@ -77,16 +92,7 @@ def _mod_rms_norm(
     add_one: bool = False,
     scale_is_plus_one: bool = False,
 ) -> torch.Tensor:
-    y = x.float()
-    y = y * torch.rsqrt((y * y).mean(dim=-1, keepdim=True) + _norm_eps(norm, default_eps))
-    w = _norm_weight(norm).float()
-    if add_one:
-        w = w + 1.0
-    sc = (scale if scale.dtype == torch.float32 else scale.float()) if scale_is_plus_one else (1.0 + scale.float())
-    y = y * (w * sc)
-    if shift is not None:
-        y = y + (shift if shift.dtype == torch.float32 else shift.float())
-    return _to_dtype(y, x.dtype if out_dtype is None else out_dtype)
+    return _rms_norm(x, norm, default_eps, out_dtype, add_one=add_one, scale=scale, shift=shift, scale_is_plus_one=scale_is_plus_one)
 
 
 def _gated_add(x_res: torch.Tensor, gate: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -205,10 +211,11 @@ def _qk_attn(q, k, v, b, n_heads, head_dim, q_norm, k_norm, compute_dtype, rope_
 
 
 def _anima_adaln(mod, t_emb: torch.Tensor, t_silu: torch.Tensor) -> torch.Tensor:
-    if isinstance(mod, torch.nn.Sequential) and len(mod) >= 2 and isinstance(mod[0], torch.nn.SiLU):
+    raw = getattr(mod, "_mod", mod)
+    if isinstance(raw, torch.nn.Sequential) and len(raw) >= 2 and isinstance(raw[0], torch.nn.SiLU):
         y = t_silu
-        for layer in mod[1:]:
-            y = layer(y)
+        for i in range(1, len(raw)):
+            y = mod[i](y)
         return y
     return mod(t_emb)
 
@@ -495,10 +502,10 @@ def chroma_traceable_forward(
     mod_idx = _sinusoidal_emb(1000.0 * torch.arange(mod_len, device=x.device, dtype=torch.float32), 16).to(compute_dtype).unsqueeze(0).expand(b, mod_len, 32)
     tg = torch.cat((d_t, d_g), dim=1).unsqueeze(1).expand(b, mod_len, 32)
     approx = module.distilled_guidance_layer
-    mv = approx.in_proj(torch.cat((tg, mod_idx), dim=-1))
+    mv = approx.in_proj(torch.cat((tg, mod_idx), dim=-1)).to(res_dtype)
     for layer, norm in zip(approx.layers, approx.norms):
-        mv = mv + layer(_rms_norm(mv, norm, out_dtype=compute_dtype))
-    mod_vectors = approx.out_proj(mv)
+        mv = mv + layer(_rms_norm(mv, norm, out_dtype=compute_dtype)).to(res_dtype)
+    mod_vectors = approx.out_proj(_to_dtype(mv, compute_dtype))
 
     txt_res = module.txt_in(context).to(res_dtype)
     rope_img_pair = _rope_pair(rope_img.reshape(1, -1, 1, rope_img.shape[-2], 2))
@@ -840,6 +847,24 @@ def _cached(cache, key, fn):
     return val
 
 
+def _cached_tensors(cache, tag: str, tensors, extra_key, fn):
+    if cache is None:
+        return fn()
+    from .. import common
+
+    sig = tuple((tuple(t.shape), t.data_ptr(), common.tensor_version(t)) for t in tensors)
+    key = (tag, sig, extra_key)
+    hit = cache.get(key)
+    if hit is not None:
+        return hit[1]
+    val = fn()
+    if len(cache) >= 32:
+        cache.clear()
+    # Retain input tensors alongside the cached result so freed inference tensors cannot ABA-reuse data_ptr.
+    cache[key] = (tuple(tensors), val)
+    return val
+
+
 def match_batch(t: torch.Tensor, b: int) -> torch.Tensor:
     n = t.shape[0]
     if n == b:
@@ -897,6 +922,12 @@ def _unpatchify_2d(toks: torch.Tensor, h: int, w: int, ps: int, out_c: int) -> t
     return toks.transpose(1, 2).reshape(b, out_c, h, w)
 
 
+def unpack_flat_2d(out: torch.Tensor, h_lat: int, w_lat: int, ps: int, out_c: int, *, unsqueeze_t: bool = False, trailing: bool = False) -> torch.Tensor:
+    n = (h_lat // ps) * (w_lat // ps)
+    y = _unpatchify_2d(out[:, -n:] if trailing else out[:, :n], h_lat, w_lat, ps, out_c)
+    return y.unsqueeze(2) if unsqueeze_t else y
+
+
 def _grid_ids(h_orig: int, w_orig: int, ps: int, n_axes: int, device, *, index=0, h_offset=0, w_offset=0, center: bool = False) -> torch.Tensor:
     h_len, w_len = (h_orig + (ps // 2)) // ps, (w_orig + (ps // 2)) // ps
     ho, wo = (h_offset + (ps // 2)) // ps, (w_offset + (ps // 2)) // ps
@@ -917,7 +948,7 @@ def anima_rope(module, h_lat: int, w_lat: int, device, cache: dict = None, *, n_
         pe = module.pos_embedder(torch.empty((1, int(n_frames), h_p, w_p, 1), device=device, dtype=torch.float32), device=device)
         return _pe_cs(pe).reshape(1, int(n_frames) * h_p * w_p, 1, -1, 2).contiguous()
 
-    return _cached(cache, ("anima_flat", int(n_frames), h_p, w_p, str(device)), _build)
+    return _cached(cache, ("anima_flat", id(module.pos_embedder), int(n_frames), h_p, w_p, str(device)), _build)
 
 
 def _anima_patchify_5d(x: torch.Tensor, ps: int) -> torch.Tensor:
@@ -930,14 +961,21 @@ def anima_pack_and_rope(module, x: torch.Tensor, refs, device, cache: dict = Non
     # x: (B, C, 1, h_pad, w_pad) already circular-padded to patch_spatial by Pass.run.
     ps = int(getattr(module, "patch_spatial", 2) or 2)
     b, _, t0, h_lat, w_lat = x.shape
-    parts = [_anima_patchify_5d(x, ps)]
-    total_t = t0
-    for ref in refs or ():
-        rt = _pad_to_patch(match_batch(ref.to(device=x.device, dtype=x.dtype), b), ps, mode="circular")
-        parts.append(_anima_patchify_5d(rt, ps))
-        total_t += int(rt.shape[2])
-    img_all = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
-    return img_all.contiguous(), anima_rope(module, h_lat, w_lat, device, cache, n_frames=total_t)
+    img_tok = _anima_patchify_5d(x, ps)
+    if not refs:
+        return img_tok.contiguous(), anima_rope(module, h_lat, w_lat, device, cache, n_frames=t0)
+
+    def _pack_refs():
+        b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
+        parts, ref_t = [], 0
+        for ref in refs:
+            rt = _pad_to_patch(match_batch(ref.to(device=x.device, dtype=x.dtype), b_ref), ps, mode="circular")
+            parts.append(_anima_patchify_5d(rt, ps))
+            ref_t += int(rt.shape[2])
+        return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).contiguous(), ref_t
+
+    ref_tok, ref_t = _cached_tensors(cache, "anima_refs", refs, (ps, str(x.dtype), str(x.device)), _pack_refs)
+    return torch.cat((img_tok, match_batch(ref_tok, b)), dim=1).contiguous(), anima_rope(module, h_lat, w_lat, device, cache, n_frames=t0 + ref_t)
 
 
 def anima_unpack(out: torch.Tensor, h_lat: int, w_lat: int, ps: int, out_c: int) -> torch.Tensor:
@@ -953,7 +991,7 @@ def moss_rope(module, h: int, w: int, text_len: int, device, cache: dict = None,
         n_img = h * w
         return cs[:, :n_img].reshape(1, h, w, 1, -1, 2).contiguous(), cs[:, n_img:].contiguous()
 
-    return _cached(cache, ("moss", h, w, text_len, int(f_offset), str(device)), _build)
+    return _cached(cache, ("moss", id(module), h, w, text_len, int(f_offset), str(device)), _build)
 
 
 def moss_empty_ref_kv(n_layers: int, hidden_dim: int, dtype: torch.dtype, device, cache: dict = None) -> torch.Tensor:
@@ -1013,14 +1051,11 @@ def _pack_offset_edit_refs(
     center: bool = False,
     allow_uxo: bool = False,
 ) -> tuple:
-    b = img_tok.shape[0]
-    tok_parts = [img_tok]
     h_acc = w_acc = 0
     index = 0.0
     ref_sig = []
     for ref in refs:
-        r4 = ref.squeeze(2) if ref.ndim == 5 else ref
-        rh_orig, rw_orig = int(r4.shape[-2]), int(r4.shape[-1])
+        rh_orig, rw_orig = int(ref.shape[-2]), int(ref.shape[-1])
         if method == "index":
             index += index_step
             ho = wo = 0
@@ -1033,10 +1068,16 @@ def _pack_offset_edit_refs(
             index = 1.0
             ho, wo = (0, w_acc) if (rh_orig + h_acc > rw_orig + w_acc) else (h_acc, 0)
             h_acc, w_acc = max(h_acc, rh_orig + ho), max(w_acc, rw_orig + wo)
-        r_pad = _pad_to_patch(r4.to(device=img_tok.device, dtype=img_tok.dtype), ps, mode="circular")
-        rtok, _, _ = _patchify_2d(r_pad, ps)
-        tok_parts.append(match_batch(rtok, b))
         ref_sig.append((rh_orig, rw_orig, index, ho, wo))
+
+    def _pack_refs():
+        b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
+        parts = []
+        for ref in refs:
+            r4 = ref.squeeze(2) if ref.ndim == 5 else ref
+            rtok, _, _ = _patchify_2d(_pad_to_patch(r4.to(device=img_tok.device, dtype=img_tok.dtype), ps, mode="circular"), ps)
+            parts.append(match_batch(rtok, b_ref))
+        return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).contiguous()
 
     def _build_rope():
         id_parts = [_grid_ids(h_lat, w_lat, ps, n_axes, device, center=center)]
@@ -1044,8 +1085,9 @@ def _pack_offset_edit_refs(
             id_parts.append(_grid_ids(rh, rw, ps, n_axes, device, index=idx, h_offset=ho, w_offset=wo, center=center))
         return _embed_nd_cs(module.pe_embedder, torch.cat(id_parts, dim=1))
 
+    ref_tok = _cached_tensors(cache, f"{tag}_refs", refs, (ps, str(img_tok.dtype), str(img_tok.device)), _pack_refs)
     rope_img = _cached(cache, (tag, id(module.pe_embedder), h_p, w_p, n_axes, tuple(ref_sig), str(device)), _build_rope)
-    return torch.cat(tok_parts, dim=1), rope_img
+    return torch.cat((img_tok, match_batch(ref_tok, img_tok.shape[0])), dim=1), rope_img
 
 
 def _flux_txt_rope(module, text_len: int, device, cache: dict = None) -> torch.Tensor:
@@ -1055,7 +1097,7 @@ def _flux_txt_rope(module, text_len: int, device, cache: dict = None) -> torch.T
     def _build_txt():
         txt_ids = torch.zeros((1, text_len, n_axes), device=device, dtype=torch.float32)
         if txt_dims:
-            pos = torch.linspace(0, text_len - 1, steps=text_len, device=device, dtype=torch.float32) if text_len > 1 else torch.zeros((text_len,), device=device, dtype=torch.float32)
+            pos = torch.arange(text_len, device=device, dtype=torch.float32)
             for ax in txt_dims:
                 txt_ids[:, :, ax] = pos
         return _embed_nd_cs(module.pe_embedder, txt_ids)
@@ -1089,10 +1131,6 @@ def flux_pack_and_rope(module, x: torch.Tensor, refs, text_len: int, device, cac
     )
     rope_txt = _flux_txt_rope(module, text_len, device, cache) if with_txt else None
     return img_all, rope_img, rope_txt
-
-
-def flux_unpack(out: torch.Tensor, h_lat: int, w_lat: int, ps: int, out_c: int) -> torch.Tensor:
-    return _unpatchify_2d(out[:, : (h_lat // ps) * (w_lat // ps)], h_lat, w_lat, ps, out_c)
 
 
 def chroma_rope(module, h_lat: int, w_lat: int, device, cache: dict = None) -> torch.Tensor:
@@ -1166,10 +1204,6 @@ def qwen_pack_and_rope(module, x: torch.Tensor, refs, text_len: int, device, cac
     return img_all, rope_img, _qwen_txt_rope(module, h_p, w_p, text_len, device, cache)
 
 
-def qwen_unpack(out: torch.Tensor, h_lat: int, w_lat: int, ps: int, out_c: int) -> torch.Tensor:
-    return _unpatchify_2d(out[:, : (h_lat // ps) * (w_lat // ps)], h_lat, w_lat, ps, out_c).unsqueeze(2)
-
-
 def _qwen21_grid_ids(pos: float, h: int, w: int, device, *, dh: float = 0.0, dw: float = 0.0) -> torch.Tensor:
     hh = torch.arange(h, device=device, dtype=torch.float32) - (h - h // 2) + dh
     ww = torch.arange(w, device=device, dtype=torch.float32) - (w - w // 2) + dw
@@ -1209,16 +1243,19 @@ def qwen21_edit_inputs(module, h: int, w: int, text_len: int, refs, image_slots,
 
     slots = (list(image_slots or []) + [text_len] * len(refs))[: len(refs)]
     bounds = [0] + slots + [text_len]
-    b_ref = math.lcm(*(r.shape[0] for r in refs))
-    ref_parts, ref_offsets, cur_ref = [], [], 0
+    ref_offsets, cur_ref = [], 0
     for r in refs:
-        rt = match_batch(r.to(device=device, dtype=dtype), b_ref)
-        toks = rt.flatten(2).transpose(1, 2)
-        ref_parts.append(toks)
-        ref_offsets.append((cur_ref, cur_ref + toks.shape[1], int(rt.shape[-2]), int(rt.shape[-1])))
-        cur_ref += toks.shape[1]
-    ref_tokens = torch.cat(ref_parts, dim=1).contiguous()
+        rh, rw = int(r.shape[-2]), int(r.shape[-1])
+        ref_offsets.append((cur_ref, cur_ref + rh * rw, rh, rw))
+        cur_ref += rh * rw
     ref_sig = tuple((rh, rw) for _, _, rh, rw in ref_offsets)
+
+    def _pack_refs():
+        b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
+        parts = [match_batch(r.to(device=device, dtype=dtype), b_ref).flatten(2).transpose(1, 2) for r in refs]
+        return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).contiguous()
+
+    ref_tokens = _cached_tensors(cache, "qwen21_refs", refs, (str(dtype), str(device)), _pack_refs)
 
     def _build_edit():
         gather_parts, prefix_ids, segs = [], [], []
@@ -1287,15 +1324,19 @@ def krea2_pack_and_rope(module, x: torch.Tensor, refs, device, cache: dict = Non
     img_tok, h_p, w_p = _patchify_2d(x4, ps)
     if not refs:
         return img_tok, krea2_rope(module, h_lat, w_lat, device, cache)
-    tok_parts = []
-    for ref in refs:
-        r4 = (ref.squeeze(2) if ref.ndim == 5 else ref).to(device=x4.device, dtype=x4.dtype)
-        if r4.shape[-2] != h_lat or r4.shape[-1] != w_lat:
-            r4 = _adaptive_resize_area_center(r4, w_lat, h_lat)
-        rtok, _, _ = _patchify_2d(r4, ps)
-        tok_parts.append(match_batch(rtok, b))
-    # Krea 2 sequence order is (context, *refs, img)
-    tok_parts.append(img_tok)
+
+    def _pack_refs():
+        b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
+        parts = []
+        for ref in refs:
+            r4 = (ref.squeeze(2) if ref.ndim == 5 else ref).to(device=x4.device, dtype=x4.dtype)
+            if r4.shape[-2] != h_lat or r4.shape[-1] != w_lat:
+                r4 = _adaptive_resize_area_center(r4, w_lat, h_lat)
+            rtok, _, _ = _patchify_2d(r4, ps)
+            parts.append(match_batch(rtok, b_ref))
+        return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).contiguous()
+
+    ref_tok = _cached_tensors(cache, "krea2_refs", refs, (ps, h_lat, w_lat, str(x4.dtype), str(x4.device)), _pack_refs)
     n_refs = len(refs)
     rope_img = _cached(
         cache,
@@ -1305,12 +1346,8 @@ def krea2_pack_and_rope(module, x: torch.Tensor, refs, device, cache: dict = Non
             torch.cat([*(_grid_ids(h_p, w_p, 1, 3, device, index=i + 1) for i in range(n_refs)), _grid_ids(h_p, w_p, 1, 3, device, index=0)], dim=1),
         ),
     )
-    return torch.cat(tok_parts, dim=1), rope_img
-
-
-def krea2_unpack(out: torch.Tensor, h_lat: int, w_lat: int, ps: int, out_c: int) -> torch.Tensor:
-    # Krea 2 appends noisy img AFTER refs: slice trailing n_img tokens.
-    return _unpatchify_2d(out[:, -((h_lat // ps) * (w_lat // ps)) :], h_lat, w_lat, ps, out_c).unsqueeze(2)
+    # Krea 2 sequence order is (context, *refs, img)
+    return torch.cat((match_batch(ref_tok, b), img_tok), dim=1), rope_img
 
 
 def _pid_sincos_1d(embed_dim: int, length: int, device, dtype: torch.dtype) -> torch.Tensor:
@@ -1328,9 +1365,8 @@ def _pid_timestep_emb(t_embedder, timesteps: torch.Tensor, compute_dtype: torch.
     return t_embedder.mlp(emb.to(compute_dtype))
 
 
-def _pid_gate(gate, x: torch.Tensor, lq: torch.Tensor, sigma: torch.Tensor, compute_dtype: torch.dtype = None) -> torch.Tensor:
-    x_in = _to_dtype(x, compute_dtype) if compute_dtype is not None else x
-    content_logit = gate.content_proj(torch.cat([x_in, lq], dim=-1))
+def _pid_gate(gate, x: torch.Tensor, lq: torch.Tensor, sigma: torch.Tensor, compute_dtype: torch.dtype) -> torch.Tensor:
+    content_logit = gate.content_proj(torch.cat([_to_dtype(x, compute_dtype), lq], dim=-1))
     sigma_offset = -gate.log_alpha.reshape(1, 1, 1).float().exp() * sigma.float().reshape(-1, 1, 1)
     return x + (torch.sigmoid(content_logit.float() + sigma_offset) * lq.float()).to(x.dtype)
 
@@ -1376,7 +1412,7 @@ def pid_traceable_forward(
     y_emb = module.y_embedder.proj(context)
     if not _pid_is_identity(module.y_embedder.norm):
         y_emb = _rms_norm(y_emb, module.y_embedder.norm, 1e-6, out_dtype=compute_dtype)
-    y_emb = (y_emb + module.y_pos_embedding[:, :l_txt, :].to(compute_dtype)).to(res_dtype)
+    y_emb = y_emb.to(res_dtype) + module.y_pos_embedding[:, :l_txt, :].to(res_dtype)
     condition = F.silu(t_emb)
 
     s = module.s_embedder.proj(x_patches)
@@ -1410,11 +1446,11 @@ def pid_traceable_forward(
         s = _gated_add(s, gml_x, _pid_swiglu(blk.mlp_x, _mod_rms_norm(s, blk.norm_x2, scl_x, sml_x, 1e-6, compute_dtype), compute_dtype))
         y_emb = _gated_add(y_emb, gml_y, _pid_swiglu(blk.mlp_y, _mod_rms_norm(y_emb, blk.norm_y2, scl_y, sml_y, 1e-6, compute_dtype), compute_dtype))
 
-    s = F.silu(t_emb + _to_dtype(s, compute_dtype))
+    s = F.silu(t_emb.to(res_dtype) + s)
     if pit_lq_feature is not None and module.pit_lq_gate is not None:
-        s = _pid_gate(module.pit_lq_gate, s, pit_lq_feature, degrade_sigma)
+        s = _pid_gate(module.pit_lq_gate, s, pit_lq_feature, degrade_sigma, compute_dtype)
 
-    s_cond = s.reshape(b * l_img, module.hidden_size)
+    s_cond = _to_dtype(s, compute_dtype).reshape(b * l_img, module.hidden_size)
     p2 = ps * ps
     pix_d = int(module.pixel_hidden_size)
     half = pix_d // 2

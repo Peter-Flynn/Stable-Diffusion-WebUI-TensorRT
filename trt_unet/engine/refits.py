@@ -76,6 +76,8 @@ class _Memory:
         self._fill_done.set()
         self._give_done = threading.Event()
         self._give_done.set()
+        self._open_done = threading.Event()
+        self._open_done.set()
         self._fill_error = None
 
     def _can_async_give(self) -> bool:
@@ -125,8 +127,9 @@ class _Memory:
         while True:
             self._fill_done.wait()
             self._give_done.wait()
+            self._open_done.wait()
             with self._state:
-                if not self._fill_done.is_set() or not self._give_done.is_set():
+                if self._open or not self._fill_done.is_set() or not self._give_done.is_set():
                     continue
                 try:
                     whole = not self._freed and not self._doomed and self._fill_error is None and self._take()
@@ -136,6 +139,8 @@ class _Memory:
                 if not whole:
                     self._release()
                 self._open = whole
+                if whole:
+                    self._open_done.clear()
                 break
         if not whole:
             yield None
@@ -154,8 +159,9 @@ class _Memory:
             run_async = False
             with self._state:
                 self._open = False
+                self._open_done.set()
                 if not released or self._doomed:
-                    self._release()
+                    self._release(can_unmap=released)
                 elif self._can_async_give():
                     self._give_done.clear()
                     with _pending_lock:
@@ -300,7 +306,7 @@ class _LinuxMemory(_Memory):
     def _view(self):
         return memoryview(self._map)
 
-    def _release(self):
+    def _release(self, can_unmap: bool = True):
         if self._freed:
             return
         self._freed = True
@@ -409,11 +415,12 @@ class _WindowsMemory(_Memory):
     def _give(self) -> bool:
         return _kernel32().OfferVirtualMemory(self._address, self.size, _OFFER_PRIORITY) == 0
 
-    def _release(self):
+    def _release(self, can_unmap: bool = True):
         if not self._freed:
             self._freed = True
-            if getattr(self, "_address", None):
-                _kernel32().VirtualFree(self._address, 0, 0x8000)  # MEM_RELEASE
+            addr, self._address = getattr(self, "_address", None), None
+            if addr and can_unmap:
+                _kernel32().VirtualFree(addr, 0, 0x8000)  # MEM_RELEASE
 
     def __del__(self):
         with contextlib.suppress(Exception):

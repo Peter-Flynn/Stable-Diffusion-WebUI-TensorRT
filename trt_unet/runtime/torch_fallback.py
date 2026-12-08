@@ -101,7 +101,10 @@ class TorchFallbackMixin:
             for name, b in mod._buffers.items():
                 if b is not None and b.device == off:
                     bufs.append((mod, name, b))
-            a = {k: list(mod.__dict__[k]) if k in mod.__dict__ else _MISSING for k in ("weight_function", "bias_function")}
+            a = {
+                k: (list(mod.__dict__[k]) if isinstance(mod.__dict__[k], list) else mod.__dict__[k]) if k in mod.__dict__ else _MISSING
+                for k in ("weight_function", "bias_function")
+            }
             for k in compat.SNAPSHOT_ATTRS:
                 a[k] = mod.__dict__.get(k, _MISSING)
             attrs.append((mod, a))
@@ -133,7 +136,7 @@ class TorchFallbackMixin:
                 for k, v in a.items():
                     if v is _MISSING:
                         mod.__dict__.pop(k, None)
-                    elif k in ("weight_function", "bias_function"):
+                    elif k in ("weight_function", "bias_function") and isinstance(v, list):
                         mod.__dict__[k] = list(v)
                     else:
                         mod.__dict__[k] = v
@@ -143,9 +146,13 @@ class TorchFallbackMixin:
                 m.__dict__.pop("device", None)
             else:
                 m.device = m_dev
-            if p_dev is not _MISSING:
+            if p_dev is _MISSING:
+                self.patcher.__dict__.pop("current_device", None)
+            else:
                 self.patcher.current_device = p_dev
-            if offload_buf is not _MISSING:
+            if offload_buf is _MISSING:
+                m.__dict__.pop("model_offload_buffer_memory", None)
+            else:
                 m.model_offload_buffer_memory = offload_buf
 
     def _fast_load_torch_unet(self, dev: torch.device):
@@ -439,8 +446,7 @@ class TorchFallbackMixin:
     def _torch_act_bytes(self, shape: tuple) -> int:
         sb, sh, sw, _ = shape
         prec = self.model.record.precision if self.model is not None else None
-        kw = {"precision": prec} if prec is not None else {}
-        est = working.call_bytes(self.arch, self.patcher, sb, sw * self.arch.downscale, sh * self.arch.downscale, **kw)
+        est = working.call_bytes(self.arch, self.patcher, sb, sw * self.arch.downscale, sh * self.arch.downscale, precision=prec)
         full_shape = list(self.arch.latent_shape(sb, sh, sw, self.channels))
         with contextlib.suppress(Exception):
             model = self.patcher.model
@@ -526,6 +532,7 @@ class TorchFallbackMixin:
             self.schedule._missed.clear()
         if self.dit_speed is not None:
             self.dit_speed.release()
+        self._feeds.clear()
         self._hold(self.patcher, *self._cnet_models)
         for m in list(trt_model._models.values()):
             if m.loaded or m.opened:

@@ -375,7 +375,7 @@ def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, 
     return next((p for p in (FP4, INT4, MXFP8, FP8, INT8) if p in allowed), full_16)
 
 
-def resolve_precision(arch, patcher=None, requested: str = None, sm: tuple = None, total_vram: int = None) -> str:
+def resolve_precision(arch, patcher=None, requested: str = None, sm: tuple = None, total_vram: int = None, *, ckpt_info: CheckpointQuantInfo = None) -> str:
     if arch is None:
         return FP16
     sm = sm if sm is not None else common.gpu_sm()
@@ -385,7 +385,8 @@ def resolve_precision(arch, patcher=None, requested: str = None, sm: tuple = Non
             return requested
         common.logger.warning(f"Precision {requested!r} isn't supported for {getattr(arch, 'name', 'this model')} on sm{sm[0]}{sm[1]}; selecting automatically.")
     module = getattr(getattr(patcher, "model", None), "diffusion_model", None) if patcher is not None else None
-    ckpt_info = checkpoint_quant_info(patcher, arch=arch) if patcher is not None else None
+    if ckpt_info is None and patcher is not None:
+        ckpt_info = checkpoint_quant_info(patcher, arch=arch)
     return auto_precision(arch, param_count(module), sm=sm, total_vram=total_vram, ckpt_info=ckpt_info)
 
 
@@ -902,6 +903,13 @@ def _calib_small_cache(source, dev: torch.device) -> dict:
     return out
 
 
+class _ProxySeq(list):
+    def __call__(self, x):
+        for child in self:
+            x = child(x)
+        return x
+
+
 class _CalibProxy:
     def __init__(self, mod, prefix: str, source, device=None, dtype: torch.dtype = None, stats: dict = None, stager: staging.WeightStager = None, small: dict = None, amax_memo: list = None):
         self._mod = mod
@@ -962,10 +970,21 @@ class _CalibProxy:
         return val
 
     def __getitem__(self, key):
+        if isinstance(self._mod, (torch.nn.Sequential, torch.nn.ModuleList)):
+            items = list(self._mod._modules.items())
+            if isinstance(key, slice):
+                wrapped = [self._wrap(m, k) if isinstance(m, torch.nn.Module) else m for k, m in items[key]]
+                return _ProxySeq(wrapped) if isinstance(self._mod, torch.nn.Sequential) else wrapped
+            k, val = items[key]
+            return self._wrap(val, k) if isinstance(val, torch.nn.Module) else val
         val = self._mod[key]
         return self._wrap(val, key) if isinstance(val, torch.nn.Module) else val
 
     def __iter__(self):
+        if isinstance(self._mod, (torch.nn.Sequential, torch.nn.ModuleList)):
+            for k, child in self._mod._modules.items():
+                yield self._wrap(child, k) if isinstance(child, torch.nn.Module) else child
+            return
         for i, child in enumerate(self._mod):
             yield self._wrap(child, i) if isinstance(child, torch.nn.Module) else child
 

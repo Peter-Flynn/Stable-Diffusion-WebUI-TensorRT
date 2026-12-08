@@ -540,23 +540,26 @@ def _host_slab(nbytes: int):
     release_pinned()
     size = max(nbytes, 1)
     dev = None
+    if torch.cuda.is_available():
+        with contextlib.suppress(Exception):
+            cand = common.device()
+            if cand.type == "cuda":
+                dev = cand
     t, kind = torch.empty(size, dtype=torch.uint8), "pageable"
-    with contextlib.suppress(Exception):
-        dev = common.device()
-        with common.on_device(dev):
+    if dev is not None:
+        with contextlib.suppress(Exception), common.on_device(dev):
             cudart = torch.cuda.cudart()
-            if int(cudart.cudaHostRegister(t.data_ptr(), t.numel(), 0)) == 0:
+            if int(cudart.cudaHostRegister(t.data_ptr(), t.numel(), 1)) == 0:  # cudaHostRegisterPortable
                 kind = "registered"
             else:
                 cudart.cudaGetLastError()
-    if kind == "pageable":
-        del t
-        try:
-            dev = dev or common.device()
-            with common.on_device(dev):
-                t, kind = torch.empty(size, dtype=torch.uint8, pin_memory=True), "pinned"
-        except RuntimeError:
-            t, dev = torch.empty(size, dtype=torch.uint8), None
+        if kind == "pageable":
+            del t
+            try:
+                with common.on_device(dev):
+                    t, kind = torch.empty(size, dtype=torch.uint8, pin_memory=True), "pinned"
+            except Exception:
+                t, dev = torch.empty(size, dtype=torch.uint8), None
     _pinned.update(tensor=t, kind=kind, used=True, device=dev)
     return t
 
@@ -851,7 +854,12 @@ class Decode:
                     held[-1].t.mul_(self.scale)
 
             held, stats = self._run(plan, h, w, fill)
-            out = self._out(held[len(plan.stages) - 1].t)
+            last_t = held[len(plan.stages) - 1].t
+            del held
+            if self.arena is not None:
+                _record_stream(side, self.arena.memory)
+                self.arena.release()
+            out = self._out(last_t)
             return (out, stats) if self.encoding else out
 
         res, orig = self._run_on_stream(execute)

@@ -78,35 +78,31 @@ def _broadcast_sigma(sigma, ref: torch.Tensor) -> torch.Tensor:
     return s.view(ref.shape[0], *([1] * (ref.ndim - 1)))
 
 
-def to_x0(predictor, sigma: torch.Tensor, model_output: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-    xf, vf = x.float(), model_output.float()
-    sf = _broadcast_sigma(sigma, xf)
+def _x0_scales(predictor, sigma: torch.Tensor, ref: torch.Tensor) -> tuple:
+    sf = _broadcast_sigma(sigma, ref)
     if getattr(predictor, "prediction_type", "const") == "v_prediction":
         sd = float(getattr(predictor, "sigma_data", 1.0) or 1.0)
         denom = sf * sf + sd * sd
-        return xf * (sd * sd / denom) - vf * (sf * sd / denom.sqrt())
-    return xf - vf * sf
+        return sd * sd / denom, sf * sd / denom.sqrt()
+    return None, sf
+
+
+def to_x0(predictor, sigma: torch.Tensor, model_output: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    xf, vf = x.float(), model_output.float()
+    xs, vs = _x0_scales(predictor, sigma, xf)
+    return (xf * xs if xs is not None else xf) - vf * vs
 
 
 def to_x0_with_delta(predictor, sigma: torch.Tensor, c_out: torch.Tensor, delta: torch.Tensor, x: torch.Tensor) -> tuple:
     xf, cf = x.float(), c_out.float()
-    sf = _broadcast_sigma(sigma, xf)
-    if getattr(predictor, "prediction_type", "const") == "v_prediction":
-        sd = float(getattr(predictor, "sigma_data", 1.0) or 1.0)
-        denom = sf * sf + sd * sd
-        v_scale = sf * sd / denom.sqrt()
-        return xf * (sd * sd / denom) - cf * v_scale, delta * v_scale
-    return xf - cf * sf, delta * sf
+    xs, vs = _x0_scales(predictor, sigma, xf)
+    return (xf * xs if xs is not None else xf) - cf * vs, delta * vs
 
 
 def from_x0(predictor, sigma: torch.Tensor, x0: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     xf, x0f = x.float(), x0.float()
-    sf = _broadcast_sigma(sigma, xf)
-    if getattr(predictor, "prediction_type", "const") == "v_prediction":
-        sd = float(getattr(predictor, "sigma_data", 1.0) or 1.0)
-        denom = sf * sf + sd * sd
-        return (xf * (sd * sd / denom) - x0f) * denom.sqrt() / (sf * sd).clamp_min(1e-6)
-    return (xf - x0f) / sf.clamp_min(1e-6)
+    xs, vs = _x0_scales(predictor, sigma, xf)
+    return ((xf * xs if xs is not None else xf) - x0f) / vs.clamp_min(1e-6)
 
 
 def sigma_from_timesteps(predictor, timesteps: torch.Tensor) -> torch.Tensor:
@@ -182,7 +178,10 @@ def freqca_forecast(us: list, ys: list, target_u: float, *, order: int = 2, cuto
     y_last = ys[-1].float()
     if len(ys) < 2:
         return y_last
-    y_fc = eval_linear_combination(ys, forecast_weights(us, target_u, order=order))
+    ws = forecast_weights(us, target_u, order=order)
+    if ws[-1] == 1.0 and all(w == 0.0 for w in ws[:-1]):
+        return y_last
+    y_fc = eval_linear_combination(ys, ws)
     h, w_dim = y_last.shape[-2], y_last.shape[-1]
     if h < 4 or w_dim < 4:
         return y_fc

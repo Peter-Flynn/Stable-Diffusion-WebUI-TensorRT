@@ -678,7 +678,7 @@ def _consume_builder_stdout(stdout, progress, *, stop_on_result: bool = False) -
     return result, got_result
 
 
-def _watch_builder(proc, fn, *, kill_on_exit: bool = False) -> tuple:
+def _watch_builder(proc, fn) -> tuple:
     state, lock, done_ev = {}, threading.Lock(), threading.Event()
 
     def stop(reason=None):
@@ -698,7 +698,7 @@ def _watch_builder(proc, fn, *, kill_on_exit: bool = False) -> tuple:
             if CANCEL.is_set():
                 return stop("cancelled")
             if _exited(proc):
-                if kill_on_exit and os.name != "nt":
+                if os.name != "nt":
                     stop()
                 return
             if (short := _memory_short()):
@@ -721,7 +721,7 @@ def run_builder(job_path: str, progress=None) -> dict:
     proc = _spawn_builder([job_path])
     ended = False
     try:
-        (result, _), reason = _watch_builder(proc, lambda: _consume_builder_stdout(proc.stdout, progress), kill_on_exit=True)
+        (result, _), reason = _watch_builder(proc, lambda: _consume_builder_stdout(proc.stdout, progress))
         ended = True
     finally:
         _reap_tree(proc, kill=not ended)

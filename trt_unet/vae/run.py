@@ -776,6 +776,9 @@ def _run_with_retries(model: VaeModel, side: _Side, encoding: bool, vae, key: st
                 whole = False
                 if model.record.is_wan:
                     found = None
+                elif found is not None and model.record.scaled and _exponents.get(side.key, EXPONENT) == EXPONENT:
+                    # Whole already ran at 2^-EXPONENT and overflowed; skip repeating that scale in strips.
+                    _exponents[side.key] = EXPONENT + EXPONENT_STEP
                 dest = "in strips" if found is not None else "on PyTorch"
                 logger.info(
                     f"The VAE {role} engines produced NaN/Inf values in {_whole_label(model.record)}, so this VAE's {role} runs {dest} from now on."
@@ -1211,7 +1214,7 @@ def _finish_output(vae, image, device):
         if common.free(device, trim=False) >= need:
             with contextlib.suppress(torch.cuda.OutOfMemoryError):
                 return vae.process_output(image.float()).movedim(1, -1).contiguous().to(out_dev)
-    res = vae.process_output(image.to(device=out_dev, dtype=torch.float32, copy=image.device == out_dev and image.dtype == torch.float32))
+    res = vae.process_output(image.to(device=out_dev, dtype=torch.float32))
     return res.movedim(1, -1)
 
 
@@ -1240,6 +1243,8 @@ def _run_whole(model: VaeModel, vae, encoding: bool, data, n: int):
         raw = post.infer({"x": mid.pop("x"), "attention": h}, 0, stream)[out_name]
         del h, mid
         ok_fin = torch.isfinite(raw).all()
+        if not encoding and start + n >= b:
+            model.release()
         if encoding:
             if record.is_wan:
                 out = raw[:, :record.encoder["config"]["latent_channels"]].to(vae.output_device).float()
@@ -1258,6 +1263,21 @@ def _run_whole(model: VaeModel, vae, encoding: bool, data, n: int):
         buf = _put_batch(buf, out, start, n, b, vae.output_device)
         del out
     return buf
+
+
+def _decode_pre(model: VaeModel, vae, pre, z_chunk, stream, out_scale: float, *, overflow=_DEFAULT_OVERFLOW):
+    record, device = model.record, model.load_device
+    z = _scale_in(z_chunk, device, record.dtype, record.whole_scale)
+    mid = pre.infer({"latent": z}, 0, stream)
+    del z
+    x, q, k, v = mid.pop("x"), mid.pop("q"), mid.pop("k"), mid.pop("v")
+    del mid
+    model.release()  # free PRE activation arena before mid-block attention allocates scores/output
+    attended = _attention(model, vae, q, k, v, out_scale=out_scale)
+    del q, k, v
+    if not _check_finite(torch.isfinite(x).all() & torch.isfinite(attended).all(), record, False, where="pre engine", overflow=overflow, src=z_chunk):
+        return None
+    return x, attended
 
 
 def _plan_or_trim(model: VaeModel, planner, plan, h: int, w: int, beside: int, engines: bool):
@@ -1290,15 +1310,10 @@ def _run_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engines: bool):
     for i in range(b):
         if not _ensure_room(model, i, before, release=True):
             return _NO_ROOM
-        z = _scale_in(samples_in[i:i + 1], device, dtype, wscale)
-        mid = side.engine(PRE).infer({"latent": z}, 0, stream)
-        del z
-        x = mid.pop("x")
-        attended = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"), out_scale=side.scale)
-        del mid
-        if not _check_finite(torch.isfinite(x).all() & torch.isfinite(attended).all(), record, False, where="pre engine", overflow=None, src=samples_in[i:i + 1]):
+        pre_out = _decode_pre(model, vae, side.engine(PRE), samples_in[i:i + 1], stream, side.scale, overflow=None)
+        if pre_out is None:
             return None, ""
-        model.release()
+        x, attended = pre_out
         plan = _plan_or_trim(model, decoder, plan, h, w, beside, engines)
         if plan is None:
             return _NO_ROOM
@@ -1470,15 +1485,10 @@ def _run_wan_decode_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engi
     for i in range(b):
         if not _ensure_room(model, i, before, release=True):
             return _NO_ROOM
-        z = _scale_in(samples_in[i:i + 1], device, dtype, wscale)
-        mid = pre.infer({"latent": z}, 0, stream)
-        del z
-        x = mid.pop("x")
-        attended = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"), out_scale=wscale)
-        del mid
-        if not _check_finite(torch.isfinite(x).all() & torch.isfinite(attended).all(), record, False, where="pre engine", src=samples_in[i:i + 1]):
+        pre_out = _decode_pre(model, vae, pre, samples_in[i:i + 1], stream, wscale)
+        if pre_out is None:
             return None, ""
-        model.release()
+        x, attended = pre_out
         if not _ensure_room(model, i, strip_room):
             return _NO_ROOM
         model.arena.get(s_act)

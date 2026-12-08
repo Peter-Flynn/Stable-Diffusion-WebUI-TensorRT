@@ -46,11 +46,16 @@ def _sampling_cache_key(model_sampling, device):
         sig_key = None
         if isinstance(sig, torch.Tensor) and sig.numel() > 0:
             flat = sig.detach().reshape(-1)
-            sig_key = (flat.numel(), float(flat[0]), float(flat[flat.numel() // 2]), float(flat[-1]))
+            n = flat.numel()
+            idx = flat.new_tensor([0, n // 2, n - 1], dtype=torch.long)
+            sig_key = (n, *flat.index_select(0, idx).float().cpu().tolist())
         return (
             type(model_sampling),
             lo,
             hi,
+            getattr(model_sampling, "prediction_type", None),
+            getattr(model_sampling, "zsnr", None),
+            getattr(model_sampling, "beta_schedule", None),
             getattr(model_sampling, "shift", None),
             getattr(model_sampling, "multiplier", None),
             getattr(model_sampling, "sigma_data", None),
@@ -69,7 +74,9 @@ def tables(model_sampling, device) -> torch.Tensor:
         hit = _TABLES_CACHE.get(key)
         if hit is not None:
             return hit
-    lo, hi = float(model_sampling.sigma_min), float(model_sampling.sigma_max)
+    lo, hi = max(float(model_sampling.sigma_min), 1e-6), float(model_sampling.sigma_max)
+    if not (hi > lo):
+        raise RuntimeError(f"{type(model_sampling).__name__} has invalid sigma range [{lo}, {hi}]")
     grid = torch.linspace(math.log(lo / 2), math.log(hi * 2), GRID, dtype=torch.float64)
     sigma = grid.exp().float().to(device)
     ones, zeros = torch.ones(GRID, 1, device=device), torch.zeros(GRID, 1, device=device)
@@ -84,7 +91,7 @@ def tables(model_sampling, device) -> torch.Tensor:
     alpha = columns[-1]
     valid = alpha >= LATENT
     ratio = grid[valid] - alpha[valid].log()
-    if not bool((ratio[1:] > ratio[:-1]).all()):
+    if int(valid.sum()) < 2 or not bool((ratio[1:] > ratio[:-1]).all()):
         raise RuntimeError(f"{type(model_sampling).__name__}'s noise to latent ratio doesn't rise with sigma")
     inverse = torch.linspace(float(ratio[0]), float(ratio[-1]), GRID, dtype=torch.float64)
     at = torch.from_numpy(numpy.interp(inverse.numpy(), ratio.numpy(), grid[valid].exp().numpy()))
@@ -242,7 +249,8 @@ def _store_x_sigma(entry: Entry, x: torch.Tensor, sigma: torch.Tensor):
     n = entry.shape[0]
     entry.x = _f32(x[:n])
     s = sigma.reshape(-1).to(device=entry.x.device, dtype=torch.float32)
-    entry.sigma = (s[:n] if s.shape[0] >= n else s.expand(n)).clone(memory_format=torch.contiguous_format)
+    s_n = s[:n] if s.shape[0] >= n else (s.expand(n) if s.shape[0] == 1 else s[:1].expand(n))
+    entry.sigma = s_n.clone(memory_format=torch.contiguous_format)
 
 
 class Tracker:
@@ -403,7 +411,7 @@ class Tracker:
             got = True
             self.read = True
             self.noisy = self.noisy or any(s > NOISY for s in shares)
-            failed = any(r > 0 for r in reasons)
+            failed = any(not (r <= 0) for r in reasons)
             if step is not None and failed:
                 self._bad.add(step)
             if step is not None and step == self._status_step:
