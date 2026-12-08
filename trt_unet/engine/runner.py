@@ -714,7 +714,7 @@ class Engine:
                 t = feed[name]
                 is_zero = bool(getattr(t, "_trt_static_zero", False))
                 if t.dtype != dtype or t.device != dev or not t.is_contiguous():
-                    t = feed[name] = t.to(device=dev, dtype=dtype, memory_format=torch.contiguous_format)
+                    t = feed[name] = t.to(device=dev, dtype=dtype, copy=True, memory_format=torch.contiguous_format)
                     if is_zero:
                         t._trt_static_zero = True
                 if is_zero:

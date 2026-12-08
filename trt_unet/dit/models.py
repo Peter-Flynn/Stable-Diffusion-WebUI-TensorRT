@@ -341,6 +341,16 @@ def _qkv_norm_rope(
     return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
 
 
+def _flux_mlp(mlp, h: torch.Tensor, compute_dtype: torch.dtype) -> torch.Tensor:
+    raw = getattr(mlp, "_mod", mlp)
+    if type(raw).__name__ == "YakMLP":
+        return mlp.down_proj(_swiglu(mlp.gate_proj(h), mlp.up_proj(h), compute_dtype))
+    if isinstance(raw, torch.nn.Sequential) and len(raw) == 3 and type(raw[1]).__name__ == "SiLUActivation":
+        g, u = mlp[0](h).chunk(2, dim=-1)
+        return mlp[2](_swiglu(g, u, compute_dtype))
+    return mlp(h)
+
+
 def _flux_double_block(
     block,
     img_res: torch.Tensor,
@@ -375,10 +385,10 @@ def _flux_double_block(
     txt_attn, img_attn = attn[:, :txt_len], attn[:, txt_len:]
 
     img_res = _gated_add(img_res, img_mod1.gate, block.img_attn.proj(img_attn))
-    img_res = _gated_add(img_res, img_mod2.gate, block.img_mlp(_adaln_layer_norm_fp32(img_res, img_mod2.scale, img_mod2.shift, 1e-6, compute_dtype)))
+    img_res = _gated_add(img_res, img_mod2.gate, _flux_mlp(block.img_mlp, _adaln_layer_norm_fp32(img_res, img_mod2.scale, img_mod2.shift, 1e-6, compute_dtype), compute_dtype))
 
     txt_res = _gated_add(txt_res, txt_mod1.gate, block.txt_attn.proj(txt_attn))
-    txt_res = _gated_add(txt_res, txt_mod2.gate, block.txt_mlp(_adaln_layer_norm_fp32(txt_res, txt_mod2.scale, txt_mod2.shift, 1e-6, compute_dtype)))
+    txt_res = _gated_add(txt_res, txt_mod2.gate, _flux_mlp(block.txt_mlp, _adaln_layer_norm_fp32(txt_res, txt_mod2.scale, txt_mod2.shift, 1e-6, compute_dtype), compute_dtype))
     return img_res, txt_res
 
 
@@ -403,6 +413,9 @@ def _flux_single_block(block, x_res: torch.Tensor, vec, rope_all_pair: tuple, he
     if getattr(block, "yak_mlp", False):
         half = block.mlp_hidden_dim_first // 2
         mlp = _swiglu(mlp[..., half:], mlp[..., :half], compute_dtype)
+    elif type(getattr(block.mlp_act, "_mod", block.mlp_act)).__name__ == "SiLUActivation":
+        g, u = mlp.chunk(2, dim=-1)
+        mlp = _swiglu(g, u, compute_dtype)
     else:
         mlp = block.mlp_act(mlp)
     return _gated_add(x_res, mod.gate, block.linear2(torch.cat((attn, mlp), dim=2)))
