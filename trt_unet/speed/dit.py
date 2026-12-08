@@ -94,10 +94,15 @@ def _push_hist(us: list, cols: tuple, u_now: float, vals: tuple, maxlen: int):
                 col.pop(0)
 
 
+# High-q tail uncond-drop convergence bounds measured on Anima 2B FP8 and MOSS-Image 5B FP8.
+TAIL_DD_REL_MAX = 0.04
+TAIL_DD_COS_MAX = 0.35
+
+
 class _CfgCache:
     """Per-tile / per-image CFG-pairing state (FasterCache, Adaptive Guidance, GuideCache)."""
 
-    __slots__ = ("fresh_cond", "last_uncond", "delta", "delta_kf", "delta_consec", "cos", "guide_weight", "boost_skeys")
+    __slots__ = ("fresh_cond", "last_uncond", "delta", "delta_kf", "delta_consec", "cos", "guide_weight", "prev_dd", "tail_ready", "boost_skeys")
 
     def __init__(self):
         self.fresh_cond = {}    # skey -> (step_index, out_tensor, is_real_full, x_tensor)
@@ -107,17 +112,22 @@ class _CfgCache:
         self.delta_consec = {}  # skey -> consecutive FasterCache reuses
         self.cos = {}           # skey -> cos(c, u)
         self.guide_weight = {}  # skey -> spatial guidance-share weight (mean ~ 1.0)
+        self.prev_dd = {}       # skey -> previous x0 guidance delta dc - du (FP32)
+        self.tail_ready = {}    # skey -> bool: guidance converged below TAIL_DD_* thresholds
         self.boost_skeys = set()
 
     def clear_skey(self, skey):
         # Intentionally preserves fresh_cond / last_uncond for same-step partition mismatch checks.
-        for d in (self.delta, self.delta_kf, self.delta_consec, self.cos, self.guide_weight):
+        for d in (self.delta, self.delta_kf, self.delta_consec, self.cos, self.guide_weight, self.prev_dd, self.tail_ready):
             d.pop(skey, None)
         self.boost_skeys.discard(skey)
 
-    def clear_all(self):
-        for d in (self.delta, self.delta_kf, self.delta_consec, self.cos, self.guide_weight, self.boost_skeys):
+    def clear_all(self, *, keep_tail_ready: bool = False):
+        dicts = (self.delta, self.delta_kf, self.delta_consec, self.cos, self.guide_weight, self.prev_dd, self.boost_skeys)
+        for d in dicts:
             d.clear()
+        if not keep_tail_ready:
+            self.tail_ready.clear()
 
     def clear_step(self):
         self.fresh_cond.clear()
@@ -139,7 +149,10 @@ class _CfgCache:
             return None
         return entry[1]
 
-    def update_pair(self, skey, step_index: int, progress: float, cond_scale: float, adaptive_cos: float, readback, weight_err_fn, *, same_latent: bool = False, eq_cache: dict = None) -> bool:
+    def update_pair(
+        self, skey, step_index: int, progress: float, cond_scale: float, adaptive_cos: float, readback, weight_err_fn,
+        *, same_latent: bool = False, eq_cache: dict = None, predictor=None, sigma_slice=None, tail_probe_start: float = None,
+    ) -> bool:
         fc, fu = self.fresh_cond.get(skey), self.last_uncond.get(skey)
         if fc is None or fu is None or fc[0] != step_index or not fc[2] or fu[0] != step_index:
             return True
@@ -152,6 +165,17 @@ class _CfgCache:
             readback.send(("delta_err", skey), weight_err_fn(prev_delta, delta, skey))
         if adaptive_cos > 0.0 and progress >= 0.50:
             readback.send(("cfg_cos", skey), F.cosine_similarity(c_out.flatten(1), u_out.flatten(1), dim=1).min())
+        if tail_probe_start is not None and progress >= tail_probe_start and predictor is not None and sigma_slice is not None:
+            dc = to_x0(predictor, sigma_slice, c_out, fc[3])
+            du = to_x0(predictor, sigma_slice, u_out, fc[3])
+            dd = dc - du
+            prev_dd = self.prev_dd.get(skey)
+            if prev_dd is not None and prev_dd.shape == dd.shape:
+                dims = tuple(range(1, dd.ndim))
+                dd_rel = (torch.linalg.vector_norm(dd, dim=dims) / torch.linalg.vector_norm(dc, dim=dims).clamp_min(1e-6)).max()
+                dd_cos = F.cosine_similarity(dd.flatten(1), prev_dd.flatten(1), dim=1).max()
+                readback.send(("tail_dd", skey), dd_rel, dd_cos)
+            self.prev_dd[skey] = dd.detach()
         if skey not in self.delta and len(self.delta) >= 8:
             # Never evict a tile whose COND already ran on this step and whose UNCOND is still pending.
             victim = next((k for k in self.delta if k not in self.fresh_cond or k in self.last_uncond), None)
@@ -325,7 +349,7 @@ class DiTSchedule:
         self._undecided = None if self.idle or self.done else (total, steps, step, sigma)
         if self.done:
             self.branches.clear()
-            self._cfg.clear_all()
+            self._cfg.clear_all(keep_tail_ready=True)
         else:
             for k in [k for k, st in self.branches.items() if index - st.last_seen_index > speed.STALE]:
                 del self.branches[k]
@@ -368,8 +392,14 @@ class DiTSchedule:
                         break
 
     def _collect(self):
-        for tag, ((value,),) in self._readback.ready():
+        for tag, rows in self._readback.ready():
             kind = tag[0]
+            if kind == "tail_dd":
+                skey = tag[1]
+                if skey not in self._volatile_skeys:
+                    self._cfg.tail_ready[skey] = float(rows[0][0]) <= TAIL_DD_REL_MAX and float(rows[1][0]) <= TAIL_DD_COS_MAX
+                continue
+            value = rows[0][0]
             if kind == "err":
                 _, bkey, idx, du, age = tag
                 val = float(value)
@@ -480,8 +510,23 @@ class DiTSchedule:
             return True
         return st is not None and bool(st.us) and u_now > st.us[-1] + 1e-7
 
+    def _flow_sigma_blocked(self, u_now: float) -> bool:
+        if self.quality < 0.85 or getattr(self.predictor, "prediction_type", "const") != "const":
+            return False
+        if self._levels:
+            max_sig = -float(self._levels[0])
+        elif self.sigmas:
+            max_sig = max(float(s) for s in self.sigmas)
+        else:
+            max_sig = float(getattr(self.predictor, "sigma_max", 1.0) or 1.0)
+        if max_sig > 1.05:
+            return False
+        # Regime-I speciation guard for shifted Flow schedules: protect sigma >= 0.90 at q >= 0.90.
+        ceil = 0.895 if self.quality >= 0.90 else 0.95 - 0.055 * ((self.quality - 0.85) / 0.05)
+        return u_now > ceil
+
     def _branch_can_skip(self, bkey: tuple, u_now: float, x_slice=None) -> bool:
-        if not self.region or self.idle or self.done or self._no_skip or self._branch_volatile(bkey):
+        if not self.region or self.idle or self.done or self._no_skip or self._branch_volatile(bkey) or self._flow_sigma_blocked(u_now):
             return False
         st = self.branches.get(bkey)
         if st is None or len(st.ys) < 2 or st.last_full_u is None or self._is_upward_jump(u_now, st):
@@ -494,7 +539,7 @@ class DiTSchedule:
         # Cheap CPU Kalman/step gate runs BEFORE the GPU Wiener cuFFT + .item() sync.
         pred = self._pred_step_err(st, du, bkey)
         if pred is None:
-            if not (len(st.ys) >= 3 and st.consec_skips == 0):
+            if self.quality >= 0.90 or not (len(st.ys) >= 3 and st.consec_skips == 0):
                 return False
         elif (st.accum_err + pred) > self._effective_tol(self.tolerance):
             return False
@@ -503,13 +548,17 @@ class DiTSchedule:
         return True
 
     def _can_tail_drop_uncond(self, skey=None) -> bool:
-        return (
+        if not (
             self._cfg_shortcuts_allowed()
             and self.tail_uncond_drop > 0.0
             and skey not in self._volatile_skeys
             and (self.region or self.done)
             and self._progress >= (1.0 - self.tail_uncond_drop) - 1e-6
-        )
+        ):
+            return False
+        if self.quality >= 0.90:
+            return bool(self._cfg.tail_ready.get(skey, False))
+        return True
 
     def _can_adaptive_drop_uncond(self, skey) -> bool:
         if (
@@ -785,9 +834,10 @@ class DiTSchedule:
             self._cfg.clear_skey(skey)
 
         if tag in (0, 1) and skey not in self._volatile_skeys and not self._asymmetric_cfg:
+            tail_probe = max(0.50, 1.0 - self.tail_uncond_drop - 0.15) if (self.quality >= 0.90 and self.tail_uncond_drop > 0.0) else None
             if not self._cfg.update_pair(
                 skey, self.index, self._sched_progress(), self._cond_scale, self.adaptive_cos, self._readback, self._weighted_rel_err,
-                same_latent=same_latent, eq_cache=self._step_eq,
+                same_latent=same_latent, eq_cache=self._step_eq, predictor=self.predictor, sigma_slice=sigma_slice, tail_probe_start=tail_probe,
             ):
                 self._disable_cfg(no_skip=True)
 

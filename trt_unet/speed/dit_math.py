@@ -196,10 +196,10 @@ def tier_policy(quality: float) -> dict:
     q = max(0.0, min(1.0, float(quality)))
     if q >= 0.85:
         t = (1.0 - q) / 0.15
-        return _policy(_lerp(0.06, 0.15, t), 1 if q >= 0.96 else 2, 0.0 if q >= 0.98 else _lerp(0.0, 0.13, t), 0, 1.0, 0.0, 0.0, _lerp(0.20, 0.25, t))
+        return _policy(_lerp(0.03, 0.15, t), 1 if q >= 0.95 else 2, 0.20, 0, 1.0, 0.0, 0.0, _lerp(0.14, 0.25, t))
     if q >= 0.65:
         t = (0.85 - q) / 0.20
-        return _policy(_lerp(0.15, 0.27, t), 3, _lerp(0.13, 0.29, t), 1, _lerp(0.38, 0.26, t), _lerp(0.60, 0.88, t), 0.0, _lerp(0.25, 0.34, t))
+        return _policy(_lerp(0.15, 0.27, t), 3, _lerp(0.20, 0.29, t), 1, _lerp(0.38, 0.26, t), _lerp(0.60, 0.88, t), 0.0, _lerp(0.25, 0.34, t))
     if q >= 0.40:
         t = (0.65 - q) / 0.25
         return _policy(_lerp(0.27, 0.48, t), 3 if q >= 0.55 else 4, _lerp(0.29, 0.38, t), 2, _lerp(0.26, 0.20, t), _lerp(0.88, 1.25, t), _lerp(0.97, 0.945, t), _lerp(0.34, 0.56, t))

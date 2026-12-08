@@ -21,12 +21,33 @@ MOVED = 0.01
 AGE_EXPONENT = 0.5
 
 
+HIGH_QUALITY_START = 0.8
+HIGH_QUALITY_TOLERANCE = 0.15  # measured on SDXL/WAI across 5 samplers: LPIPS 0.016-0.027 at 1.12-1.30x
+HIGH_QUALITY_WARMUP = 0.40     # avoids wasted early checks where BRANCH=0 age=1 error is 0.6-1.5
+HIGH_QUALITY_CHECKS = 2
+
+
 def tolerance(quality: float) -> float:
-    if quality >= 1:
-        return 0.0
     if quality <= 0:
         return math.inf
-    return 1.5 * ((1 - quality) / quality) ** (2 / 3)
+    if quality <= HIGH_QUALITY_START:
+        return 1.5 * ((1 - quality) / quality) ** (2 / 3)
+    base = 1.5 * ((1 - HIGH_QUALITY_START) / HIGH_QUALITY_START) ** (2 / 3)
+    t = min(1.0, (quality - HIGH_QUALITY_START) / (1.0 - HIGH_QUALITY_START))
+    return base + (HIGH_QUALITY_TOLERANCE - base) * t
+
+
+def min_interval(quality: float) -> int:
+    if quality <= HIGH_QUALITY_START:
+        return INTERVAL
+    return 2 if quality <= 0.85 else 1
+
+
+def quality_warmup(quality: float) -> float:
+    if quality <= HIGH_QUALITY_START:
+        return 0.0
+    t = min(1.0, (quality - HIGH_QUALITY_START) / (1.0 - HIGH_QUALITY_START))
+    return WARMUP + (HIGH_QUALITY_WARMUP - WARMUP) * t
 
 
 def drift(check: tuple, age: int) -> float:
@@ -186,6 +207,8 @@ def shallow_shapes(shapes: dict, deep: dict) -> dict:
 class Schedule:
     def __init__(self, warmup: float = WARMUP, tail: float = TAIL, quality: float = QUALITY):
         self.warmup, self.tail, self.quality = warmup, tail, quality
+        self._eff_warmup = max(warmup, quality_warmup(quality))
+        self._min_interval = min_interval(quality)
         self.tolerance = tolerance(quality)
         self.index = None
         self.region = self.idle = self.done = False
@@ -223,7 +246,7 @@ class Schedule:
         self._collect()
         self._follow(index, step)
         self._levels, self.idle, self.done = window_state(
-            self.warmup, self.tail, MIN_STEPS, self.sigmas, self._levels, index, total, steps, step, self.done
+            self._eff_warmup, self.tail, MIN_STEPS, self.sigmas, self._levels, index, total, steps, step, self.done
         )
         self.region, self.kind = False, None
         self._undecided = None if self.idle or self.done else (total, steps, step, sigma)
@@ -273,7 +296,7 @@ class Schedule:
         return (self._anchor is not None and self._anchor > self._start) or self.index - self._start > 4
 
     def _decide(self, index, total, steps, step, sigma) -> tuple:
-        start, end = window_bounds(self.warmup, self.tail, self._levels, total, steps)
+        start, end = window_bounds(self._eff_warmup, self.tail, self._levels, total, steps)
         if self._levels is not None:
             position = sigma_position(self._levels, sigma, step, index)
             fallback_per = None
@@ -298,13 +321,17 @@ class Schedule:
 
     def _check_due(self, index) -> bool:
         gap = index - self._checked_at
-        if gap < CHECKS * self.per:
+        cadence = HIGH_QUALITY_CHECKS if self._min_interval <= 1 else CHECKS
+        if gap < cadence * self.per:
             return False
-        far = self.latest is not None and drift(self.latest, INTERVAL) > FAR * self.tolerance
-        return not far or gap >= 3 * CHECKS * self.per
+        # When waiting for age=1 error to drop into tolerance, re-check on every cadence without 3x backoff.
+        if self._min_interval <= 1 and (self.latest is None or drift(self.latest, 1) > self.tolerance):
+            return True
+        far = self.latest is not None and drift(self.latest, max(1, self._min_interval)) > FAR * self.tolerance
+        return not far or gap >= 3 * cadence * self.per
 
     def _wait(self, age: int) -> bool:
-        if age < INTERVAL or self.tolerance == math.inf:
+        if age < self._min_interval or self.tolerance == math.inf:
             return True
         return self.tolerance > 0 and self.latest is not None and drift(self.latest, age) <= self.tolerance
 

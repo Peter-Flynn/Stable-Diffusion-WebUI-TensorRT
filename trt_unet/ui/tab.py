@@ -683,7 +683,7 @@ def on_ui_settings():
         (runtime.FULL_END, round(speed.TAIL * 100), "Speed Hacks: share of steps at the end that run in full (%)", pct,
          "where fine detail settles; the last step always runs in full"),
         (runtime.QUALITY, speed.QUALITY, "Speed Hacks: quality", {"minimum": 0, "maximum": 1, "step": 0.01},
-         "higher stays closer to full denoising; 0.9 is the default balance; lower skips more work (longer gaps between full UNet steps, looser error tolerance and more CFG shortcuts on DiTs) for extra speed, down to maximum skipping between the start and end shares at 0"),
+         f"higher stays closer to full denoising (1.0 targets visual parity with Automatic via conservative closed-loop skipping); {speed.QUALITY:g} is the default balance; lower skips more work (longer gaps between full UNet steps, looser error tolerance and more CFG shortcuts on DiTs) for extra speed, down to maximum skipping between the start and end shares at 0"),
     ):
         shared.opts.add_option(
             key, shared.OptionInfo(default, title, gr.Slider, params, section=section, category_id="sd", infotext=runtime.INFOTEXT[key]).info(info),
