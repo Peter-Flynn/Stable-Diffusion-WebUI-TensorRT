@@ -94,9 +94,10 @@ def _push_hist(us: list, cols: tuple, u_now: float, vals: tuple, maxlen: int):
                 col.pop(0)
 
 
-# High-q tail uncond-drop convergence bounds measured on Anima 2B FP8 and MOSS-Image 5B FP8.
+# High-q unbatched tail uncond-drop convergence bounds: MOSS-Image steps 15-19 measure cos(dd) 0.017-0.060,
+# whereas Anima stays 0.125-0.379 while eyes and highlights are still forming.
 TAIL_DD_REL_MAX = 0.04
-TAIL_DD_COS_MAX = 0.35
+TAIL_DD_COS_MAX = 0.08
 
 
 class _CfgCache:
@@ -547,7 +548,7 @@ class DiTSchedule:
             return False
         return True
 
-    def _can_tail_drop_uncond(self, skey=None) -> bool:
+    def _can_tail_drop_uncond(self, skey=None, *, batched: bool = False) -> bool:
         if not (
             self._cfg_shortcuts_allowed()
             and self.tail_uncond_drop > 0.0
@@ -557,7 +558,8 @@ class DiTSchedule:
         ):
             return False
         if self.quality >= 0.90:
-            return bool(self._cfg.tail_ready.get(skey, False))
+            # Batched FP8 engines incur a B=2->B=1 quant shift on cond-only calls; keep full CFG on batched high-q.
+            return (not batched) and bool(self._cfg.tail_ready.get(skey, False))
         return True
 
     def _can_adaptive_drop_uncond(self, skey) -> bool:
@@ -693,8 +695,9 @@ class DiTSchedule:
             )
         )
         pair_cfg_ok = occ_match and (n_groups == 1 or batched_1to1)
-        tail_drop = pair_cfg_ok and not upward_jump and not slg_active and (self._can_tail_drop_uncond(skey) or self._can_adaptive_drop_uncond(skey))
+        tail_drop = pair_cfg_ok and not upward_jump and not slg_active and (self._can_tail_drop_uncond(skey, batched=batched_1to1) or self._can_adaptive_drop_uncond(skey))
         fc_ok = pair_cfg_ok and not upward_jump and not skip_changed and self._can_fastercache_uncond(skey)
+        prefer_unbatched_tail = self.quality >= 0.90 and n_groups == 1 and tail_drop
 
         for gi, (slc, bkey, is_u, can_skip) in enumerate(groups):
             st = self.branches.get(bkey)
@@ -704,7 +707,7 @@ class DiTSchedule:
             fc_ok = False
 
         # Phase-lock full-skip per group key across split calls (unbatched MOSS, multi-cond A AND B, Perp-Neg).
-        if not batched_1to1 and not self.done:
+        if not batched_1to1 and not self.done and not prefer_unbatched_tail:
             group_keys = {g[1] for g in groups}
             for gi, (slc, bkey, is_u, can_skip) in enumerate(groups):
                 gkey = self._group_key(bkey)
@@ -727,7 +730,7 @@ class DiTSchedule:
                     if self.fresh_cond_for(skey, require_real_full=False, x_slice=x[slc]) is not None:
                         groups[gi] = (slc, bkey, is_u, True)
 
-        if not self.done and not self._no_skip:
+        if not self.done and not self._no_skip and not prefer_unbatched_tail:
             if all(g[3] for g in groups) or (batched_1to1 and (tail_drop or fc_ok) and any(g[1][0] == 0 and g[3] for g in groups)):
                 return {"mode": "skip_all", "groups": groups, "u": u_now, "skey": skey, "tail_drop": tail_drop, "fc_ok": fc_ok, "batched_1to1": batched_1to1}
 
@@ -834,7 +837,7 @@ class DiTSchedule:
             self._cfg.clear_skey(skey)
 
         if tag in (0, 1) and skey not in self._volatile_skeys and not self._asymmetric_cfg:
-            tail_probe = max(0.50, 1.0 - self.tail_uncond_drop - 0.15) if (self.quality >= 0.90 and self.tail_uncond_drop > 0.0) else None
+            tail_probe = max(0.50, 1.0 - self.tail_uncond_drop - 0.15) if (not same_latent and self.quality >= 0.90 and self.tail_uncond_drop > 0.0) else None
             if not self._cfg.update_pair(
                 skey, self.index, self._sched_progress(), self._cond_scale, self.adaptive_cos, self._readback, self._weighted_rel_err,
                 same_latent=same_latent, eq_cache=self._step_eq, predictor=self.predictor, sigma_slice=sigma_slice, tail_probe_start=tail_probe,
