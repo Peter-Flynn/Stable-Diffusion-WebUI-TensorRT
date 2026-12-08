@@ -562,7 +562,7 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, precision: str = 
 
 def _builder_env() -> dict:
     # Drops tcmalloc from LD_PRELOAD (webui.sh preloads it): it's slow to return the memory a build frees to the system.
-    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", TRT_BUILDER_PARENT_PID=str(os.getpid()))
     preload = [p for p in re.split(r"[\s:]+", env.get("LD_PRELOAD", "")) if p]
     if any("tcmalloc" in os.path.basename(p) for p in preload):
         preload = [p for p in preload if "tcmalloc" not in os.path.basename(p)]
@@ -623,7 +623,6 @@ def _reap_tree(proc, *, kill: bool = True, timeout: float = 5.0):
         if kill:
             _kill_tree(proc)
         elif os.name != "nt":
-            # Wait un-reaped (WNOWAIT) first so the PGID stays reserved while cleaning up any stray grandchildren.
             deadline = time.monotonic() + timeout
             while not _exited(proc) and time.monotonic() < deadline:
                 time.sleep(0.05)
@@ -708,12 +707,14 @@ def _watch_builder(proc, fn, *, kill_on_exit: bool = False) -> tuple:
     watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     try:
-        return fn(), state.get("reason")
+        out = fn()
     finally:
         with lock:
             state["done"] = True
+            reason = state.get("reason")
         done_ev.set()
         watcher.join(timeout=1.0)
+    return out, reason
 
 
 def run_builder(job_path: str, progress=None) -> dict:
@@ -796,10 +797,9 @@ class _BuilderWorker:
             if result and not _exited(proc):
                 self._kill()
                 return result
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=2)
+            self.proc = None
+            _reap_tree(proc, kill=False, timeout=2.0)
             code = proc.returncode
-            self._kill()
             if result and code is None:
                 return result
             return {"ok": False, "error": f"the builder exited unexpectedly (code {code})"}

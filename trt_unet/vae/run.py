@@ -17,7 +17,7 @@ from ..engine import gpu
 from ..common import logger, notify
 from .records import (
     ENCODE_POST, ENCODE_PRE, ENCODER, EXPONENT, EXPONENT_MAX, EXPONENT_STEP, POST, PRE, Record, digest,
-    encoder_unsupported, engine_dtype, is_decoder_weight, is_encoder_weight, is_flux2_vae, label, precision_label,
+    encoder_unsupported, engine_dtype, is_decoder_weight, is_encoder_weight, is_flux2_vae, precision_label,
     record_for, scaled_bias, unsupported, weight_bytes,
 )
 
@@ -545,7 +545,7 @@ def _copy_stream(device):
 
 
 def _whole_label(record: Record) -> str:
-    return label(record.meta["dtype"]) + (f" scaled by 2^-{record.whole_exponent}" if record.whole_exponent else "")
+    return precision_label(record.meta["dtype"]) + (f" scaled by 2^-{record.whole_exponent}" if record.whole_exponent else "")
 
 
 def _scale_in(t, device, dtype, wscale: float):
@@ -582,7 +582,7 @@ def _check_finite(ok_fin, record: Record, encoding: bool, *, where: str = "engin
     exc = (_WholeOverflow if record.whole_exponent else None) if overflow is _DEFAULT_OVERFLOW else overflow
     if exc is not None:
         raise exc()
-    prec = precision_label(record.dtype) if where == "strip engines" else _whole_label(record)
+    prec = _whole_label(record)
     which = f"The VAE {role}'s {where}" if where != "engines" else f"The VAE {role} engines"
     notify(f"{which} produced NaN/Inf values in {prec}, so this {noun} runs on PyTorch.")
     return False
@@ -1303,7 +1303,7 @@ def _run_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engines: bool):
         if plan is None:
             return _NO_ROOM
         x_factor = side.scale / wscale
-        if x_factor != 1.0:  # scale in FP32 and cast back to engine dtype before strip slab allocates
+        if x_factor != 1.0:
             x = (x.float() * x_factor).to(dtype)
         inputs = [x, attended]
         del x, attended
@@ -1403,7 +1403,6 @@ def _wan_strip_slices(total: int, max_strip: int, top_halo: int, bot_halo: int, 
 
 
 def _pick_wan_strip_h(total: int, max_h: int, min_h: int, top_h: int, bot_h: int, need_fn, budget: int):
-    # Pick the largest strip plan in [max(min_h, top_h + bot_h + 2), max_h] whose actual max slice height fits budget.
     halo_sum = top_h + bot_h
     floor_h = max(min_h, halo_sum + 2)
     if max_h < floor_h:

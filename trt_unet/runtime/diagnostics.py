@@ -275,6 +275,8 @@ def detach_and_clear_infotext(p):
 
 
 def note_speed_hacks(schedule):
+    if not is_generation_thread():
+        return
     params = _gen_params()
     if params is not None:
         params["TensorRT"] = SPEED_HACKS

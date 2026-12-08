@@ -11,7 +11,7 @@ import weakref
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from ..common import logger
+from ..common import gpu_sm, logger
 
 # Measured on SDXL (1024x1472 at batch 1 and 2, 1536x2208): TensorRT's activation memory is 1.28x the figure, 1.31x with
 # inputs and outputs, and up to 1.48x with what the sampler holds between calls. 1.40 x common.BUFFER (1.10) = 1.54.
@@ -124,7 +124,7 @@ def _saved_path():
 def _default_prec(arch) -> str:
     from ..build import quant
 
-    return (quant.BF16 if quant.gpu_sm() >= (8, 0) else quant.FP16) if getattr(arch, "is_dit", False) else quant.FP16
+    return (quant.BF16 if gpu_sm() >= (8, 0) else quant.FP16) if getattr(arch, "is_dit", False) else quant.FP16
 
 
 def _disk_key(arch, dt=None):

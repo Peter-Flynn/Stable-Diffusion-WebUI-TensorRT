@@ -15,7 +15,7 @@ from .records import (
     DECODE_STRIP, ENCODE_POST, ENCODE_PRE, ENCODE_STRIP, ENCODER, ENGINE_VERSION, EXPONENT, POST, PRE, RETRY_SHARES,
     Record, config, digest, dtype_name, encoder_config, excess, folder, is_decoder_weight, is_encoder_weight,
     loaded_vae, parts_missing, path_prefix, records_matching, remove_record, scaled, shapes_for, spans_disjoint,
-    unsupported, vae_scale, vram_budget, wan_has_strips, wanted, why_smaller,
+    unavailable_reason, vae_scale, vram_budget, wan_has_strips, wanted, why_smaller,
 )
 
 
@@ -228,11 +228,8 @@ def export_strips(vae, work: str, dtype, device, names, encoding: bool = False, 
 def build(arch, profiles: list, work: str, optimization_level=None, progress=None, vae=None, *, force: bool = False):
     from ..build import export
 
-    if getattr(arch, "kind", None) == "pid":
-        return None, "PixelDiT decodes in pixel space (no VAE engines needed)", 0
     vae = vae if vae is not None else loaded_vae()
-    reason = "no VAE is loaded" if vae is None else unsupported(vae)
-    if reason:
+    if (reason := unavailable_reason(arch, vae)):
         return None, reason, 0
     skipped = 0
 
@@ -515,7 +512,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
         moves = (
             [(p, f"vae_{p}.plan", new.plan(p), old.plan(p) if old else None) for p in (PRE, POST) + (ENCODER if enc_meta is not None else ())]
             + [(n, f"{DECODE_STRIP}{n}.plan", new.strip_plan(n), old.strip_plan(n) if old else None) for n in strip_meta]
-            + [(ENCODE_STRIP + n, f"{ENCODE_STRIP}{n}.plan", new.encoder_strip_plan(n), old.encoder_strip_plan(n) if old else None) for n in enc_strips]
+            + [(ENCODE_STRIP + n, f"{ENCODE_STRIP}{n}.plan", new.strip_plan(n, encoding=True), old.strip_plan(n, encoding=True) if old else None) for n in enc_strips]
         )
         for built_key, work_name, dst, prev in moves:
             if built_key in built:

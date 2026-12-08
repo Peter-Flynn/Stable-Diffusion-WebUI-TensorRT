@@ -145,7 +145,6 @@ class Progress(trt.IProgressMonitor):
         except KeyboardInterrupt:
             self.cancel = True
 
-
     def close(self):
         for name in list(self.phases):
             self._close(name)
@@ -391,27 +390,32 @@ def _watch_parent_death():
 
             ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
     elif os.name == "nt":
-        # Worker mode reads stdin synchronously per job, so watch the parent PID directly on Windows.
+        # Worker mode reads stdin synchronously per job, so watch the WebUI PID directly (os.getppid() may be venvlauncher.exe).
         with contextlib.suppress(Exception):
             import ctypes
 
-            k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
             k32.OpenProcess.restype = ctypes.c_void_p
             k32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
             k32.WaitForSingleObject.restype = ctypes.c_uint32
             k32.CloseHandle.argtypes = (ctypes.c_void_p,)
-            handle = k32.OpenProcess(0x00100000, False, os.getppid())  # SYNCHRONIZE
-            if handle:
-                def _wait_parent():
-                    try:
-                        if k32.WaitForSingleObject(handle, 0xFFFFFFFF) == 0:
-                            os._exit(3)
-                    finally:
-                        with contextlib.suppress(Exception):
-                            k32.CloseHandle(handle)
+            ppid = int(os.environ.get("TRT_BUILDER_PARENT_PID") or 0) or os.getppid()
+            handle = k32.OpenProcess(0x00100000, False, ppid)  # SYNCHRONIZE
+            if not handle:
+                if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER: parent already exited
+                    os._exit(3)
+                return
 
-                threading.Thread(target=_wait_parent, daemon=True).start()
+            def _wait_parent():
+                try:
+                    if k32.WaitForSingleObject(handle, 0xFFFFFFFF) == 0:
+                        os._exit(3)
+                finally:
+                    with contextlib.suppress(Exception):
+                        k32.CloseHandle(handle)
+
+            threading.Thread(target=_wait_parent, daemon=True).start()
 
 
 def worker_main(cache_path: str = None):
@@ -420,51 +424,36 @@ def worker_main(cache_path: str = None):
     builder = trt.Builder(logger)
     # Always keep an in-memory ITimingCache so parallel shards reuse timings across jobs even when save_timing_cache=False.
     cache = _load_timing_cache(builder, cache_path, logger)
-    timed = save_pending = False
-
-    def flush_cache():
-        nonlocal timed, save_pending
-        if timed and save_pending and cache is not None and cache_path:
-            _save_timing_cache(cache, cache_path)
-            timed = save_pending = False
-
-    try:
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                job = json.loads(line)
-            except Exception as e:
-                result = _fail(e, logger, False)
-                result["memory_warnings"] = 0
-                _send(RESULT, result)
-                continue
-            if job.get("cmd") == "quit":
-                break
-            req_cache = job.get("timing_cache")
-            if req_cache != cache_path:
-                flush_cache()
-                cache_path = req_cache
-                cache = _load_timing_cache(builder, cache_path, logger)
-                timed = save_pending = False
-            logger.errors.clear()
-            logger._seen.clear()
-            logger.memory_warnings = 0
-            logger.memory_example = None
-            try:
-                result, did_time = _run_with_builder(builder, cache, job, logger, _progress_sender())
-                if did_time:
-                    timed = True
-                    if job.get("save_timing_cache", True):
-                        save_pending = True
-            except Exception as e:
-                result = _fail(e, logger, bool(job.get("strip", True)))
-            result["memory_warnings"] = logger.memory_warnings
-            flush_cache()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            job = json.loads(line)
+        except Exception as e:
+            result = _fail(e, logger, False)
+            result["memory_warnings"] = 0
             _send(RESULT, result)
-    finally:
-        flush_cache()
+            continue
+        if job.get("cmd") == "quit":
+            break
+        req_cache = job.get("timing_cache")
+        if req_cache != cache_path:
+            cache_path = req_cache
+            cache = _load_timing_cache(builder, cache_path, logger)
+        logger.errors.clear()
+        logger._seen.clear()
+        logger.memory_warnings = 0
+        logger.memory_example = None
+        did_time = False
+        try:
+            result, did_time = _run_with_builder(builder, cache, job, logger, _progress_sender())
+        except Exception as e:
+            result = _fail(e, logger, bool(job.get("strip", True)))
+        result["memory_warnings"] = logger.memory_warnings
+        if did_time and job.get("save_timing_cache", True):
+            _save_timing_cache(cache, cache_path)
+        _send(RESULT, result)
     return 0
 
 

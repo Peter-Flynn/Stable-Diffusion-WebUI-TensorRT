@@ -203,7 +203,6 @@ def _policy(*vals) -> dict:
 
 
 def tier_policy(quality: float) -> dict:
-    """Continuous quality-tiered policy across quality in [0, 1] (Tier 1 lossless -> Tier 4 draft)."""
     q = max(0.0, min(1.0, float(quality)))
     if q >= 0.85:
         t = (1.0 - q) / 0.15

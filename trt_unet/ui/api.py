@@ -15,6 +15,7 @@ from ..vae import records as vae_mod
 from ..profiles import Profile, default_profiles
 
 BUILDING = threading.Event()
+PENDING_BUILD = threading.Event()
 BUILD_LOCK = threading.Lock()
 _BUILD_STATE_LOCK = threading.Lock()
 _ui_epoch = 0
@@ -42,6 +43,19 @@ def bump_ui_epoch():
 def set_build_state(**kwargs):
     with _BUILD_STATE_LOCK:
         _build_state.update(kwargs)
+
+
+def _begin_build_state(*, stage: str, vae_only: bool, force: bool, cancelling: bool = False):
+    set_build_state(
+        building=True,
+        cancelling=cancelling,
+        fraction=0.0,
+        stage=stage,
+        started_at=time.time(),
+        finished_at=None,
+        vae_only=bool(vae_only),
+        force=bool(force),
+    )
 
 
 def build_state_snapshot() -> dict:
@@ -289,7 +303,6 @@ def quant_warning_state(*, sm: tuple = None, total_vram: int = None) -> dict:
 
 
 def unload_memory(*, clear_ram_cache: bool = True) -> dict:
-    """Lock-safely unloads loaded TRT engines, arenas, pinned buffers, and optionally the RAM refit cache."""
     from modules.call_queue import queue_lock
 
     from ..runtime import hooks as runtime
@@ -323,7 +336,6 @@ def unload_memory(*, clear_ram_cache: bool = True) -> dict:
 
 
 def status_snapshot() -> dict:
-    """Lock-free JSON status snapshot for GET /trt/status."""
     from ..runtime import hooks as runtime
 
     sd_model, _, arch, records, precision = current()
@@ -354,7 +366,7 @@ def status_snapshot() -> dict:
     return {
         "trt_version": trt_ver,
         "gpu_name": gpu_name,
-        "gpu_sm": list(quant.gpu_sm()),
+        "gpu_sm": list(common.gpu_sm()),
         "sd_unet": runtime.setting(),
         "mode": store.mode(),
         "checkpoint": getattr(getattr(sd_model, "sd_checkpoint_info", None), "model_name", None) if compat.is_loaded_sd_model(sd_model) else None,
@@ -470,7 +482,6 @@ def run_build_locked(
     progress_cb=None,
     check_arch: bool = True,
 ):
-    """Core build implementation shared by UI build, Rebuild VAE only, and POST /trt/build. Caller holds BUILD_LOCK."""
     export = arch = profile_list = None
     summary = {"ok": False, "error": None, "built_count": 0, "deleted_count": 0, "vae_built": False, "vae_error": None}
     try:
@@ -479,15 +490,11 @@ def run_build_locked(
         from ..build import export
 
         cancelling = export.CANCEL.is_set()
-        set_build_state(
-            building=True,
-            cancelling=cancelling,
-            fraction=0.0,
+        _begin_build_state(
             stage="cancelling" if cancelling else "waiting for queue",
-            started_at=time.time(),
-            finished_at=None,
-            vae_only=bool(vae_only),
-            force=bool(force_rebuild),
+            vae_only=vae_only,
+            force=force_rebuild,
+            cancelling=cancelling,
         )
 
         def _on_progress(frac: float, stage: str):
@@ -521,14 +528,8 @@ def run_build_locked(
                 if export.CANCEL.is_set():
                     result = {"ok": False, "error": "cancelled", "records": []}
                 elif vae_only and not vpart:
-                    vae = vae_mod.loaded_vae()
-                    why = (
-                        "VAE builds are not available." if not vae_mod.available()
-                        else "PixelDiT does not use a VAE." if getattr(arch, "kind", None) == "pid"
-                        else "No VAE is loaded." if vae is None
-                        else (f"The loaded VAE is unsupported ({u})." if (u := vae_mod.unsupported(vae)) else None)
-                    )
-                    result = {"ok": False, "error": why, "records": []} if why else {"ok": True, "records": []}
+                    why = vae_mod.unavailable_reason(arch)
+                    result = {"ok": False, "error": f"{why[0].upper()}{why[1:]}.", "records": []} if why else {"ok": True, "records": []}
                 else:
                     result = {"ok": True, "records": []}
                     if todo or vpart:
@@ -571,7 +572,6 @@ def run_build_locked(
         message = f"### The build failed\n`{e}`"
         summary.update(ok=False, error=str(e))
     finally:
-        BUILDING.clear()
         if export is not None:
             export.CANCEL.clear()
         bump_ui_epoch()
@@ -584,12 +584,13 @@ def run_build_locked(
                 finished_at=time.time(),
                 last_result=dict(summary),
             )
+        BUILDING.clear()
+        PENDING_BUILD.clear()
         BUILD_LOCK.release()
     return message, draft, summary
 
 
 def start_api_build(data: dict) -> tuple:
-    """Starts a TensorRT build via POST /trt/build. Never mutates saved UI precision."""
     from ..build import export
 
     opt_level = data.get("optimization_level", 3)
@@ -629,16 +630,7 @@ def start_api_build(data: dict) -> tuple:
     try:
         export.CANCEL.clear()
         BUILDING.set()
-        set_build_state(
-            building=True,
-            cancelling=False,
-            fraction=0.0,
-            stage="starting",
-            started_at=time.time(),
-            finished_at=None,
-            vae_only=vae_only,
-            force=force,
-        )
+        _begin_build_state(stage="starting", vae_only=vae_only, force=force)
         kwargs = dict(force_rebuild=force, vae_only=vae_only, precision_override=prec_override, check_arch=False)
         if wait:
             handed_off = True
@@ -649,16 +641,16 @@ def start_api_build(data: dict) -> tuple:
         return {"ok": True, "accepted": True, "build": build_state_snapshot()}, 202
     finally:
         if not handed_off:
-            BUILDING.clear()
             export.CANCEL.clear()
             set_build_state(building=False, cancelling=False, stage="failed", finished_at=time.time())
+            BUILDING.clear()
             BUILD_LOCK.release()
 
 
 def cancel_build():
     from ..build import export
 
-    if not (BUILDING.is_set() or BUILD_LOCK.locked()):
+    if not (BUILDING.is_set() or BUILD_LOCK.locked() or PENDING_BUILD.is_set()):
         return
     export.CANCEL.set()
     if BUILDING.is_set():

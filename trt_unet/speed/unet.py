@@ -80,8 +80,11 @@ def window_state(warmup: float, tail: float, min_steps: int, sigmas, levels, ind
 
 
 def sigma_position(levels: list, sigma, step: int, index: int) -> int:
-    t = torch.as_tensor(sigma)
-    sig = float(t) if t.numel() == 1 else float(t.max())
+    if isinstance(sigma, (int, float)):
+        sig = float(sigma)
+    else:
+        t = torch.as_tensor(sigma)
+        sig = float(t) if t.numel() == 1 else float(t.max())
     # Sigmas recomputed from log sigma (DPM++ SDE, RES) differ from the schedule's by FP32 rounding.
     return max(bisect.bisect_right(levels, -sig * (1 - 1e-4)) - 1, step + 1 if index else 0)
 

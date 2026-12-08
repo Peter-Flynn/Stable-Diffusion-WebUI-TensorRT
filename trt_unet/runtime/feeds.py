@@ -93,14 +93,14 @@ class FeedBuilder:
         if spec is not None:
             if spec.context_ndim == 3 and context.ndim > 3:
                 context = context.reshape(context.shape[0], -1, context.shape[-1])
-            ps = spec.patch_spatial
+            ps = (self.arch.multiple // self.arch.downscale) if self.arch.downscale > 0 else spec.patch_spatial
             if ps > 1:
                 orig_h, orig_w = x.shape[-2], x.shape[-1]
                 pad_h, pad_w = (-orig_h) % ps, (-orig_w) % ps
                 if pad_h or pad_w:
                     orig_spatial = (x.shape[2], orig_h, orig_w) if x.ndim == 5 else (orig_h, orig_w)
                     pad_spec = (0, pad_w, 0, pad_h, 0, 0) if x.ndim == 5 else (0, pad_w, 0, pad_h)
-                    x = torch.nn.functional.pad(x, pad_spec, mode=spec.pad_mode)
+                    x = torch.nn.functional.pad(x, pad_spec, mode="circular")
         return x, context, orig_spatial
 
     def prepare_moss_ref_kv(self, weights, extra_conds, dev, dtype, *, lora_transitioned: bool = False):

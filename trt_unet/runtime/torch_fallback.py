@@ -61,8 +61,6 @@ def load_torch_unet(patcher, shape):
 
 
 class TorchFallbackMixin:
-    # Fast CPU-weight snapshot/restore and pinned-DMA GPU slab upload for temporary PyTorch side-calls/pauses on Pass.
-
     def _snapshot_torch_cpu(self):
         # Hold references to the UNet's existing CPU weights before partially_load moves them to VRAM so unloading
         # simply restores the CPU pointers (~50ms) instead of copying 4.8 GiB back over PCIe (~3.3s). Skipped on
@@ -106,8 +104,7 @@ class TorchFallbackMixin:
             a = {k: list(mod.__dict__[k]) if k in mod.__dict__ else _MISSING for k in ("weight_function", "bias_function")}
             for k in compat.SNAPSHOT_ATTRS:
                 a[k] = mod.__dict__.get(k, _MISSING)
-            if a:
-                attrs.append((mod, a))
+            attrs.append((mod, a))
         state = (
             getattr(model, "model_lowvram", True),
             getattr(model, "lowvram_patch_counter", 0),
@@ -447,16 +444,20 @@ class TorchFallbackMixin:
         full_shape = list(self.arch.latent_shape(sb, sh, sw, self.channels))
         with contextlib.suppress(Exception):
             model = self.patcher.model
-            fn = getattr(type(model), "memory_required", None)
-            if callable(fn):
-                pt = fn(model, full_shape)
-            else:
-                saved = model.__dict__.pop("memory_required", _MISSING)
-                try:
-                    pt = self.patcher.memory_required(full_shape)
-                finally:
-                    if saved is not _MISSING:
-                        model.__dict__["memory_required"] = saved
+            saved = model.__dict__.get("memory_required", _MISSING)
+            raw = saved
+            while hasattr(raw, "_trt_before"):
+                raw = raw._trt_before
+            if raw is not saved:
+                if raw is None:
+                    model.__dict__.pop("memory_required", None)
+                else:
+                    model.__dict__["memory_required"] = raw
+            try:
+                pt = self.patcher.memory_required(full_shape)
+            finally:
+                if raw is not saved:
+                    model.__dict__["memory_required"] = saved
             if pt and pt != float("inf"):
                 est = max(est, int(pt))
         return est

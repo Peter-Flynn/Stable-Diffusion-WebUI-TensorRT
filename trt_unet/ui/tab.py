@@ -83,11 +83,11 @@ def _mode_of(label) -> str:
     return next((m for m, text in MODE_LABELS.items() if text == label), store.PER_PROFILE)
 
 
-def _mode_outputs(selected=None):
-    have = bool(store.records())
+def _mode_outputs(selected=None, *, have=None, mode=None):
+    have = bool(store.records()) if have is None else bool(have)
     if have:
         SETTLED.set()
-    mode = store.mode()
+    mode = store.mode() if mode is None else mode
     asking = not SETTLED.is_set()
     shown = _mode_of(selected) if selected and not have else mode
     if asking:
@@ -205,7 +205,7 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
         if pending is not None:
             return f"Checkpoint `{pending.model_name}` is selected, but Forge Neo hasn't loaded it yet. Click **Load selected checkpoint** (or generate an image first), then build engines."
         return "No checkpoint is loaded. Load one, then refresh this tab."
-    name = sd_model.sd_checkpoint_info.model_name
+    name = getattr(sd_model.sd_checkpoint_info, "model_name", "unknown")
     pending_note = (
         f"*Selected checkpoint `{pending.model_name}` isn't loaded yet — click **Load selected checkpoint** to switch before building.*"
         if pending is not None else ""
@@ -306,12 +306,11 @@ def _vae_status(arch) -> str:
 def _vae_line(part: str, arch=None) -> str:
     if not vae_mod.available():
         return ""
-    if getattr(arch, "kind", None) == "pid":
-        return "*PixelDiT decodes in pixel space (no VAE engines needed).*"
     if part:
         return f"**Building also builds the engines for {part}.**"
-    vae = vae_mod.loaded_vae()
-    reason = "no VAE is loaded" if vae is None else vae_mod.unsupported(vae)
+    reason = vae_mod.unavailable_reason(arch)
+    if getattr(arch, "kind", None) == "pid":
+        return f"*{reason}.*"
     return f"*The VAE runs on PyTorch: {reason}.*" if reason else "*The VAE's engines are built for these sizes.*"
 
 
@@ -354,8 +353,8 @@ def _index(choice):
     return int(match.group(1)) - 1 if match else None
 
 
-def _draft_outputs(draft, records, select=None, arch=None, precision=None, sync_arch=None, force_rebuild: bool = False):
-    mode = store.mode()
+def _draft_outputs(draft, records, select=None, arch=None, precision=None, sync_arch=None, force_rebuild: bool = False, *, mode=None):
+    mode = store.mode() if mode is None else mode
     profiles = [Profile.from_dict(d) for d in draft]
     choices = [NEW] + [_label(i, p) for i, p in enumerate(profiles)]
     selected = choices[select + 1] if select is not None and select < len(profiles) else NEW
@@ -364,10 +363,18 @@ def _draft_outputs(draft, records, select=None, arch=None, precision=None, sync_
     vpart = api.vae_part(profiles, arch, force=bool(force_rebuild)) if profiles else ""
     has_changes = bool(todo or extra or prune_other or vpart)
     if sync_arch is not None and arch is not None and arch.id == sync_arch and store.load_draft(arch.id) is not None:
-        if not profiles or not has_changes:
+        if not profiles:
             store.clear_draft(arch.id)
         else:
-            store.save_draft(arch.id, profiles)
+            if force_rebuild:
+                u_todo, u_extra = api.plan(profiles, records, mode, precision=precision, force=False)
+                unforced_changes = bool(u_todo or u_extra or prune_other or api.vae_part(profiles, arch, force=False))
+            else:
+                unforced_changes = has_changes
+            if not unforced_changes:
+                store.clear_draft(arch.id)
+            else:
+                store.save_draft(arch.id, profiles)
     if todo:
         verb = "Rebuild" if force_rebuild else "Build"
         build_label = f"{verb} the merged engine" if mode == store.MERGED else f"{verb} {api.plural(len(todo), 'engine')}"
@@ -387,9 +394,9 @@ def _group_parts(r) -> tuple:
     return label, f"{r.meta['gpu_name']}, TensorRT {r.meta['trt']}"
 
 
-def _groups() -> dict:
+def _groups(all_records=None) -> dict:
     by_group = {}
-    for r in store.records():
+    for r in (store.records() if all_records is None else all_records):
         by_group.setdefault(r.group, []).append(r)
     return {" · ".join(_group_parts(rs[-1])): rs for rs in by_group.values()}
 
@@ -418,23 +425,23 @@ def _engines_view(arch, precision=None, groups=None) -> str:
 
 
 def _can_rebuild_vae(arch, draft) -> bool:
-    if arch is None or getattr(arch, "kind", None) == "pid" or not draft or not vae_mod.available():
-        return False
-    vae = vae_mod.loaded_vae()
-    return vae is not None and not vae_mod.unsupported(vae)
+    return arch is not None and bool(draft) and not vae_mod.unavailable_reason(arch)
 
 
 def refresh(draft=None, draft_arch=None, force_rebuild: bool = False, selected=None, *, reset_force: bool = False):
     sd_model, patcher, arch, records, precision = api.current()
     form = [gr.update()] * (len(FIELDS) * 3)
+    arch_switched = draft_arch is not None and (arch is None or draft_arch != arch.id)
     if arch is not None and (draft is None or draft_arch != arch.id):
         draft = api.baseline_draft(arch, records)
         form = _flat(default_profiles(arch)[0])
     elif arch is None:
         draft = []
-    groups = _groups()
+    all_records = store.records()
+    mode = store.mode()
+    groups = _groups(all_records)
     engines = list(groups)
-    mode_outputs = _mode_outputs(selected)
+    mode_outputs = _mode_outputs(selected, have=bool(all_records), mode=mode)
     pending = api.pending_neo_checkpoint()
     prec_vis = api.precision_visible(arch)
     prec_choices, prec_value = api.precision_choices(arch, patcher)
@@ -442,13 +449,14 @@ def refresh(draft=None, draft_arch=None, force_rebuild: bool = False, selected=N
     tc_bytes = store.timing_cache_bytes()
     tc_label = f"Clear timing cache ({common.gib(tc_bytes)})" if tc_bytes else "Clear timing cache (empty)"
     busy = api.BUILDING.is_set()
-    force_eff = False if reset_force else bool(force_rebuild)
-    force_upd = gr.update(value=False, interactive=not busy) if reset_force else gr.update(interactive=not busy)
+    reset_f = reset_force or arch_switched
+    force_eff = False if reset_f else bool(force_rebuild)
+    force_upd = gr.update(value=False, interactive=not busy) if reset_f else gr.update(interactive=not busy)
     return (
         _status(sd_model, arch, records, precision=precision, asking=not SETTLED.is_set(), patcher=patcher, pending=pending),
         arch.id if arch else None,
         draft,
-        *_draft_outputs(draft, records, arch=arch, precision=precision, force_rebuild=force_eff),
+        *_draft_outputs(draft, records, arch=arch, precision=precision, force_rebuild=force_eff, mode=mode),
         *form,
         gr.update(choices=preset_choices, value=None),
         _engines_view(arch, precision=precision, groups=groups),
@@ -490,7 +498,7 @@ def _set_mode(label, draft, draft_arch, force_rebuild, settle: bool):
     if not settle and not SETTLED.is_set():
         return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild), selected=label)
     mode = _mode_of(label)
-    if settle or (mode != store.mode() and not api.BUILDING.is_set()):
+    if not api.BUILDING.is_set() and (settle or mode != store.mode()):
         try:
             store.set_mode(mode)
             if settle:
@@ -602,8 +610,10 @@ def _ui_build(draft, draft_arch, optimization_level, *, force_rebuild: bool, vae
     opt_level = int(optimization_level)
     cb = (lambda f, t: progress(f, desc=t)) if progress is not None else None
     if not api.BUILD_LOCK.acquire(blocking=False):
+        api.PENDING_BUILD.clear()
         return "### A build is already running\nWait for it to finish or cancel it.", draft
     api.BUILDING.set()
+    api.PENDING_BUILD.clear()
     msg, out_draft, _ = api.run_build_locked(
         draft, draft_arch, opt_level, force_rebuild=force_rebuild, vae_only=vae_only, progress_cb=cb, check_arch=True,
     )
@@ -623,6 +633,7 @@ def _build_started():
 
     if not api.BUILDING.is_set() and not api.BUILD_LOCK.locked():
         export.CANCEL.clear()
+        api.PENDING_BUILD.set()
     return (gr.update(interactive=False), gr.update(visible=True), "", *(gr.update(interactive=False),) * 8)
 
 

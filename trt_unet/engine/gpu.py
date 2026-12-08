@@ -242,7 +242,6 @@ _synced_free_depth = {}  # dev_index -> refcount when caller already synchronize
 
 @contextlib.contextmanager
 def synced_free(dev=None):
-    """Synchronizes `dev` once so bulk TRT teardown skips redundant per-block cudaDeviceSynchronize calls."""
     if dev is None:
         dev = common.device()
     if not isinstance(dev, torch.device) or dev.type != "cuda":
@@ -263,11 +262,7 @@ def synced_free(dev=None):
         yield
     finally:
         with _lock:
-            left = _synced_free_depth.get(key, 1) - 1
-            if left > 0:
-                _synced_free_depth[key] = left
-            else:
-                _synced_free_depth.pop(key, None)
+            _sub_locked(_synced_free_depth, key, 1)
 
 
 def _free(memory) -> bool:

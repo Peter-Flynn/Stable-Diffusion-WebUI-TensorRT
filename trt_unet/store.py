@@ -1,9 +1,9 @@
-# Engines on disk: models/Unet-trt/<arch id>/<gpu>-<trt>-<key>.plan, a .json of its metadata beside it, and for Speed
-# Hacks the shallow UNet's engine (with fresh.py's graph) as <...>.shallow.plan. Per-profile mode: one engine per
-# profile, keyed by the profile. Merged mode: one engine holding all the architecture's profiles, keyed "merged-" + a
-# hash of their keys. A record's "index"/"indexes" are its profiles' positions in the architecture's profile list. Plans
-# hold no weights: they're refitted from the loaded checkpoint. The mode applies to every engine and can only change
-# while none exist (models/Unet-trt/settings.json).
+# Engines on disk: models/Unet-trt/<arch id>/<gpu>-<trt>-<precision>-<key>.plan, a .json of its metadata beside it,
+# and for Speed Hacks the shallow UNet's engine (with fresh.py's graph) as <...>.shallow.plan. Per-profile mode: one
+# engine per profile, keyed by the profile. Merged mode: one engine holding all the architecture's profiles, keyed
+# "merged-" + a hash of their keys. A record's "index"/"indexes" are its profiles' positions in the architecture's
+# profile list. Plans hold no weights: they're refitted from the loaded checkpoint. The mode applies to every engine and
+# can only change while none exist (models/Unet-trt/settings.json).
 import contextlib
 import functools
 import glob
@@ -22,7 +22,7 @@ from .profiles import Profile
 PER_PROFILE, MERGED = "per_profile", "merged"
 SHALLOW = ".shallow.plan"
 MODES = (PER_PROFILE, MERGED)
-ENGINE_VERSION = 6  # Single current engine format version; older versions require rebuild.
+ENGINE_VERSION = 6
 
 
 def root() -> str:

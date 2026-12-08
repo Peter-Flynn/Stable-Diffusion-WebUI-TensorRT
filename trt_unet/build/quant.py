@@ -1,6 +1,6 @@
 # GPU precision capabilities, VRAM-aware auto-selection, ONNX weight/activation quantization, and on-the-fly GPU refit
-# quantization for DiT architectures (Anima, MOSS-Image). Keeps checkpoint quantization formats (BF16, FP8, MXFP8,
-# NVFP4, INT8-ConvRot, W4A4, W4A8, W6A8, GGUF + LoRA) completely orthogonal to engine execution precision.
+# quantization for DiT and UNet architectures. Keeps checkpoint quantization formats (BF16, FP8, MXFP8, NVFP4,
+# INT8-ConvRot, W4A4, W4A8, W6A8, GGUF + LoRA) completely orthogonal to engine execution precision.
 import contextlib
 from dataclasses import dataclass, field
 import functools
@@ -131,10 +131,6 @@ def transposed_weight_name(name: str) -> str:
     return name if name.endswith(TRANSPOSE_SUFFIX) else name + TRANSPOSE_SUFFIX
 
 
-def gpu_sm(dev=None) -> tuple:
-    return common.gpu_sm(dev)
-
-
 @functools.lru_cache(maxsize=None)
 def _has_quant_runtime(trt_attrs: tuple, onnx_attr: str) -> bool:
     try:
@@ -163,7 +159,7 @@ def _mxfp8_available() -> bool:
 
 
 def supported_precisions(sm: tuple = None) -> tuple:
-    sm = sm if sm is not None else gpu_sm()
+    sm = sm if sm is not None else common.gpu_sm()
     if sm >= (10, 0):  # Blackwell+
         precs = [BF16]
         if _mxfp8_available():
@@ -180,7 +176,7 @@ def supported_precisions(sm: tuple = None) -> tuple:
 
 
 def supported_precisions_for(arch, sm: tuple = None) -> tuple:
-    sm = sm if sm is not None else gpu_sm()
+    sm = sm if sm is not None else common.gpu_sm()
     if arch is None or getattr(arch, "is_dit", False):
         return supported_precisions(sm)
     if sm >= (10, 0):
@@ -211,8 +207,6 @@ def estimated_weight_bytes(params: int, precision: str) -> int:
 
 @dataclass
 class CheckpointQuantInfo:
-    """Model-agnostic summary of quantized Linear layers in a loaded checkpoint."""
-
     total: int = 0
     counts: dict = field(default_factory=dict)
     labels: dict = field(default_factory=dict)
@@ -247,7 +241,7 @@ class CheckpointQuantInfo:
             native, tot = self.counts.get(FP8, 0), self.total
         else:
             native, tot = self.native_counts.get(precision, (0, 0))
-        return tot > 0 and native * 5 >= tot * 4  # >= 80%
+        return tot > 0 and native * 5 >= tot * 4
 
     @property
     def native_precision(self):
@@ -354,7 +348,7 @@ def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
 
 
 def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, ckpt_info: CheckpointQuantInfo = None) -> str:
-    sm = sm if sm is not None else gpu_sm()
+    sm = sm if sm is not None else common.gpu_sm()
     allowed = supported_precisions_for(arch, sm)
     vram = common.gpu_vram() if total_vram is None else int(total_vram)
     fits = lambda p: vram <= 0 or params <= 0 or estimated_weight_bytes(params, p) + AUTO_HEADROOM <= vram
@@ -384,7 +378,7 @@ def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, 
 def resolve_precision(arch, patcher=None, requested: str = None, sm: tuple = None, total_vram: int = None) -> str:
     if arch is None:
         return FP16
-    sm = sm if sm is not None else gpu_sm()
+    sm = sm if sm is not None else common.gpu_sm()
     allowed = supported_precisions_for(arch, sm)
     if requested and requested != AUTO:
         if requested in allowed:
@@ -400,7 +394,7 @@ def compute_dtype(precision: str, sm: tuple = None) -> torch.dtype:
         return torch.bfloat16
     if precision == FP16:
         return torch.float16
-    return torch.bfloat16 if (sm if sm is not None else gpu_sm()) >= (8, 0) else torch.float16
+    return torch.bfloat16 if (sm if sm is not None else common.gpu_sm()) >= (8, 0) else torch.float16
 
 
 def is_quantized_precision(precision: str) -> bool:
@@ -513,7 +507,6 @@ _ONNX_VERSIONS = {FP4: (23, 11), INT4: (21, 10), MXFP8: (20, 10)}
 
 
 def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes: dict = None, arch=None) -> dict:
-    """Rewrites eligible 2D DiT Linear weights in an ONNX model for MXFP8/FP8/NVFP4/INT8/INT4 TRT execution."""
     if not is_quantized_precision(precision):
         return {}
 
@@ -755,7 +748,6 @@ def unswizzle_nvfp4_scales(blocked: torch.Tensor, rows: int, cols: int):
 def sanitize_fp4_block_scales(
     q_trt: torch.Tensor, w_sf: torch.Tensor, rows: int, cols: int, gscale: torch.Tensor = None, *, gscale_dtype: torch.dtype = None,
 ) -> tuple:
-    """Ensures strictly positive valid FP8 E4M3FN block scales and global scale asynchronously on GPU."""
     dev = q_trt.device
     sf_u8 = w_sf.to(device=dev).contiguous().view(torch.uint8).reshape(rows, cols // FP4_BLOCK_SIZE)
     abs_sf = sf_u8 & 0x7F
@@ -783,7 +775,6 @@ def sanitize_fp4_block_scales(
 
 
 def sanitize_mxfp8_block_scales(q_fp8: torch.Tensor, w_sf_u8: torch.Tensor, rows: int, cols: int) -> tuple:
-    """Replaces NaN E8M0 scales (0xFF) with 127 (1.0) and zeroes their 32 weights, returning owned tensors."""
     sf_u8 = w_sf_u8.to(device=q_fp8.device).contiguous().view(torch.uint8).reshape(rows, cols // MXFP8_BLOCK_SIZE)
     bad = sf_u8 == 0xFF
     safe_sf = torch.where(bad, sf_u8.new_full((), 127), sf_u8).contiguous()
@@ -829,7 +820,6 @@ def quantize_for_refit(
     transposed: bool = False,
     in_place: bool = False,
 ) -> tuple:
-    """Quantizes a 2D FP32 weight asynchronously on its device for TRT refit."""
     if weight_fp32.ndim != 2:
         raise ValueError(f"Expected 2D weight for {kind} quantization, got shape {tuple(weight_fp32.shape)}")
     w = weight_fp32 if weight_fp32.dtype == torch.float32 else weight_fp32.float()
@@ -906,15 +896,13 @@ def _calib_small_cache(source, dev: torch.device) -> dict:
         if source.is_patched(name):
             continue
         raw = source.base(name)
-        if type(raw) is torch.Tensor and raw.numel() <= 65536 and not staging.is_quantized_weight(raw) and not staging.is_plain_fp8_tensor(raw):
+        if type(raw) is torch.Tensor and raw.numel() <= 65536 and not staging.is_plain_fp8_tensor(raw):
             if source.converters.get(name) is None and not source._has_module_scale(name):
                 out[name] = raw if raw.device == dev else raw.to(dev, non_blocking=True)
     return out
 
 
 class _CalibProxy:
-    """Non-mutating layer-streaming proxy around a DiT module for 1-shot FP8/INT8/NVFP4 activation calibration."""
-
     def __init__(self, mod, prefix: str, source, device=None, dtype: torch.dtype = None, stats: dict = None, stager: staging.WeightStager = None, small: dict = None, amax_memo: list = None):
         self._mod = mod
         self._prefix = prefix
@@ -988,7 +976,7 @@ class _CalibProxy:
         source, _, dtype, _, _, _, _ = self._ctx
         if not getattr(mod, affine_attr, True):
             return dtype, None, None
-        w_name, b_name = f"{self._prefix}.weight", f"{self._prefix}.bias"
+        w_name, b_name = self._child_prefix("weight"), self._child_prefix("bias")
         w = self._load(w_name, dtype) if getattr(mod, "weight", None) is not None and source.has(w_name) else None
         b = self._load(b_name, dtype) if getattr(mod, "bias", None) is not None and source.has(b_name) else None
         return dtype, w, b
@@ -998,12 +986,12 @@ class _CalibProxy:
         if isinstance(mod, torch.nn.Linear) or (type(mod).__name__ == "Linear" and hasattr(mod, "weight") and hasattr(mod, "bias")):
             x = args[0]
             source, dev, dtype, stats, stager, _, _ = self._ctx
-            w_name = f"{self._prefix}.weight"
+            w_name = self._child_prefix("weight")
             if stats is not None and x.is_floating_point():
                 mx = self._x_amax(x)
                 prev = stats.get(w_name)
                 stats[w_name] = mx if prev is None else torch.maximum(prev, mx)
-            b_name = f"{self._prefix}.bias"
+            b_name = self._child_prefix("bias")
             b = self._load(b_name, dtype) if mod.bias is not None and source.has(b_name) else None
             # When standard LoRAs are attached, apply them in low-rank activation space instead of dense FP32 weight merge.
             fast_items = source.fast_lora(w_name) if callable(getattr(source, "fast_lora", None)) else None
@@ -1024,7 +1012,7 @@ class _CalibProxy:
         if isinstance(mod, torch.nn.Conv2d) or (type(mod).__name__ == "Conv2d" and hasattr(mod, "weight") and hasattr(mod, "stride")):
             x = args[0]
             source, _, dtype, _, _, _, _ = self._ctx
-            w_name, b_name = f"{self._prefix}.weight", f"{self._prefix}.bias"
+            w_name, b_name = self._child_prefix("weight"), self._child_prefix("bias")
             w = self._load(w_name, dtype, use_staging=True)
             b = self._load(b_name, dtype) if mod.bias is not None and source.has(b_name) else None
             x_in = x.to(w.dtype)
@@ -1117,19 +1105,20 @@ def _lru_put(cache: list, key, val, limit: int = 8):
 def streaming_proxy(module, source, dtype: torch.dtype, device, *, stats: dict = None):
     dev = torch.device(device)
     stager = _calib_stager(source, dev)
-    small = _calib_small_cache(source, dev)
-    proxy = _CalibProxy(module, "", source, dev, dtype, stats, stager=stager, small=small)
+    small, proxy = {}, None
     try:
+        small = _calib_small_cache(source, dev)
+        proxy = _CalibProxy(module, "", source, dev, dtype, stats, stager=stager, small=small)
         with torch.inference_mode():
             yield proxy
     finally:
-        proxy._ctx[6].clear()
+        if proxy is not None:
+            proxy._ctx[6].clear()
         small.clear()
         stager.release()
 
 
 def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
-    """Measures per-Linear activation max(|x|) via one batched B=3 128x128 streaming pass (<150 MB VRAM)."""
     from ..dit import specs as dit_specs
     from ..speed import unet as speed
 
@@ -1210,7 +1199,6 @@ _ACT_SCALE_PARAMS = {
 
 
 def calibrate_act_scales(arch, source, kind: str = INT8, device=None) -> dict:
-    """Returns per-Linear activation scales for `INT8` (1.25x/127), `FP8` (48x/448), or `FP4` (48x/2688)."""
     amaxes = _calibrate_act_amax(arch, source, kind=kind, device=device)
     if not amaxes:
         return {}
@@ -1226,13 +1214,19 @@ def onnx_tensor_nbytes(elem_type: int, dims: list) -> int:
     if elem_type == onnx.TensorProto.INT4 or (elem_fp4 is not None and elem_type == elem_fp4):
         return (numel + 1) // 2
     sizes = {
+        onnx.TensorProto.BOOL: 1,
         onnx.TensorProto.FLOAT8E4M3FN: 1,
         onnx.TensorProto.INT8: 1,
         onnx.TensorProto.UINT8: 1,
         onnx.TensorProto.FLOAT16: 2,
         onnx.TensorProto.BFLOAT16: 2,
+        onnx.TensorProto.INT16: 2,
+        onnx.TensorProto.UINT16: 2,
         onnx.TensorProto.FLOAT: 4,
         onnx.TensorProto.INT32: 4,
+        onnx.TensorProto.UINT32: 4,
+        onnx.TensorProto.DOUBLE: 8,
         onnx.TensorProto.INT64: 8,
+        onnx.TensorProto.UINT64: 8,
     }
     return numel * sizes[elem_type]

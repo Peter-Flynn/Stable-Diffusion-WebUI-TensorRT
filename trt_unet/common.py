@@ -65,7 +65,7 @@ class Readback:
     def pending(self) -> bool:
         return bool(self._pending)
 
-    def wait(self):  # until every send so far is ready()
+    def wait(self):
         if self._pending:
             self._pending[-1][2].synchronize()
 
@@ -394,7 +394,7 @@ def obtainable(device, keep=(), engines: bool = True, trim: bool = True, at_leas
         and (engines or not getattr(lm.model, "evicted_last", False))
     )
     res = reserve()
-    want = None if at_least is None else max(0, at_least - held) + res
+    want = None if at_least is None else max(0, at_least + res - held)
     return _free_now(device, trim_cache=trim, at_least=want) + held - res
 
 

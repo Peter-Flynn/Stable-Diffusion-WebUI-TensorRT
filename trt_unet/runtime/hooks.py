@@ -74,7 +74,6 @@ def _begin(records, hacks, patcher, x, prepare):
                 prepare(patcher, x)
             finally:
                 mm.vram_state = prev_state
-        # Load any ControlNet encoders onto GPU under the restored VRAM state while keeping patcher & resident engines protected.
         cnet_models = guards.controlnet_models(patcher)
         if cnet_models:
             try:
@@ -103,15 +102,7 @@ def _begin(records, hacks, patcher, x, prepare):
             arch = p.arch
             b, _, h, w = arch.spatial(x.shape)
             h, w = guards.padded_hw(arch, h, w)
-            ctx = None
-            rep = arch.allow_context_repeat
-            prefer = p.preferred()
-            edit_kw = p._edit_dims(h, w)
-            # Load the engine for the likeliest first call: cond and uncond batched (or unbatched for MOSS-Image), any prompt length
-            choice = (
-                profiles.select(p.shapes, 2 * b, h, w, ctx, prefer, allow_context_repeat=rep, **edit_kw)
-                or profiles.select(p.shapes, b, h, w, ctx, prefer, allow_context_repeat=rep, **edit_kw)
-            )
+            choice = sampling._select_batch_profile(arch, p.shapes, b, h, w, prefer=p.preferred(), edit_kw=p._edit_dims(h, w))
             if choice is None:
                 raise RuntimeError(f"no profile covers {sampling.sizes(x, arch)}")
             record = p.slots[choice[0]][0]
@@ -537,13 +528,16 @@ def install_hooks():
                 _hook(neo_sf, "calc_cond_uncond_batch", _wrap_calc_cond_uncond_batch, rebind=True)
             for slg_name in ("slg.py", "modules.processing_scripts.slg"):
                 slg_mod = sys.modules.get(slg_name)
-                cur = getattr(slg_mod, "_calc_cond_uncond_batch", None) if slg_mod is not None else None
+                if slg_mod is None or (slg_mod, "_calc_cond_uncond_batch") in _installed:
+                    continue
+                cur = getattr(slg_mod, "_calc_cond_uncond_batch", None)
                 if callable(cur) and not getattr(cur, "_trt_slg_cond_first", False):
                     base = getattr(cur, "_trt_original", cur)
                     wrapped = _wrap_calc_cond_uncond_batch(base, allow_slg=True)
                     wrapped._trt_original = base
                     wrapped._trt_slg_cond_first = True
                     slg_mod._calc_cond_uncond_batch = wrapped
+                _installed.add((slg_mod, "_calc_cond_uncond_batch"))
         except Exception as e:
             logger.debug(f"Couldn't hook Forge Neo's calc_cond_uncond_batch for COND-first split ordering: {e}")
     else:

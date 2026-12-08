@@ -32,8 +32,10 @@ _ONNX_TO_NP = {
 }
 _BF16_NP = None
 try:
-    _BF16_NP = helper.tensor_dtype_to_np_dtype(TensorProto.BFLOAT16)
-    _ONNX_TO_NP[TensorProto.BFLOAT16] = _BF16_NP
+    _cand = helper.tensor_dtype_to_np_dtype(TensorProto.BFLOAT16)
+    if _cand.fields is None and float(np.array([1.5], dtype=np.float32).astype(_cand).astype(np.float32)[0]) == 1.5:
+        _BF16_NP = _cand
+        _ONNX_TO_NP[TensorProto.BFLOAT16] = _BF16_NP
 except Exception:
     _BF16_NP = None
 _UNARY_NP = {
@@ -150,6 +152,8 @@ def _dims_and_dtypes(model) -> tuple:
 def _eval_fast(node, values):
     op = node.op_type
     ins = [values[name] if name else None for name in node.input]
+    if any(x is not None and x.dtype.fields is not None for x in ins):
+        return None
     if op == "Identity":
         return [ins[0]]
     unary = _UNARY_NP.get(op)
@@ -291,7 +295,7 @@ def _eval_fast(node, values):
         axis = _attr(node, "axis", 1)
         if axis < 0:
             axis += x.ndim
-        return [x.reshape(math.prod(x.shape[:axis]), -1)]
+        return [x.reshape(math.prod(x.shape[:axis]), math.prod(x.shape[axis:]))]
     return None
 
 
@@ -455,10 +459,12 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
     graph = model.graph
     inputs_map = {vi.name: vi for vi in graph.input}
     graph_outputs = {o.name for o in graph.output}
-    users = collections.Counter(inp for n in graph.node for inp in n.input if inp)
-    producers = {out: (idx, n) for idx, n in enumerate(graph.node) for out in n.output if out}
+    producers = {}
     user_nodes = collections.defaultdict(list)
     for idx, n in enumerate(graph.node):
+        for out in n.output:
+            if out:
+                producers[out] = (idx, n)
         for inp in n.input:
             if inp:
                 user_nodes[inp].append((idx, n))
@@ -480,7 +486,7 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
     def _valid_weight(name: str, expect_rank: int):
         if not name or name.startswith(quant.FUSED_PREFIX) or name not in weights or name not in inputs_map:
             return None
-        if users[name] != 1 or name in graph_outputs:
+        if len(user_nodes[name]) != 1 or name in graph_outputs:
             return None
         dims = weights[name]
         if len(dims) != expect_rank or any(d <= 0 for d in dims):
@@ -504,7 +510,7 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
         op = node.op_type
         if op == "MatMul" and len(node.input) == 2:
             x_name, wt_name = node.input[0], node.input[1]
-            if not x_name or not wt_name or users[wt_name] != 1 or wt_name in graph_outputs:
+            if not x_name or not wt_name or len(user_nodes[wt_name]) != 1 or wt_name in graph_outputs:
                 continue
             prod = producers.get(wt_name)
             if prod is None:
@@ -523,7 +529,7 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
             mm_out = node.output[0]
             add_idx = b_name = None
             out_name = mm_out
-            if users[mm_out] == 1 and mm_out not in graph_outputs:
+            if len(user_nodes[mm_out]) == 1 and mm_out not in graph_outputs:
                 a_idx, a_node = user_nodes[mm_out][0]
                 if a_node.op_type == "Add" and len(a_node.input) == 2:
                     other = a_node.input[0] if a_node.input[1] == mm_out else a_node.input[1]

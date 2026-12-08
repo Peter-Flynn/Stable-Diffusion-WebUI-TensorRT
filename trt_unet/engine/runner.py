@@ -714,7 +714,7 @@ class Engine:
                 t = feed[name]
                 is_zero = bool(getattr(t, "_trt_static_zero", False))
                 if t.dtype != dtype or t.device != dev or not t.is_contiguous():
-                    t = feed[name] = t.to(device=dev, dtype=dtype).contiguous()
+                    t = feed[name] = t.to(device=dev, dtype=dtype, memory_format=torch.contiguous_format)
                     if is_zero:
                         t._trt_static_zero = True
                 if is_zero:
@@ -762,8 +762,6 @@ class Engine:
 
 
 class _RefitSession:
-    """Executes chunked, optionally async-DMA / GPU-quantized weight refit on an Engine."""
-
     BATCH_LIMIT = 32 * 2**20  # bounds extra VRAM when spilling GPU weights to HOST on tight VRAM
 
     def __init__(self, engine: Engine, names: list, tensor_for):
@@ -866,7 +864,7 @@ class _RefitSession:
             return
         if len(self.gpu_batch) == 1:
             name, proto, t = self.gpu_batch.pop(0)
-            self._bind(name, proto, t.to("cpu").contiguous(), trt.TensorLocation.HOST)
+            self._bind(name, proto, t.to("cpu", memory_format=torch.contiguous_format), trt.TensorLocation.HOST)
             self.gpu_bytes = 0
             return
         by_dt = {}
@@ -902,7 +900,7 @@ class _RefitSession:
                 if self.gpu_batch and self.gpu_bytes + nb > self.BATCH_LIMIT:
                     self._flush()
                 if nb >= self.BATCH_LIMIT:
-                    self._bind(name, proto, t.to("cpu").contiguous(), trt.TensorLocation.HOST)
+                    self._bind(name, proto, t.to("cpu", memory_format=torch.contiguous_format), trt.TensorLocation.HOST)
                 else:
                     self.gpu_batch.append((name, proto, t))
                     self.gpu_bytes += nb

@@ -37,11 +37,15 @@ class TensorRTUNet:
         return iter(())
 
 
+def _arena_key(dev) -> tuple:
+    d = torch.device(dev)
+    return (d.type, common.device_index(d) if d.type == "cuda" else d.index)
+
+
 def unet_arena(dev):
     from ..engine.runner import Arena
 
-    d = torch.device(dev)
-    key = (d.type, d.index)
+    key = _arena_key(dev)
     arena = _unet_arenas.get(key)
     if arena is None:
         arena = _unet_arenas[key] = Arena()
@@ -53,8 +57,7 @@ def release_unet_arena(dev=None):
         for arena in list(_unet_arenas.values()):
             arena.release()
         return
-    d = torch.device(dev)
-    arena = _unet_arenas.get((d.type, d.index))
+    arena = _unet_arenas.get(_arena_key(dev))
     if arena is not None:
         arena.release()
 
@@ -227,7 +230,7 @@ class TrtModel(common.ManagedModel):
         self._sync_seq = 0
         self._plan_bytes = {}
         self._call_bytes_cache = {}
-        self.took = {}  # latent (batch, h, w) -> VRAM TensorRT actually needed to run it, recorded when it didn't fit
+        self.took = {}  # took_key() tuple -> VRAM TensorRT actually needed, recorded when it didn't fit
         self.keep = True  # whether unloading serializes the engine to RAM first (refits.py)
 
     def _engines(self):

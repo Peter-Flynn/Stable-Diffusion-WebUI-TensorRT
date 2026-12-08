@@ -204,9 +204,10 @@ class _CfgCache:
                 readback.send(("tail_dd", skey, self.tail_gen(skey)), dd_rel, dd_cos)
             self.prev_dd[skey] = dd.detach()
         if cond_scale > 1.01:
-            guided = u_out - cond_scale * delta
+            scaled = cond_scale * delta
+            guided = u_out - scaled
             cdim = tuple(range(1, c_out.ndim - 2))
-            g_mag = (cond_scale * delta).pow(2).sum(dim=cdim, keepdim=True).sqrt()
+            g_mag = scaled.pow(2).sum(dim=cdim, keepdim=True).sqrt()
             v_mag = guided.pow(2).sum(dim=cdim, keepdim=True).sqrt().clamp_min(1e-4)
             rho = g_mag / v_mag
             rho = rho / rho.mean(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
@@ -369,14 +370,15 @@ class DiTSchedule:
             for k in [k for k, st in self.branches.items() if index - st.last_seen_index > speed.STALE]:
                 del self.branches[k]
 
-    def _ensure_decided(self):
+    def _ensure_decided(self, sig_val: float = None):
         if self._undecided is None:
             return
         total, steps, step, sigma = self._undecided
         self._undecided = None
         start, end = speed.window_bounds(self.warmup, self.tail, self._levels, total, steps)
         if self._levels is not None:
-            position = speed.sigma_position(self._levels, sigma, step, self.index)
+            sig_arg = sig_val if (sig_val is not None and isinstance(sigma, torch.Tensor)) else sigma
+            position = speed.sigma_position(self._levels, sig_arg, step, self.index)
             self.region = start <= position < end
             self._progress = min(1.0, max(0.0, position / max(1, len(self._levels) - 1)))
         else:
@@ -619,7 +621,7 @@ class DiTSchedule:
     def _check_prompt_move(self, bkey: tuple, st: _BranchState, prompt_tensor: torch.Tensor) -> bool:
         if st.prompt is None or prompt_tensor is None:
             return True
-        if st.prompt.shape != prompt_tensor.shape:
+        if st.prompt.shape != prompt_tensor.shape or st.prompt.device != prompt_tensor.device:
             st.reset()
             self._cfg.clear_skey(_skey_of(bkey))
             return False
@@ -642,9 +644,6 @@ class DiTSchedule:
     ) -> dict:
         if self.index is None:
             return {"mode": "full", "groups": [], "u": 0.0, "skey": None, "batched_1to1": False}
-        self._ensure_decided()
-        cond_key = (prompt_ids, ref_sig) if ref_sig else prompt_ids
-        b = x.shape[0]
         sver = tensor_version(sigma) if isinstance(sigma, torch.Tensor) else None
         skey_t = (sigma.data_ptr(), sigma.dtype, sigma.device, sver) if sver is not None else None
         if skey_t is not None and self._step_sigma is not None and self._step_sigma[1] == skey_t:
@@ -653,6 +652,9 @@ class DiTSchedule:
             u_now = float(torch.as_tensor(sigma).reshape(-1)[0].item())
             self._step_u = u_now
             self._step_sigma = (sigma, skey_t) if skey_t is not None else None
+        self._ensure_decided(u_now)
+        cond_key = (prompt_ids, ref_sig) if ref_sig else prompt_ids
+        b = x.shape[0]
         spatial = tuple(x.shape[1:])
         tags = list(cond_or_uncond) if cond_or_uncond else [0]
         if cond_or_uncond and (not tags or b % len(tags) != 0):
@@ -663,6 +665,7 @@ class DiTSchedule:
         raw_groups, occs = [], []
         upward_jump = self._is_upward_jump(u_now)
         skip_changed = False
+        ctx_shape = tuple(context.shape[1:])
         for gi, tag in enumerate(tags):
             start, end = gi * chunk, (gi + 1) * chunk
             itag = int(tag)
@@ -671,7 +674,7 @@ class DiTSchedule:
             occ = self._tag_counts.get(itag, 0)
             self._tag_counts[itag] = occ + 1
             occs.append(occ)
-            bkey = (itag, occ, chunk, spatial, tuple(context.shape[1:]), cond_key)
+            bkey = (itag, occ, chunk, spatial, ctx_shape, cond_key)
             st = self.branches.get(bkey)
             if st is not None:
                 st.last_seen_index = self.index
@@ -681,6 +684,10 @@ class DiTSchedule:
                     skip_changed = True
                 elif self._is_upward_jump(u_now, st):
                     upward_jump = True
+            else:
+                sk = _skey_of(bkey)
+                if any(k[0] == itag and _skey_of(k) == sk for k in self.branches):
+                    self._cfg.clear_skey(sk)
             raw_groups.append((slice(start, end), bkey, itag == 1))
 
         occ_match = len(set(occs)) == 1

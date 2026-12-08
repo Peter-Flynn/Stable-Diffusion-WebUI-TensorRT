@@ -19,8 +19,10 @@ _MISSING = object()
 
 
 def _import_attr(*specs, default=_MISSING):
-    cached = _attr_cache.get(specs, _MISSING)
-    if cached is _MISSING:
+    if specs in _attr_cache:
+        cached = _attr_cache[specs]
+    else:
+        cached = _MISSING
         order = specs if not is_neo() else tuple(sorted(specs, key=lambda s: not s[0].startswith("backend")))
         for mod_name, attr in order:
             try:
@@ -84,11 +86,7 @@ def device(mm_mod=None) -> torch.device:
                 dev = getattr(_devices_mod, "device", None)
         if dev is None:
             dev = m.get_torch_device()
-        if isinstance(dev, torch.device):
-            if dev.type != "cuda" or dev.index is not None:
-                return dev
-            return torch.device("cuda", torch.cuda.current_device())
-        dev = torch.device(dev)
+        dev = dev if isinstance(dev, torch.device) else torch.device(dev)
         return torch.device("cuda", torch.cuda.current_device()) if dev.type == "cuda" and dev.index is None else dev
     except Exception:
         return torch.device("cuda", torch.cuda.current_device())
@@ -582,7 +580,6 @@ def apply_scheduled_lora_step0(patcher, t: float = 0.0) -> bool:
 
 
 def scheduled_lora_cost(patcher) -> tuple:
-    """Returns (n_patched_tensors, total_patched_bytes) touched by scheduled LoRAs on diffusion_model."""
     matches = scheduled_lora_matches(patcher)
     if not matches:
         return 0, 0

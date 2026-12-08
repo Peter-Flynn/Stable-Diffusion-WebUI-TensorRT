@@ -18,7 +18,6 @@ class DitSpec:
     latent_ndim: int
     patch_spatial: int
     context_ndim: int = 3
-    pad_mode: str = "circular"
     allow_context_repeat: bool = False
     opt_batch_mult: int = 1
     preset_name: str = ""
@@ -129,19 +128,23 @@ def _valid_base_call(x, timesteps, context, kwargs: dict, *, ndim: int, ctx_ndim
     return ctx_ndim == 3 or context.ndim == ctx_ndim
 
 
-def _make_extract_call(ndim: int, *, ctx_ndim: int = 3, pos_names=(), ignore=(), extra_keys=()):
+def _make_extract_call(ndim: int, *, ctx_ndim: int = 3, t_name: str = "timesteps", pos_names=(), ignore=(), extra_keys=()):
+    all_names = ("x", t_name, "context", *pos_names)
     allowed = set(ignore) | set(extra_keys)
 
-    def _extract(module, arch, x, timesteps, context, *args, **kwargs):
-        if len(args) > len(pos_names):
+    def _extract(module, arch, *args, **kwargs):
+        if len(args) > len(all_names):
             return None
-        for name, val in zip(pos_names, args):
+        for name, val in zip(all_names, args):
             if name in kwargs:
                 return None
             kwargs[name] = val
-        if not _valid_base_call(x, timesteps, context, kwargs, ndim=ndim, ctx_ndim=ctx_ndim, allowed=allowed):
+        x = kwargs.pop("x", None)
+        timesteps = kwargs.pop(t_name, None)
+        context = kwargs.pop("context", None)
+        if x is None or not _valid_base_call(x, timesteps, context, kwargs, ndim=ndim, ctx_ndim=ctx_ndim, allowed=allowed):
             return None
-        extra = {k: kwargs[k] for k in extra_keys if kwargs.get(k) is not None} or None
+        extra = {k: kwargs[k] for k in extra_keys if kwargs.get(k)} or None
         return x, timesteps, context, None, extra, kwargs.get("transformer_options")
 
     return _extract
@@ -526,10 +529,11 @@ def _detect_qwen21(module, config):
     if not getattr(module, "transformer_blocks", None):
         return None
     in_ch = _linear_in(getattr(module, "img_in", None), config.get("in_channels", 64))
+    out_ch = getattr(module, "out_channels", config.get("out_channels", in_ch))
     ctx = _linear_in(getattr(getattr(module, "txt_in", None), "in_layer", None), config.get("context_in_dim", 4096))
-    if not (common.is_int(in_ch, 1) and common.is_int(ctx, 1)):
+    if not (common.is_int(in_ch, 1) and common.is_int(out_ch, 1) and common.is_int(ctx, 1)):
         return None
-    return dict(in_channels=int(in_ch), context_dim=int(ctx))
+    return dict(in_channels=int(in_ch), context_dim=int(ctx), **_out_ch_extra(int(in_ch), int(out_ch)))
 
 
 def _qwen21_engine_extra(arch, profile, module, batch) -> dict:
@@ -591,17 +595,6 @@ def _qwen21_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_con
     feed.update(out)
 
 
-def _qwen21_extract_call(module, arch, x, timesteps, context, ref_latents=None, image_slots=None, transformer_options={}, **kwargs):
-    if not _valid_base_call(x, timesteps, context, kwargs, ndim=4):
-        return None
-    extra = {}
-    if ref_latents:
-        extra["ref_latents"] = list(ref_latents)
-    if image_slots:
-        extra["image_slots"] = list(image_slots)
-    return x, timesteps, context, None, extra or None, transformer_options
-
-
 def _detect_krea2(module, config):
     if getattr(module, "patch", config.get("patch", 2)) != 2 or not getattr(module, "blocks", None) or not hasattr(module, "txtfusion"):
         return None
@@ -627,7 +620,7 @@ def _detect_pid(module, config):
     ctx = _linear_in(getattr(getattr(module, "y_embedder", None), "proj", None), config.get("txt_embed_dim", 2304))
     if not (common.is_int(in_ch, 1) and common.is_int(out_ch, 1) and common.is_int(ps, 1) and common.is_int(ctx, 1)):
         return None
-    return dict(in_channels=int(in_ch), out_channels=int(out_ch), context_dim=int(ctx), multiple=int(ps))
+    return dict(in_channels=int(in_ch), context_dim=int(ctx), multiple=int(ps), **_out_ch_extra(int(in_ch), int(out_ch)))
 
 
 def _pid_patch_size(module, arch=None) -> int:
@@ -746,7 +739,7 @@ def _pid_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=
 
 
 def _pid_extract_call(module, arch, x, timesteps, context=None, attention_mask=None, transformer_options={}, **kwargs):
-    if attention_mask is not None or not _valid_base_call(x, timesteps, context, kwargs, ndim=4) or context.ndim != 3:
+    if attention_mask is not None or (transformer_options or {}).get("rope_options") or not _valid_base_call(x, timesteps, context, kwargs, ndim=4) or context.ndim != 3:
         return None
     try:
         from backend.args import dynamic_args
@@ -789,7 +782,6 @@ SPECS = {
             quant_prefixes=("blocks.",),
             int8_skip_substrings=("mlp.layer2",),
             fp4_fp8_fallback_suffixes=(".v_proj.weight",),
-            sibling_groups=(("self_attn", ("q_proj", "k_proj", "v_proj")), ("cross_attn", ("k_proj", "v_proj"))),
             calib_shape=(16, 16, 16, 0.25),
             extra_input_ranks={"rope": 5},
             no_batch_repeat=frozenset({"rope"}),
@@ -797,7 +789,7 @@ SPECS = {
             detect=_detect_anima,
             trace_forward=dit.anima_traceable_forward,
             runtime_extra_feed=_anima_runtime_feed,
-            extract_call=_make_extract_call(5, pos_names=("fps", "padding_mask")),
+            extract_call=_make_extract_call(5, pos_names=("padding_mask",)),
             **_flat_ops(ps=2, head_dim_fn=_head_dim_anima, rope_name="rope", unpack_fn=dit.anima_unpack, ps_attr="patch_spatial", default_s_txt=512, tiny_s_txt=8),
         ),
         DitSpec(
@@ -824,7 +816,7 @@ SPECS = {
             trace_inputs=_moss_trace_inputs,
             trace_forward=dit.moss_traceable_forward,
             runtime_extra_feed=_moss_runtime_feed,
-            extract_call=_make_extract_call(4, pos_names=("transformer_options",)),
+            extract_call=_make_extract_call(4, t_name="timestep", pos_names=("transformer_options",)),
         ),
         DitSpec(
             kind="flux",
@@ -924,7 +916,7 @@ SPECS = {
             quant_prefixes=("transformer_blocks.",),
             int8_skip_substrings=("mlp.net.2",),
             fp4_fp8_fallback_suffixes=(".to_v.weight", ".add_v_proj.weight"),
-            sibling_groups=(("attn", ("to_q", "to_k", "to_v")), ("attn", ("add_q_proj", "add_k_proj", "add_v_proj"))),
+            sibling_groups=(("attn", ("add_q_proj", "add_k_proj", "add_v_proj")),),
             calib_shape=(16, 16, 16, 1.0),
             extra_input_ranks={"rope_img": 5, "rope_txt": 5},
             no_batch_repeat=frozenset({"rope_img", "rope_txt"}),
@@ -947,7 +939,7 @@ SPECS = {
             quant_prefixes=("transformer_blocks.",),
             int8_skip_substrings=("img_mlp.out",),
             fp4_fp8_fallback_suffixes=(".to_v.weight",),
-            sibling_groups=(("attn", ("to_q", "to_k", "to_v")), ("img_mlp", ("proj", "gate_layer"))),
+            sibling_groups=(("img_mlp", ("proj", "gate_layer")),),
             calib_shape=(8, 8, 32, 1.0),
             extra_input_ranks={"rope_img": 6, "rope_txt": 5, "ref_tokens": 3, "prefix_gather": 1, "prefix_mask": 4},
             no_batch_repeat=frozenset({"rope_img", "rope_txt", "prefix_gather", "prefix_mask"}),
@@ -958,7 +950,7 @@ SPECS = {
             trace_inputs=_qwen21_trace_inputs,
             trace_forward=dit.qwen21_traceable_forward,
             runtime_extra_feed=_qwen21_runtime_feed,
-            extract_call=_qwen21_extract_call,
+            extract_call=_make_extract_call(4, pos_names=("ref_latents", "image_slots", "transformer_options"), extra_keys=("ref_latents", "image_slots")),
         ),
         DitSpec(
             kind="krea2",
@@ -968,7 +960,6 @@ SPECS = {
             latent_ndim=5,
             patch_spatial=2,
             context_ndim=4,
-            pad_mode="replicate",
             preset_name="Krea 2",
             quant_prefixes=("blocks.", "txtfusion.layerwise_blocks.", "txtfusion.refiner_blocks."),
             int8_skip_substrings=("mlp.down",),
@@ -991,7 +982,6 @@ SPECS = {
             downscale=1,
             latent_ndim=4,
             patch_spatial=16,
-            pad_mode="replicate",
             preset_name="PixelDiT",
             preset_portrait=(1024, 1536),
             preset_tokens=(1, 128, 300),

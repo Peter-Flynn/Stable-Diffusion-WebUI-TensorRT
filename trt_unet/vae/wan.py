@@ -1,7 +1,6 @@
-# Single-frame (T == 1) 2D TensorRT adapter for WanVAE (Anima, Qwen-Image, Krea 2) and Qwen2DVAE.
-# Maps both 3D CausalConv3d (T==1 last temporal slice) and native 2D Qwen2DVAE weights onto one canonical
-# 2D architecture so both share TRT engines on disk and run bit-exact whole or overlapping halo-strip
-# decode/encode through the exact same pre/post engine pair (zero extra strip .plan files).
+# Single-frame (T == 1) 2D TensorRT adapter for WanVAE (Anima, Qwen-Image, Krea 2), Qwen2DVAE, and Wan22VAE (Qwen2.1).
+# Maps 3D CausalConv3d (T==1 last temporal slice) and native 2D Qwen2DVAE weights onto canonical 2D architectures
+# so both run bit-exact whole or overlapping halo-strip decode/encode through the pre/post engine pair.
 import contextlib
 import hashlib
 import json
@@ -119,7 +118,7 @@ def unsupported(vae) -> str:
     d = getattr(fsm, "decoder", None)
     if d is None or _has_norm_bias(d):
         return "an unusual decoder"
-    base_dim = getattr(d, "dim", None) if is_w22 else (getattr(fsm, "dim", None) if _is_3d(fsm) else getattr(fsm, "base_dim", None))
+    base_dim = getattr(d, "dim", getattr(fsm, "dim", None)) if is_w22 else (getattr(fsm, "dim", None) if _is_3d(fsm) else getattr(fsm, "base_dim", None))
     if not (common.is_int(base_dim, 1) and common.is_int(getattr(fsm, "z_dim", None), 1) and common.is_int(getattr(fsm, "num_res_blocks", None), 1)):
         return "an unusual Wan/Qwen VAE"
     if any(k for k, v in (getattr(getattr(vae, "patcher", None), "patches", None) or {}).items() if v):

@@ -77,8 +77,6 @@ def _mod_rms_norm(
     add_one: bool = False,
     scale_is_plus_one: bool = False,
 ) -> torch.Tensor:
-    # Matches moss_image.modulated_rms_norm, krea.RMSNorm.modulated, and PixelDiT RMSNorm*(1+sc)+sm:
-    # rms_norm(x) * (eff_weight * (1 + scale)) + shift.
     y = x.float()
     y = y * torch.rsqrt((y * y).mean(dim=-1, keepdim=True) + _norm_eps(norm, default_eps))
     w = _norm_weight(norm).float()
@@ -94,6 +92,12 @@ def _mod_rms_norm(
 def _gated_add(x_res: torch.Tensor, gate: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     dt = x_res.dtype
     return x_res + gate.to(dt) * y.to(dt)
+
+
+def _swiglu(gate: torch.Tensor, up: torch.Tensor, compute_dtype: torch.dtype) -> torch.Tensor:
+    if compute_dtype == torch.float16:
+        return _to_dtype(F.silu(gate.float()) * up.float(), torch.float16)
+    return F.silu(gate) * up
 
 
 def _rope_pair(rope_cs):
@@ -154,8 +158,6 @@ def _gqa_repeat(t: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 
 def _situ_fp32(hidden: torch.Tensor, gate: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
-    # Matches operations_mixed_precision._situ_eager and moss_image.situ:
-    # (4.0 * tanh(gate / 4.0) * sigmoid(gate)) * (25.0 * tanh(hidden / 25.0)).
     h, g = hidden.float(), gate.float()
     return _to_dtype((4.0 * torch.tanh(g * 0.25) * torch.sigmoid(g)) * (25.0 * torch.tanh(h * 0.04)), out_dtype)
 
@@ -321,10 +323,21 @@ def moss_traceable_forward(
     return module.final_linear_video(hf).transpose(1, 2).reshape(b, module.latent_channels, h, w)
 
 
-def _flux_qkv_norm_rope(qkv: torch.Tensor, b: int, n_heads: int, head_dim: int, qk_norm, compute_dtype: torch.dtype, rope_cs=None):
+def _qkv_norm_rope(
+    qkv: torch.Tensor,
+    b: int,
+    n_heads: int,
+    head_dim: int,
+    q_norm,
+    k_norm,
+    compute_dtype: torch.dtype,
+    rope_cs=None,
+    *,
+    default_eps: float = _FP32_EPS,
+):
     # qkv: (B, L, 3 * H * D) -> q, k, v: (B, H, L, D)
     q, k, v = qkv.reshape(b, -1, 3, n_heads, head_dim).unbind(2)
-    q, k = _qk_norm_rope(q, k, qk_norm.query_norm, qk_norm.key_norm, rope_cs, compute_dtype)
+    q, k = _qk_norm_rope(q, k, q_norm, k_norm, rope_cs, compute_dtype, default_eps=default_eps)
     return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
 
 
@@ -347,10 +360,16 @@ def _flux_double_block(
         (img_mod1, img_mod2), (txt_mod1, txt_mod2) = vec
 
     img_h = _adaln_layer_norm_fp32(img_res, img_mod1.scale, img_mod1.shift, 1e-6, compute_dtype)
-    img_q, img_k, img_v = _flux_qkv_norm_rope(block.img_attn.qkv(img_h), b, block.num_heads, head_dim, block.img_attn.norm, compute_dtype, rope_img_seq)
+    img_q, img_k, img_v = _qkv_norm_rope(
+        block.img_attn.qkv(img_h), b, block.num_heads, head_dim,
+        block.img_attn.norm.query_norm, block.img_attn.norm.key_norm, compute_dtype, rope_img_seq,
+    )
 
     txt_h = _adaln_layer_norm_fp32(txt_res, txt_mod1.scale, txt_mod1.shift, 1e-6, compute_dtype)
-    txt_q, txt_k, txt_v = _flux_qkv_norm_rope(block.txt_attn.qkv(txt_h), b, block.num_heads, head_dim, block.txt_attn.norm, compute_dtype, rope_txt_seq)
+    txt_q, txt_k, txt_v = _qkv_norm_rope(
+        block.txt_attn.qkv(txt_h), b, block.num_heads, head_dim,
+        block.txt_attn.norm.query_norm, block.txt_attn.norm.key_norm, compute_dtype, rope_txt_seq,
+    )
 
     attn = _attn_bhsd(torch.cat((txt_q, img_q), dim=2), torch.cat((txt_k, img_k), dim=2), torch.cat((txt_v, img_v), dim=2), attn_fn)
     txt_attn, img_attn = attn[:, :txt_len], attn[:, txt_len:]
@@ -367,7 +386,7 @@ def _flux_single_rope_all(txt_res: torch.Tensor, rope_img_pair: tuple, rope_txt_
     if rope_txt_seq is not None:
         tc, ts = _rope_pair(rope_txt_seq)
         return torch.cat((tc, rope_img_pair[0]), dim=1), torch.cat((ts, rope_img_pair[1]), dim=1)
-    # txt_ids == 0 (identity rotation [cos=1, sin=0]): build prefix once before all 38 single blocks.
+    # txt_ids == 0 (identity rotation [cos=1, sin=0]): build prefix once for all single blocks.
     zeros = torch.zeros((1, txt_res.shape[1], 1, rope_img_pair[0].shape[-1]), device=rope_img_pair[0].device, dtype=torch.float32)
     return torch.cat((zeros + 1.0, rope_img_pair[0]), dim=1), torch.cat((zeros, rope_img_pair[1]), dim=1)
 
@@ -378,12 +397,12 @@ def _flux_single_block(block, x_res: torch.Tensor, vec, rope_all_pair: tuple, he
 
     h = _adaln_layer_norm_fp32(x_res, mod.scale, mod.shift, 1e-6, compute_dtype)
     qkv, mlp = torch.split(block.linear1(h), [3 * block.hidden_size, block.mlp_hidden_dim_first], dim=-1)
-    q, k, v = _flux_qkv_norm_rope(qkv, b, block.num_heads, head_dim, block.norm, compute_dtype, rope_all_pair)
+    q, k, v = _qkv_norm_rope(qkv, b, block.num_heads, head_dim, block.norm.query_norm, block.norm.key_norm, compute_dtype, rope_all_pair)
     attn = _attn_bhsd(q, k, v, attn_fn)
 
     if getattr(block, "yak_mlp", False):
         half = block.mlp_hidden_dim_first // 2
-        mlp = F.silu(mlp[..., half:]) * mlp[..., :half]
+        mlp = _swiglu(mlp[..., half:], mlp[..., :half], compute_dtype)
     else:
         mlp = block.mlp_act(mlp)
     return _gated_add(x_res, mod.gate, block.linear2(torch.cat((attn, mlp), dim=2)))
@@ -524,8 +543,7 @@ def _lumina2_block(block, x_res: torch.Tensor, rope_pair: tuple, adaln_input, co
         h2 = _mod_rms_norm(x_res, block.ffn_norm1, scale_mlp.unsqueeze(1), None, 1e-5, compute_dtype)
     else:
         h2 = _rms_norm(x_res, block.ffn_norm1, 1e-5, out_dtype=compute_dtype)
-    ff_act = _to_dtype(F.silu(ff.w1(h2).float()) * ff.w3(h2).float(), torch.float16) if compute_dtype == torch.float16 else (F.silu(ff.w1(h2)) * ff.w3(h2))
-    ff_out = ff.w2(ff_act)
+    ff_out = ff.w2(_swiglu(ff.w1(h2), ff.w3(h2), compute_dtype))
     if compute_dtype == torch.float16:
         ff_out = _clamp_fp16(ff_out.float())
     ff_norm = _rms_norm(ff_out, block.ffn_norm2, 1e-5, out_dtype=res_dtype)
@@ -682,9 +700,9 @@ def _qwen21_block(block, x_res: torch.Tensor, mod: tuple, rope_all_pair: tuple, 
     mlp = block.img_mlp
     if mlp.fused:
         g, u = mlp.gate_up(h2).chunk(2, dim=-1)
-        mlp_out = mlp.out(F.silu(g) * u)
+        mlp_out = mlp.out(_swiglu(g, u, compute_dtype))
     else:
-        mlp_out = mlp.out(F.silu(mlp.gate_layer(h2)) * mlp.proj(h2))
+        mlp_out = mlp.out(_swiglu(mlp.gate_layer(h2), mlp.proj(h2), compute_dtype))
     return _qwen21_gated_add(x_res, mlp_out, gate2, prefix_len)
 
 
@@ -713,7 +731,7 @@ def qwen21_traceable_forward(
     prefix_len = prefix.shape[1]
     x_res = torch.cat((prefix, img), dim=1).to(res_dtype)
 
-    # Match qwen21.py:223-226 exact timestep rounding and [t, 0] dual modulation.
+    # Match qwen21.py exact timestep rounding and [t, 0] dual modulation.
     t = ((timesteps.reshape(-1) * 1000.0).to(compute_dtype) / 1000.0).to(compute_dtype)
     t_cat = torch.cat((t, torch.zeros((1,), device=x.device, dtype=compute_dtype)), dim=0)
     temb = module.time_text_embed.timestep_embedder(_sinusoidal_emb(1000.0 * t_cat.float(), 128).to(compute_dtype))
@@ -751,8 +769,8 @@ def _krea2_attn(attn, h: torch.Tensor, compute_dtype: torch.dtype, rope_img_pair
     return attn.wo(_attn_bhsd(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_fn) * torch.sigmoid(gate))
 
 
-def _krea2_swiglu(mlp, h: torch.Tensor) -> torch.Tensor:
-    return mlp.down(F.silu(mlp.gate(h)) * mlp.up(h))
+def _krea2_swiglu(mlp, h: torch.Tensor, compute_dtype: torch.dtype) -> torch.Tensor:
+    return mlp.down(_swiglu(mlp.gate(h), mlp.up(h), compute_dtype))
 
 
 def _krea2_text_block(block, x_res: torch.Tensor, compute_dtype: torch.dtype, attn_fn=None) -> torch.Tensor:
@@ -760,7 +778,7 @@ def _krea2_text_block(block, x_res: torch.Tensor, compute_dtype: torch.dtype, at
     h1 = _rms_norm(x_res, block.prenorm, 1e-5, out_dtype=compute_dtype, add_one=True)
     x_res = x_res + _krea2_attn(block.attn, h1, compute_dtype, attn_fn=attn_fn).to(res_dtype)
     h2 = _rms_norm(x_res, block.postnorm, 1e-5, out_dtype=compute_dtype, add_one=True)
-    return x_res + _krea2_swiglu(block.mlp, h2).to(res_dtype)
+    return x_res + _krea2_swiglu(block.mlp, h2, compute_dtype).to(res_dtype)
 
 
 def krea2_traceable_forward(module, x: torch.Tensor, timesteps: torch.Tensor, context: torch.Tensor, rope_img: torch.Tensor, *, attn_fn=None):
@@ -771,7 +789,6 @@ def krea2_traceable_forward(module, x: torch.Tensor, timesteps: torch.Tensor, co
     t = module.tmlp(_sinusoidal_emb(1000.0 * timesteps.reshape(-1).float(), module.tdim // 2).unsqueeze(1).to(compute_dtype))
     tvec = module.tproj(t)
 
-    # TextFusionTransformer on 4D context (B, L, N_layers, D_txt)
     tf = module.txtfusion
     l_txt, n_layers, d_txt = context.shape[1], context.shape[2], context.shape[3]
     ctx_res = context.reshape(b * l_txt, n_layers, d_txt).to(res_dtype)
@@ -792,7 +809,7 @@ def krea2_traceable_forward(module, x: torch.Tensor, timesteps: torch.Tensor, co
         h1 = _mod_rms_norm(x_res, block.prenorm, prescale, preshift, 1e-5, compute_dtype, add_one=True)
         x_res = _gated_add(x_res, pregate, _krea2_attn(block.attn, h1, compute_dtype, rope_img_pair, l_txt, attn_fn=attn_fn))
         h2 = _mod_rms_norm(x_res, block.postnorm, postscale, postshift, 1e-5, compute_dtype, add_one=True)
-        x_res = _gated_add(x_res, postgate, _krea2_swiglu(block.mlp, h2))
+        x_res = _gated_add(x_res, postgate, _krea2_swiglu(block.mlp, h2, compute_dtype))
 
     last = module.last
     scale_f, shift_f = (t + last.modulation.lin.to(compute_dtype).unsqueeze(0)).chunk(2, dim=1)
@@ -936,7 +953,6 @@ def moss_empty_ref_kv(n_layers: int, hidden_dim: int, dtype: torch.dtype, device
 
 
 def moss_preprocess_refs(module, refs: list, dtype: torch.dtype, device, *, proxy=None) -> torch.Tensor:
-    # Mirrors forge-neo backend/nn/moss_image.py:160-169 (runs through streaming proxy or module directly).
     mod_ref = proxy if proxy is not None else module
     batch = math.lcm(*(r.shape[0] for r in refs))
     parts, ref_shapes = [], []
@@ -1047,7 +1063,6 @@ def flux_rope(module, h_lat: int, w_lat: int, text_len: int, device, cache: dict
 
 
 def flux_pack_and_rope(module, x: torch.Tensor, refs, text_len: int, device, cache: dict = None, *, with_txt: bool = False, ref_method=None):
-    # Matches forge-neo backend/nn/flux.py:558-630. x is already padded to ps.
     ps = module.patch_size
     _, _, h_lat, w_lat = x.shape
     img_tok, h_p, w_p = _patchify_2d(x, ps)
@@ -1125,7 +1140,6 @@ def qwen_rope(module, h_lat: int, w_lat: int, text_len: int, device, cache: dict
 
 
 def qwen_pack_and_rope(module, x: torch.Tensor, refs, text_len: int, device, cache: dict = None, *, ref_method=None):
-    # Matches forge-neo backend/nn/qwen.py:371-429. x is 5D (B, C, 1, H, W) padded to ps.
     ps = module.patch_size
     _, _, _, h_lat, w_lat = x.shape
     img_tok, h_p, w_p = _patchify_2d(x.squeeze(2), ps)
@@ -1162,7 +1176,6 @@ def qwen21_rope(module, h: int, w: int, text_len: int, device, cache: dict = Non
 
 
 def qwen21_edit_inputs(module, h: int, w: int, text_len: int, refs, image_slots, in_channels: int, dtype: torch.dtype, device, cache: dict = None) -> dict:
-    # Matches forge-neo backend/nn/qwen21.py:179-208.
     mask_neg = -1e4
     if not refs:
         rope_img, rope_txt = qwen21_rope(module, h, w, text_len, device, cache)
@@ -1229,19 +1242,18 @@ def qwen21_edit_inputs(module, h: int, w: int, text_len: int, refs, image_slots,
 
 
 def _adaptive_resize_area_center(t: torch.Tensor, target_w: int, target_h: int) -> torch.Tensor:
-    # Matches forge-neo backend/utils.py:adaptive_resize(ref, W, H, "area", "center").
     oh, ow = int(t.shape[-2]), int(t.shape[-1])
     if oh == target_h and ow == target_w:
         return t
     old_aspect, new_aspect = ow / oh, target_w / target_h
     if old_aspect > new_aspect:
-        crop_w = round(ow - ow * (new_aspect / old_aspect))
-        x0 = crop_w // 2
-        t = t[:, :, :, x0 : ow - (crop_w - x0)]
+        x0 = round((ow - ow * (new_aspect / old_aspect)) / 2)
+        if x0 > 0:
+            t = t[:, :, :, x0 : ow - x0]
     elif old_aspect < new_aspect:
-        crop_h = round(oh - oh * (old_aspect / new_aspect))
-        y0 = crop_h // 2
-        t = t[:, :, y0 : oh - (crop_h - y0), :]
+        y0 = round((oh - oh * (old_aspect / new_aspect)) / 2)
+        if y0 > 0:
+            t = t[:, :, y0 : oh - y0, :]
     return F.interpolate(t.float(), size=(target_h, target_w), mode="area").to(t.dtype)
 
 
@@ -1256,7 +1268,6 @@ def krea2_rope(module, h_lat: int, w_lat: int, device, cache: dict = None) -> to
 
 
 def krea2_pack_and_rope(module, x: torch.Tensor, refs, device, cache: dict = None):
-    # Matches forge-neo backend/nn/krea.py:248-304. x is 5D (B, C, 1, H, W) padded to ps.
     ps = module.patch
     x4 = x.squeeze(2)
     b, _, h_lat, w_lat = x4.shape
@@ -1266,10 +1277,7 @@ def krea2_pack_and_rope(module, x: torch.Tensor, refs, device, cache: dict = Non
     tok_parts = []
     for ref in refs:
         r4 = (ref.squeeze(2) if ref.ndim == 5 else ref).to(device=x4.device, dtype=x4.dtype)
-        rh, rw = r4.shape[-2], r4.shape[-1]
-        if (rh + (-rh) % ps, rw + (-rw) % ps) == (h_lat, w_lat):
-            r4 = _pad_to_patch(r4, ps, mode="replicate")
-        else:
+        if r4.shape[-2] != h_lat or r4.shape[-1] != w_lat:
             r4 = _adaptive_resize_area_center(r4, w_lat, h_lat)
         rtok, _, _ = _patchify_2d(r4, ps)
         tok_parts.append(match_batch(rtok, b))
@@ -1316,6 +1324,10 @@ def _pid_gate(gate, x: torch.Tensor, lq: torch.Tensor, sigma: torch.Tensor, comp
 
 def _pid_is_identity(mod) -> bool:
     return isinstance(getattr(mod, "_mod", mod), torch.nn.Identity)
+
+
+def _pid_swiglu(mlp, h: torch.Tensor, compute_dtype: torch.dtype) -> torch.Tensor:
+    return mlp.w2(_swiglu(mlp.w1(h), mlp.w3(h), compute_dtype))
 
 
 def pid_traceable_forward(
@@ -1376,16 +1388,14 @@ def pid_traceable_forward(
         yn = _mod_rms_norm(y_emb, blk.norm_y1, sc_y, sm_y, 1e-6, compute_dtype)
 
         attn = blk.attn
-        qx, kx, vx = attn.qkv_x(xn).reshape(b, l_img, 3, h_p, d_p).unbind(2)
-        qx, kx = _qk_norm_rope(qx, kx, attn.q_norm_x, attn.k_norm_x, rope_p, compute_dtype, default_eps=1e-6)
-        qy, ky, vy = attn.qkv_y(yn).reshape(b, l_txt, 3, h_p, d_p).unbind(2)
-        qy, ky = _qk_norm_rope(qy, ky, attn.q_norm_y, attn.k_norm_y, rope_t, compute_dtype, default_eps=1e-6)
+        qx, kx, vx = _qkv_norm_rope(attn.qkv_x(xn), b, h_p, d_p, attn.q_norm_x, attn.k_norm_x, compute_dtype, rope_p, default_eps=1e-6)
+        qy, ky, vy = _qkv_norm_rope(attn.qkv_y(yn), b, h_p, d_p, attn.q_norm_y, attn.k_norm_y, compute_dtype, rope_t, default_eps=1e-6)
 
-        out_j = _attn_bhsd(torch.cat([qy, qx], dim=1).transpose(1, 2), torch.cat([ky, kx], dim=1).transpose(1, 2), torch.cat([vy, vx], dim=1).transpose(1, 2), attn_fn)
+        out_j = _attn_bhsd(torch.cat([qy, qx], dim=2), torch.cat([ky, kx], dim=2), torch.cat([vy, vx], dim=2), attn_fn)
         s = _gated_add(s, gm_x, attn.proj_x(out_j[:, l_txt:, :]))
         y_emb = _gated_add(y_emb, gm_y, attn.proj_y(out_j[:, :l_txt, :]))
-        s = _gated_add(s, gml_x, blk.mlp_x(_mod_rms_norm(s, blk.norm_x2, scl_x, sml_x, 1e-6, compute_dtype)))
-        y_emb = _gated_add(y_emb, gml_y, blk.mlp_y(_mod_rms_norm(y_emb, blk.norm_y2, scl_y, sml_y, 1e-6, compute_dtype)))
+        s = _gated_add(s, gml_x, _pid_swiglu(blk.mlp_x, _mod_rms_norm(s, blk.norm_x2, scl_x, sml_x, 1e-6, compute_dtype), compute_dtype))
+        y_emb = _gated_add(y_emb, gml_y, _pid_swiglu(blk.mlp_y, _mod_rms_norm(y_emb, blk.norm_y2, scl_y, sml_y, 1e-6, compute_dtype), compute_dtype))
 
     s = F.silu(t_emb + _to_dtype(s, compute_dtype))
     if pit_lq_feature is not None and module.pit_lq_gate is not None:
@@ -1405,9 +1415,8 @@ def pid_traceable_forward(
         xn = _mod_rms_norm(x_pixels, blk.norm1, sc_m, sm_m, 1e-6, compute_dtype)
         x_comp = blk.compress_to_attn(xn.reshape(b * l_img, p2 * pix_d)).reshape(b, l_img, blk.attn_dim)
         pa = blk.attn
-        qp, kp, vp = pa.qkv(x_comp).reshape(b, l_img, 3, int(pa.num_heads), int(pa.head_dim)).unbind(2)
-        qp, kp = _qk_norm_rope(qp, kp, pa.q_norm, pa.k_norm, rope_pit_pair, compute_dtype, default_eps=1e-6)
-        ao = pa.proj(_attn_bhsd(qp.transpose(1, 2), kp.transpose(1, 2), vp.transpose(1, 2), attn_fn))
+        qp, kp, vp = _qkv_norm_rope(pa.qkv(x_comp), b, int(pa.num_heads), int(pa.head_dim), pa.q_norm, pa.k_norm, compute_dtype, rope_pit_pair, default_eps=1e-6)
+        ao = pa.proj(_attn_bhsd(qp, kp, vp, attn_fn))
         x_pixels = _gated_add(x_pixels, gm_m, blk.expand_from_attn(ao.reshape(b * l_img, blk.attn_dim)).reshape(b * l_img, p2, pix_d))
 
         sm_l, sc_l, gm_l = blk.adaLN_modulation_mlp(s_cond).reshape(b * l_img, p2, 3 * pix_d).chunk(3, dim=-1)

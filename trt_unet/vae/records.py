@@ -18,7 +18,7 @@ PRE, POST = "pre", "post"
 ENCODE_PRE, ENCODE_POST = "encode-pre", "encode-post"
 ENCODER = (ENCODE_PRE, ENCODE_POST)
 DECODE_STRIP, ENCODE_STRIP = "strip-", "encode-strip-"
-ENGINE_VERSION = 2  # Single current VAE engine format version; older versions require rebuild.
+ENGINE_VERSION = 2
 MAX_BATCH = 16
 EXPONENT, EXPONENT_STEP, EXPONENT_MAX = 6, 3, 12  # 2^-6 fits up to ~4M in FP16; strips raise by STEP on NaN/Inf
 
@@ -214,12 +214,9 @@ def dtype_name(dtype) -> str:
     return str(dtype).replace("torch.", "")
 
 
-def label(name: str) -> str:
-    return {"bfloat16": "BF16", "float32": "FP32", "float16": "FP16"}.get(name, name)
-
-
 def precision_label(dtype) -> str:
-    return label(dtype_name(dtype))
+    name = dtype_name(dtype)
+    return {"bfloat16": "BF16", "float32": "FP32", "float16": "FP16"}.get(name, name)
 
 
 def engine_dtype(vae):
@@ -447,9 +444,6 @@ class Record:
     def strip_plan(self, kind: str, encoding: bool = False) -> str:
         return f"{self.base}.{ENCODE_STRIP if encoding else DECODE_STRIP}{kind}.plan"
 
-    def encoder_strip_plan(self, kind: str) -> str:
-        return self.strip_plan(kind, encoding=True)
-
     @property
     def is_wan(self) -> bool:
         return is_wan_cfg(self.meta.get("config"))
@@ -598,7 +592,7 @@ def records(arch_id: str) -> list:
                     meta = {**meta, "strips": {}}
                 if r.encoder is not None and not all(os.path.isfile(r.plan(p)) for p in ENCODER):
                     meta = {**meta, "encoder": None}
-                elif r.encoder is not None and not all(os.path.isfile(r.encoder_strip_plan(k)) for k in r.encoder_strips):
+                elif r.encoder is not None and not all(os.path.isfile(r.strip_plan(k, encoding=True)) for k in r.encoder_strips):
                     meta = {**meta, "encoder": {**r.encoder, "strips": {}}}
                 found.append(Record(base, meta))
         except Exception as e:
@@ -639,6 +633,15 @@ def available() -> bool:
         return False
 
 
+def unavailable_reason(arch, vae=None) -> str:
+    if not available():
+        return "VAE builds are not available"
+    if getattr(arch, "kind", None) == "pid":
+        return "PixelDiT decodes in pixel space (no VAE engines needed)"
+    vae = vae if vae is not None else loaded_vae()
+    return "no VAE is loaded" if vae is None else unsupported(vae)
+
+
 def wanted(vae, profiles: list) -> tuple:
     cfg, dtype, vram = config(vae, ignore_circular=True), engine_dtype(vae), gpu_vram()
     return cfg, dtype, vram, shapes_for(profiles, cfg, dtype, vram), strips_wanted(vae, profiles, cfg, dtype), encoder_wanted(vae, profiles, dtype, vram)
@@ -646,7 +649,7 @@ def wanted(vae, profiles: list) -> tuple:
 
 def needs_build(arch, profiles: list, vae=None, *, force: bool = False) -> str:
     vae = vae if vae is not None else loaded_vae()
-    if arch is None or getattr(arch, "kind", None) == "pid" or not profiles or vae is None or unsupported(vae) or not available():
+    if arch is None or not profiles or unavailable_reason(arch, vae):
         return ""
     try:
         _, dtype, _, shapes, strip_wanted, enc_wanted = wanted(vae, profiles)

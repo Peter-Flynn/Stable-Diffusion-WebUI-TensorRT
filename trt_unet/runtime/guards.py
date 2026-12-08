@@ -2,6 +2,7 @@
 # Edit Mode reference validation, ControlNet inspection, and spatial padding helpers.
 import dis
 import inspect
+import math
 import types
 
 import torch
@@ -22,8 +23,7 @@ _DISALLOWED_CODE_FLAGS = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.C
 
 
 def padded_hw(arch, h: int, w: int) -> tuple:
-    spec = dit_specs.spec_for(arch.kind) if arch.is_dit else None
-    ps = spec.patch_spatial if spec is not None else 1
+    ps = (arch.multiple // arch.downscale) if (arch.is_dit and arch.downscale > 0) else 1
     if ps > 1:
         return h + ((-h) % ps), w + ((-w) % ps)
     return h, w
@@ -206,7 +206,7 @@ def moss_ref_kv_bytes(arch, module, refs, dtype=torch.bfloat16) -> int:
     n_ref = sum(int(r.shape[-2]) * int(r.shape[-1]) for r in refs)
     if n_ref <= 0:
         return 0
-    b_ref = max(int(r.shape[0]) for r in refs)
+    b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
     n_layers = dit_specs._moss_layers(module)
     hidden_dim = dit_specs._moss_hidden_dim(module)
     return b_ref * n_layers * 2 * n_ref * hidden_dim * dtype.itemsize

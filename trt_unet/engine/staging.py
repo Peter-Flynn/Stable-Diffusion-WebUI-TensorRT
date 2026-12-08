@@ -63,8 +63,6 @@ def logical_shape(t) -> tuple:
 
 
 class FusedBase:
-    """Lightweight container for constituent base weights of a horizontally fused Linear weight or bias."""
-
     __slots__ = ("parts",)
 
     def __init__(self, parts):
@@ -325,13 +323,14 @@ class WeightStager:
         return slot
 
     def copy_to_gpu(self, raw: torch.Tensor):
-        """Double-buffered pinned H2D DMA into a fresh GPU tensor; returns None if ineligible or on OOM."""
         if self.copy_stream is None or not self.dual or raw.is_cuda:
             return None
         nb = raw.numel() * raw.element_size()
+        if nb < (1 << 20):
+            return None
         raw_c = raw if raw.is_contiguous() else raw.contiguous()
         already_pinned = raw_c.is_pinned()
-        if nb < (1 << 20) or (not already_pinned and (self.pins is None or nb > self.pin_nb)):
+        if not already_pinned and (self.pins is None or nb > self.pin_nb):
             return None
         try:
             g = torch.empty(raw_c.shape, dtype=raw_c.dtype, device=self.dev)
@@ -568,12 +567,13 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
                             if i:
                                 raise
                 return _dequant_fp8_tensor(q, scale)
-            # Ensure all extra layout parameter tensors live on the same device as _qdata before dequantizing.
             qdev = qdata.device
             p_tensors = param_tensor_attrs(params)
             if p_tensors and any(v.device != qdev for _, v in p_tensors):
                 if callable(getattr(params, "to_device", None)):
-                    params = params.to_device(qdev)
+                    moved = params.to_device(qdev)
+                    if moved is not None:
+                        params = moved
                     p_tensors = param_tensor_attrs(params)
                 updates = [(k, v.to(qdev)) for k, v in (p_tensors or ()) if v.device != qdev]
                 t = _with_params(type(t), layout, params, updates, qdata)
@@ -691,7 +691,7 @@ def _passthrough_per_channel(qdata: torch.Tensor, scale, kind: str, scale_dtype:
         return None
     if scale_dtype == torch.float16:
         # Prefer the CPU-resident checkpoint scale when available to avoid per-layer GPU->CPU sync stalls.
-        src = scale_check if (isinstance(scale_check, torch.Tensor) and not scale_check.is_cuda) else scale
+        src = scale_check if (isinstance(scale_check, torch.Tensor) and scale_check.device.type == "cpu") else scale
         chk = src.detach().float()
         nonzero_fin = torch.isfinite(chk) & (chk != 0)
         if bool((nonzero_fin & ((chk.abs() < 1e-4) | (chk.abs() > 65504.0))).any()):
@@ -714,7 +714,6 @@ def _passthrough_per_channel(qdata: torch.Tensor, scale, kind: str, scale_dtype:
 
 
 def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_dtype: torch.dtype = None, module=None, orig_base=None):
-    """Adapts a natively pre-quantized checkpoint weight to TRT refit tensors with zero re-quantization, or returns None."""
     from ..build import quant
 
     gguf_cls = getattr(gpu_base, "gguf_cls", None)
@@ -791,6 +790,11 @@ def native_input_scale(module, weight, target_kind: str):
     sc = getattr(module, "input_scale", None)
     if sc is None:
         sc = getattr(module, "scale_input", None)
+    if sc is None:
+        return None
+    ratio = _INPUT_SCALE_RATIO.get((layer_quant_format(weight, module)[0], target_kind))
+    if ratio is None:
+        return None
     if isinstance(sc, torch.Tensor):
         if sc.device.type == "meta" or sc.numel() != 1:
             return None
@@ -801,6 +805,4 @@ def native_input_scale(module, weight, target_kind: str):
         return None
     if isinstance(raw, float) and (not math.isfinite(raw) or raw <= 0.0):
         return None
-    layer_fmt = layer_quant_format(weight, module)[0]
-    ratio = _INPUT_SCALE_RATIO.get((layer_fmt, target_kind))
-    return (raw, ratio) if ratio is not None else None
+    return raw, ratio

@@ -40,44 +40,48 @@ def _identity(value):
     return ("object", _Same(value))
 
 
-def _sample_bytes(t: torch.Tensor, limit: int) -> torch.Tensor:
+def _append_sample_bytes(t: torch.Tensor, limit: int, out: list):
     raw = t.detach()
     if raw.element_size() == 1:
         raw = raw.view(torch.uint8)
     flat = raw.reshape(-1)
     if flat.numel() <= limit * 2:
-        return flat.contiguous().view(torch.uint8)
-    return torch.cat((flat[:limit], flat[-limit:])).contiguous().view(torch.uint8)
+        out.append(flat.contiguous().view(torch.uint8))
+    else:
+        out.append(flat[:limit].contiguous().view(torch.uint8))
+        out.append(flat[-limit:].contiguous().view(torch.uint8))
 
 
-def _fingerprint_head(t) -> torch.Tensor:
+def _append_fingerprint_parts(t, out: list):
     if t is None:
-        return torch.zeros(1, dtype=torch.uint8)
+        out.append(torch.zeros(1, dtype=torch.uint8))
+        return
     qdata = getattr(t, "_qdata", None)
     if isinstance(qdata, torch.Tensor):
-        parts = [_sample_bytes(qdata, 16)]
+        _append_sample_bytes(qdata, 16, out)
         params = getattr(t, "_params", None)
         if params is not None:
             p_tensors = staging.param_tensor_attrs(params)
             if p_tensors is not None:
                 for _, val in p_tensors:
-                    parts.append(_sample_bytes(val, 4))
+                    _append_sample_bytes(val, 4, out)
             else:
                 for attr in ("scale", "block_scale", "s_channel", "codebook", "correction"):
                     val = getattr(params, attr, None)
                     if isinstance(val, torch.Tensor):
-                        parts.append(_sample_bytes(val, 4))
-        if len(parts) == 1:
-            return parts[0]
-        if len({p.device for p in parts}) > 1:
-            parts = [p.cpu() for p in parts]
-        return torch.cat(parts)
+                        _append_sample_bytes(val, 4, out)
+        return
     raw = t.data if isinstance(t, torch.nn.Parameter) else t
-    return _sample_bytes(raw, 16) if isinstance(raw, torch.Tensor) else torch.zeros(1, dtype=torch.uint8)
+    if isinstance(raw, torch.Tensor):
+        _append_sample_bytes(raw, 16, out)
+    else:
+        out.append(torch.zeros(1, dtype=torch.uint8))
 
 
 def fingerprint_tensors(tensors, *, extra_meta: bytes = b"") -> str:
-    raw_heads = [_fingerprint_head(t) for t in tensors]
+    raw_heads = []
+    for t in tensors:
+        _append_fingerprint_parts(t, raw_heads)
     if not raw_heads and not extra_meta:
         return ""
     # Batch GPU slices into one D2H copy per device while preserving exact input order.
@@ -86,15 +90,13 @@ def fingerprint_tensors(tensors, *, extra_meta: bytes = b"") -> str:
         if h.device.type != "cpu":
             by_dev.setdefault(h.device, []).append((idx, h))
     if by_dev:
-        cpu_heads = list(raw_heads)
         for items in by_dev.values():
             joined = torch.cat([h for _, h in items]).cpu()
             off = 0
             for idx, h in items:
                 n = h.numel()
-                cpu_heads[idx] = joined[off : off + n]
+                raw_heads[idx] = joined[off : off + n]
                 off += n
-        raw_heads = cpu_heads
     h = hashlib.sha256()
     if extra_meta:
         h.update(extra_meta)
@@ -392,20 +394,27 @@ class EffectiveWeights:
         return items
 
     @staticmethod
+    def _cat_fused(gparts, dtype: torch.dtype) -> tuple:
+        rows = [p.shape[0] for p in gparts]
+        weight = torch.empty((sum(rows), *gparts[0].shape[1:]), dtype=dtype, device=gparts[0].device)
+        off, slices = 0, []
+        for p, r in zip(gparts, rows):
+            sl = weight[off : off + r]
+            sl.copy_(p)
+            slices.append(sl)
+            off += r
+        return weight, slices
+
+    @staticmethod
     def apply_fast_lora(gpu_base, gpu_items: list, dtype=torch.float16, out: torch.Tensor = None) -> torch.Tensor:
         if isinstance(gpu_base, staging.FusedBase):
-            gparts = gpu_base.parts
-            rows = [p.shape[0] for p in gparts]
-            weight = torch.empty((sum(rows), *gparts[0].shape[1:]), dtype=torch.float32, device=gparts[0].device)
-            off, slices = 0, []
-            for p, r in zip(gparts, rows):
-                sl = weight[off : off + r]
-                sl.copy_(p)
-                slices.append(sl.reshape(r, -1))
-                off += r
+            weight, slices = EffectiveWeights._cat_fused(gpu_base.parts, torch.float32)
             for up, down, (pi, scale) in gpu_items:
                 if scale != 0.0:
-                    slices[pi].addmm_(up.to(torch.float32).flatten(start_dim=1), down.to(torch.float32).flatten(start_dim=1), alpha=scale)
+                    sl = slices[pi]
+                    sl.reshape(sl.shape[0], -1).addmm_(
+                        up.to(torch.float32).flatten(start_dim=1), down.to(torch.float32).flatten(start_dim=1), alpha=scale
+                    )
         else:
             weight = gpu_base.to(torch.float32, copy=True, memory_format=torch.contiguous_format)
             flat = weight.reshape(weight.shape[0], -1)
@@ -437,11 +446,10 @@ class EffectiveWeights:
                 and self.converters.get(p) is None
                 and not self._has_module_scale(p)
                 and not self._patches_for(p)
-                and gb.dtype == dtype
                 for p, gb in zip(parts, gparts)
             ):
-                return torch.cat(gparts, dim=0).contiguous()
-            return torch.cat([self.apply_on_gpu(p, gb, dtype, device=device) for p, gb in zip(parts, gparts)], dim=0).contiguous()
+                return torch.cat(gparts, dim=0) if all(gb.dtype == dtype for gb in gparts) else self._cat_fused(gparts, dtype)[0]
+            return torch.cat([self.apply_on_gpu(p, gb, dtype, device=device) for p, gb in zip(parts, gparts)], dim=0)
         base_name = quant.base_weight_name(name)
         if gpu_lora is not None:
             return self.apply_fast_lora(gpu_base, gpu_lora, dtype)
@@ -498,7 +506,7 @@ class EffectiveWeights:
                 ]
                 if all(r is not None for r in passed):
                     self.passthrough_count += 1
-                    return staging.cat_raw([r[0] for r in passed], dim=0).contiguous(), torch.cat([r[1] for r in passed], dim=0).contiguous()
+                    return staging.cat_raw([r[0] for r in passed], dim=0), torch.cat([r[1] for r in passed], dim=0)
             w_fp32 = self.apply_on_gpu(name, staging.FusedBase(gparts), torch.float32, gpu_lora=gpu_lora, device=device)
             return quant.quantize_for_refit(
                 w_fp32, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, transposed=quant.is_transposed_weight(name), in_place=True,
@@ -528,7 +536,7 @@ class EffectiveWeights:
             if device is None and len({t.device for t in tensors}) > 1:
                 dev = common.device()
                 tensors = [t if t.device == dev else t.to(dev) for t in tensors]
-            return torch.cat(tensors, dim=0).contiguous()
+            return torch.cat(tensors, dim=0)
         base = self.base(name)
         if not self.needs_gpu(name, dtype):
             if dtype is not None and base.dtype != dtype:

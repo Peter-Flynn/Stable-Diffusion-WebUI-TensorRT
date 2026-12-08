@@ -28,14 +28,26 @@ def sizes(x, arch) -> str:
     return f"{w * ds}x{h * ds}" + (f", batch size {b}" if b > 1 else "")
 
 
+def _select_batch_profile(arch, held, b: int, h: int, w: int, unet_batch: int = None, *, prefer=(), edit_kw: dict = None):
+    rep = arch.allow_context_repeat
+    kw = edit_kw or {}
+    if unet_batch is not None:
+        return profiles.select(held, unet_batch, h, w, None, prefer, allow_context_repeat=rep, **kw)
+    return (
+        profiles.select(held, 2 * b, h, w, None, prefer, allow_context_repeat=rep, **kw)
+        or profiles.select(held, b, h, w, None, prefer, allow_context_repeat=rep, **kw)
+    )
+
+
 def took_key(model: TrtModel, x, unet_batch: int = None, *, has_control: bool = False) -> tuple:
     arch = model.record.arch
     shape = x.shape if hasattr(x, "shape") else x
     b, _, h, w = arch.spatial(shape)
     h, w = guards.padded_hw(arch, h, w)
     refs = guards.get_edit_context()[0] if arch.is_dit else ()
-    found = call_shapes(model, shape, unet_batch=unet_batch, refs=refs)
-    batch = found[1]["sample"][0] if found is not None else (unet_batch if unet_batch is not None else 2 * b)
+    edit_kw = guards.edit_dims_for(arch, h, w, refs)
+    choice = _select_batch_profile(arch, model.record.profile_shapes, b, h, w, unet_batch, edit_kw=edit_kw)
+    batch = choice[1] if choice is not None else (unet_batch if unet_batch is not None else 2 * b)
     if refs:
         area = sum(
             (max(1, int(r.shape[2])) if (arch.kind == "anima" and r.ndim == 5) else 1) * int(r.shape[-2]) * int(r.shape[-1])
@@ -76,18 +88,11 @@ def call_shapes(model: TrtModel, x, unet_batch: int = None, *, refs=None):
     b, _, h, w = arch.spatial(x.shape if hasattr(x, "shape") else x)
     h, w = guards.padded_hw(arch, h, w)
     held = model.record.profile_shapes
-    rep = arch.allow_context_repeat
     spec = dit_specs.spec_for(arch.kind) if arch.is_dit else None
     if refs is None:
         refs = guards.get_edit_context()[0] if arch.is_dit else ()
     edit_kw = dit_specs.edit_dims(spec, h, w, refs) if (spec is not None and spec.edit_mode) else {}
-    if unet_batch is not None:
-        choice = profiles.select(held, unet_batch, h, w, None, allow_context_repeat=rep, **edit_kw)
-    else:
-        choice = (
-            profiles.select(held, 2 * b, h, w, None, allow_context_repeat=rep, **edit_kw)
-            or profiles.select(held, b, h, w, None, allow_context_repeat=rep, **edit_kw)
-        )
+    choice = _select_batch_profile(arch, held, b, h, w, unet_batch, edit_kw=edit_kw)
     if choice is None:
         return None
     profile, padded, _ = choice
@@ -370,7 +375,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
         if not options.get("tiled_diffusion"):
             self._hint_batching()
         self.started = self.dit_speed if arch.is_dit else self.schedule  # for end()'s report once Speed Hacks turn off mid-pass
-        self._watching = False
         if hacks:
             self._watch_apply_model(model)
 
@@ -571,9 +575,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
     def _watch_apply_model(self, model):
         # fresh.Tracker takes x and sigma from apply_model: in FP32, and as the UNet gets them. For DiTs, captures
         # sigma directly for DiTSchedule. A wrapper left by a pass that didn't end is removed first.
-        stale = model.__dict__.get("apply_model")
-        if hasattr(stale, "_trt_before"):
-            self._put_apply_model(model, stale._trt_before)
+        self._unwrap_attr(model, "apply_model")
         before = model.__dict__.get("apply_model")
         original = model.apply_model
 
@@ -593,7 +595,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
 
         apply_model._trt_before = before
         model.apply_model = apply_model
-        self._watching = True
 
     @property
     def _sched(self):
@@ -631,24 +632,21 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self._release_speed_hacks()
 
     @staticmethod
-    def _put_apply_model(model, value):
+    def _put_attr(obj, name: str, value):
         if value is None:
-            model.__dict__.pop("apply_model", None)
+            obj.__dict__.pop(name, None)
         else:
-            model.apply_model = value
+            setattr(obj, name, value)
+
+    @classmethod
+    def _unwrap_attr(cls, obj, name: str):
+        cur = obj.__dict__.get(name)
+        if hasattr(cur, "_trt_before"):
+            cls._put_attr(obj, name, cur._trt_before)
 
     def _restore(self):
-        cur_mem = self.patcher.model.__dict__.get("memory_required")
-        if hasattr(cur_mem, "_trt_before"):
-            if cur_mem._trt_before is None:
-                self.patcher.model.__dict__.pop("memory_required", None)
-            else:
-                self.patcher.model.memory_required = cur_mem._trt_before
-        if self._watching:
-            self._watching = False
-            current = self.patcher.model.__dict__.get("apply_model")
-            if hasattr(current, "_trt_before"):
-                self._put_apply_model(self.patcher.model, current._trt_before)
+        self._unwrap_attr(self.patcher.model, "memory_required")
+        self._unwrap_attr(self.patcher.model, "apply_model")
         self._hold()
         self._torch_partial = self._torch_fast_loaded = self._no_coexist = self._torch_mode = False
         self._torch_snap = self._torch_joint_key = self._apply_sigma = None
@@ -668,6 +666,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
     def _hint_batching(self):
         # Override memory_required for the pass: 0 when TRT covers the batch, real estimate in _torch_mode, inf when no profile covers it.
         shapes, arch, model = self.shapes, self.arch, self.patcher.model
+        self._unwrap_attr(model, "memory_required")
         prev = model.__dict__.get("memory_required")
         base_fn = prev if callable(prev) else getattr(type(model), "memory_required", None)
         base_bound = callable(prev)
@@ -888,8 +887,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
         edit_kw: dict, refs, extra_conds, cond_or_uncond, skip_blocks: tuple, prompt_ids: tuple,
         record, stream, unpack, check_finite, try_dit_out,
     ) -> tuple:
-        # DiT Speed Hacks (quality-tiered dual VDE/FreqCa forecasting + orthogonal CFG acceleration).
-        # Returns (early_result, dit_plan, dit_sigma); early_result is non-None when the call was satisfied without full inference.
         if not (self.arch.is_dit and self.dit_speed is not None and not self.dit_speed.idle):
             return None, None, None
         if self.dit_speed.done and not self.dit_speed.tail_cfg_active():
