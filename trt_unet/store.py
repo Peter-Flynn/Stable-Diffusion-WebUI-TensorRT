@@ -1,5 +1,5 @@
 # Engines on disk: models/Unet-trt/<arch id>/<gpu>-<trt>-<precision>-<key>.plan, a .json of its metadata beside it,
-# and for Speed Hacks the shallow UNet's engine (with fresh.py's graph) as <...>.shallow.plan. Per-profile mode: one
+# and for Speed Hacks the shallow engine (UNet DeepCache + fresh.py or DiT Split-Depth) as <...>.shallow.plan. Per-profile mode: one
 # engine per profile, keyed by the profile. Merged mode: one engine holding all the architecture's profiles, keyed
 # "merged-" + a hash of their keys. A record's "index"/"indexes" are its profiles' positions in the architecture's
 # profile list. Plans hold no weights: they're refitted from the loaded checkpoint. The mode applies to every engine and
@@ -16,14 +16,14 @@ from dataclasses import dataclass, field
 
 from . import common
 from .build import quant
-from .speed import fresh
+from .speed import dit_math, fresh
 from .arch import Arch
 from .profiles import Profile
 
 PER_PROFILE, MERGED = "per_profile", "merged"
 SHALLOW = ".shallow.plan"
 MODES = (PER_PROFILE, MERGED)
-ENGINE_VERSION = 6
+ENGINE_VERSION = 7
 _SETTINGS_LOCK = threading.Lock()
 
 
@@ -234,10 +234,12 @@ class Record:
 
     @property
     def speed_hacks(self):
-        if self.arch.is_dit:
-            return None
         hacks = self.meta.get("speed_hacks")
-        return hacks if hacks and hacks.get("fresh") == fresh.SIGNATURE else None
+        if not hacks:
+            return None
+        if self.arch.is_dit:
+            return hacks if hacks.get("dit_core") == dit_math.DIT_CORE_SIGNATURE else None
+        return hacks if hacks.get("fresh") == fresh.SIGNATURE else None
 
     @property
     def supports_speed_hacks(self) -> bool:
@@ -245,7 +247,9 @@ class Record:
 
     @property
     def retry_speed_hacks(self) -> bool:
-        return not self.arch.is_dit and self.speed_hacks is None and not self.meta.get("speed_hacks_retried")
+        if self.arch.is_dit:
+            return self.speed_hacks is None and "speed_hacks_error" in self.meta and not self.meta.get("speed_hacks_retried")
+        return self.speed_hacks is None and not self.meta.get("speed_hacks_retried")
 
     @functools.cached_property
     def ctrl_slots(self) -> tuple:
@@ -270,7 +274,7 @@ class Record:
             return True
         if self.meta.get("precision") not in quant.EXPLICIT_PRECISIONS:
             return True
-        if not self.arch.is_dit and "speed_hacks" in self.meta and self.speed_hacks is None:
+        if "speed_hacks" in self.meta and self.speed_hacks is None:
             return True
         return False
 

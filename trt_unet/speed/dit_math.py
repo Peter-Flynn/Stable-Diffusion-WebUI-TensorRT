@@ -13,6 +13,7 @@ FREQCA_CUTOFF = 0.20
 KALMAN_Q = 0.05
 KALMAN_R = 0.05
 MAX_CONSECUTIVE_CAP = 6
+DIT_CORE_SIGNATURE = {"kind": "dit_core", "version": 1}
 
 
 @functools.lru_cache(maxsize=32)
@@ -194,24 +195,74 @@ def _lerp(a: float, b: float, t: float) -> float:
     return a + (b - a) * max(0.0, min(1.0, t))
 
 
-_POLICY_KEYS = ("tolerance", "consec_cap", "tail_uncond_drop", "fc_max_consec", "fc_start", "fc_tol", "adaptive_cos", "wiener_thresh")
+_POLICY_KEYS = (
+    "tolerance", "consec_cap", "tail_uncond_drop", "fc_max_consec",
+    "fc_start", "fc_tol", "adaptive_cos", "wiener_thresh",
+    "core_max_consec", "core_max_dlam",
+)
 
 
 def _policy(*vals) -> dict:
     return dict(zip(_POLICY_KEYS, vals))
 
 
-def tier_policy(quality: float) -> dict:
-    q = max(0.0, min(1.0, float(quality)))
+def tier_policy(quality: float, *, has_shallow: bool = False) -> dict:
+    raw_q = float(quality)
+    if raw_q > 1.0 + 1e-6:
+        # Above q=1.0, Layer 2 BCV/SSSI owns quality enhancement; never drop full steps if CFG=1.0 falls through.
+        return _policy(0.0, 0, 0.0, 0, 1.0, 0.0, 0.0, math.inf, 0, 0.0)
+    q = max(0.0, min(1.0, raw_q))
+    if has_shallow and q < 1.0:
+        # Pure matched-batch Split-Depth Δh_core shallow from 0.45..0.99 (no BCV-SG contrast clash on shallow x0_c).
+        if q >= 0.85:
+            t = (1.0 - q) / 0.15
+            return _policy(0.0, 0, 0.0, 0, 1.0, 0.0, 0.0, math.inf, 1, _lerp(0.85, 1.35, t))
+        if q >= 0.78:
+            t = (0.85 - q) / 0.07
+            return _policy(0.0, 0, 0.0, 0, 1.0, 0.0, 0.0, math.inf, 2, _lerp(1.35, 1.50, t))
+        if q >= 0.65:
+            t = (0.78 - q) / 0.13
+            return _policy(0.0, 0, _lerp(0.0, 0.10, t), 0, 1.0, 0.0, 0.0, math.inf, 3, _lerp(1.65, 2.05, t))
+        if q >= 0.45:
+            t = (0.65 - q) / 0.20
+            return _policy(0.0, 0, _lerp(0.10, 0.25, t), 0, 1.0, 0.0, 0.0, math.inf, 3 if q >= 0.55 else 4, _lerp(2.05, 3.00, t))
+        if q >= 0.20:
+            t = (0.45 - q) / 0.25
+            return _policy(
+                _lerp(0.16, 0.55, t),
+                1 if q >= 0.32 else 2,
+                _lerp(0.25, 0.38, t),
+                1 if q >= 0.32 else 2,
+                _lerp(0.30, 0.20, t),
+                _lerp(0.80, 1.45, t),
+                _lerp(0.975, 0.94, t),
+                _lerp(0.38, 0.68, t),
+                4,
+                _lerp(3.00, 4.20, t),
+            )
+        t = (0.20 - q) / 0.20
+        tc = t * (0.55 + 0.45 * t)
+        return _policy(
+            math.inf if q <= 0.0 else _lerp(0.55, 1.80, tc),
+            3 if q > 0.10 else MAX_CONSECUTIVE_CAP,
+            _lerp(0.38, 0.46, t),
+            3 if q > 0.10 else 4,
+            _lerp(0.20, 0.15, t),
+            math.inf if q <= 0.0 else _lerp(1.45, 2.40, tc),
+            _lerp(0.94, 0.90, t),
+            math.inf if q <= 0.10 else _lerp(0.68, 1.15, (0.20 - q) / 0.10),
+            5 if q > 0.10 else MAX_CONSECUTIVE_CAP,
+            math.inf,
+        )
     if q >= 0.85:
         t = (1.0 - q) / 0.15
-        return _policy(_lerp(0.06, 0.15, t), 1 if q >= 0.95 else 2, 0.20, 0, 1.0, 0.0, 0.0, _lerp(0.20, 0.25, t))
+        return _policy(_lerp(0.06, 0.15, t), 1 if q >= 0.95 else 2, 0.20, 0, 1.0, 0.0, 0.0, _lerp(0.20, 0.25, t), 0, 0.0)
     if q >= 0.65:
         t = (0.85 - q) / 0.20
-        return _policy(_lerp(0.15, 0.27, t), 3, _lerp(0.20, 0.29, t), 1, _lerp(0.38, 0.26, t), _lerp(0.60, 0.88, t), 0.0, _lerp(0.25, 0.34, t))
+        return _policy(_lerp(0.15, 0.27, t), 3, _lerp(0.20, 0.29, t), 1, _lerp(0.38, 0.26, t), _lerp(0.60, 0.88, t), 0.0, _lerp(0.25, 0.34, t), 0, 0.0)
     if q >= 0.40:
         t = (0.65 - q) / 0.25
-        return _policy(_lerp(0.27, 0.48, t), 3 if q >= 0.55 else 4, _lerp(0.29, 0.38, t), 2, _lerp(0.26, 0.20, t), _lerp(0.88, 1.25, t), _lerp(0.97, 0.945, t), _lerp(0.34, 0.56, t))
+        return _policy(_lerp(0.27, 0.48, t), 3 if q >= 0.55 else 4, _lerp(0.29, 0.38, t), 2, _lerp(0.26, 0.20, t), _lerp(0.88, 1.25, t), _lerp(0.97, 0.945, t), _lerp(0.34, 0.56, t), 0, 0.0)
     t = (0.40 - q) / 0.40
     tc = t * (0.55 + 0.45 * t)
     return _policy(
@@ -223,6 +274,8 @@ def tier_policy(quality: float) -> dict:
         math.inf if q <= 0.0 else _lerp(1.25, 2.40, tc),
         _lerp(0.945, 0.90, t),
         math.inf if q <= 0.10 else _lerp(0.56, 1.15, (0.40 - q) / 0.30),
+        0,
+        0.0,
     )
 
 

@@ -11,7 +11,7 @@ from .. import common, compat, profiles, store
 from ..build import quant
 from ..dit import specs as dit_specs
 from ..engine import gpu, refits, working
-from ..speed import dit_math, dit as dit_speed, fresh, unet as speed
+from ..speed import bcv, dit_math, dit as dit_speed, fresh, unet as speed
 from ..common import logger, notify
 from .torch_fallback import unexpected
 from .trt_model import DoesNotFit, TrtModel
@@ -149,11 +149,21 @@ def call_bytes(model: TrtModel, x, unet_batch: int = None, *, has_control: bool 
     return total
 
 
+def _drop_shallow_for_vram(model: TrtModel, p: "Pass" = None):
+    model._drop_shallow(account=True, mark_failed=False)
+    common.mm().soft_empty_cache(force=True)
+    if p is not None:
+        p._no_shallow.add(model.record.key)
+        if p.dit_speed is not None:
+            p.dit_speed.set_has_shallow(False)
+
+
 def fits(model: TrtModel, p: "Pass", x, unet_batch: int = None):
     arch = model.record.arch
     calls = call_vram(model, p.patcher, x, unet_batch=unet_batch) + extra_call_vram(arch, p.patcher, p.module, model.model_dtype())
     held = model.loaded_size()
-    load_need = trt_model.load_bytes(model, p._wants_shallow(model), p.weights)
+    want_shallow = p._wants_shallow(model)
+    load_need = trt_model.load_bytes(model, want_shallow, p.weights)
     engine = held + load_need
     need = held + common.padded(load_need + calls)  # margin only on what isn't in VRAM yet
     room = common.obtainable(model.load_device, keep=[model, *p._cnet_models], at_least=need - held) + held
@@ -162,10 +172,33 @@ def fits(model: TrtModel, p: "Pass", x, unet_batch: int = None):
         f"to run it, {common.gib(need - engine - calls)} margin); {common.gib(room)} can be freed."
     )
     if need > room:
+        if want_shallow and not model.shallow_loaded:
+            full_load = trt_model.load_bytes(model, False, p.weights)
+            need_full = held + common.padded(full_load + calls)
+            if need_full <= room:
+                p._no_shallow.add(model.record.key)
+                logger.info(
+                    f"Skipping the Speed Hacks shallow engine for the {model.name} at {sizes(x, arch)} to fit VRAM "
+                    f"({common.gib(need_full)} full vs {common.gib(room)} available)."
+                )
+                return
+        elif model.loaded and model.shallow_loaded:
+            shallow_est = model._serialized_size("shallow") + (model.shallow.extra if model.shallow is not None else 0)
+            if max(0, held - shallow_est) + common.padded(calls) <= room:
+                _drop_shallow_for_vram(model, p)
+                held = model.loaded_size()
+                need = held + common.padded(calls)
+                room = common.obtainable(model.load_device, keep=[model, *p._cnet_models], at_least=need - held) + held
+                if need <= room:
+                    logger.info(
+                        f"Unloaded the Speed Hacks shallow engine for the {model.name} at {sizes(x, arch)} to fit VRAM "
+                        f"({common.gib(need)} full vs {common.gib(room)} available)."
+                    )
+                    return
         raise DoesNotFit(f"it needs {common.gib(need)} of VRAM at {sizes(x, arch)}, and at most {common.gib(room)} can be freed")
 
 
-def make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = None):
+def make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = None, *, p: "Pass" = None):
     arch = model.record.arch
     has_ctrl = not arch.is_dit and getattr(patcher, "controlnet_linked_list", None) is not None
     refs = guards.get_edit_context()[0] if arch.is_dit else ()
@@ -184,7 +217,16 @@ def make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = Non
     extra = extra_call_vram(arch, patcher, dm, model.model_dtype(), refs=refs)
     need = common.padded(max(takes, counted) + extra)
     cnet_models = guards.controlnet_models(patcher) if not arch.is_dit else []
-    free = trt_model.make_room_evicting(need, model.load_device, trt_model.loaded_entries(model, patcher, *cnet_models))
+    keep = trt_model.loaded_entries(model, patcher, *cnet_models)
+    free = trt_model.make_room_evicting(need, model.load_device, keep)
+    if free < need and model.shallow_loaded:
+        _drop_shallow_for_vram(model, p)
+        free = trt_model.make_room_evicting(need, model.load_device, keep)
+        if free >= need:
+            logger.info(
+                f"Unloaded the Speed Hacks shallow engine for the {model.name} at {sizes(x, arch)} to fit activations "
+                f"({common.gib(need)} needed, {common.gib(free)} available)."
+            )
     if free < need:
         model.took[took_key(model, x, unet_batch=unet_batch, has_control=has_ctrl)] = takes  # so fits rejects these sizes before loading next time
         raise RuntimeError(f"running it at {sizes(x, arch)} needs {common.gib(need)} of VRAM besides the engine, and only {common.gib(free)} could be freed")
@@ -371,11 +413,20 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self._calls_torch = 0
         self._diag_entry = None
         self._infotext_noted = False
+        self._no_shallow = set()
+        self.bcv_owns = False
+        self._bcv_stats = [0, 0, 0, 0]
         if not options.get("tiled_diffusion"):
             self._hint_batching()
         self.started = self.dit_speed if arch.is_dit else self.schedule  # for end()'s report once Speed Hacks turn off mid-pass
         if hacks:
             self._watch_apply_model(model)
+
+    def note_bcv_stats(self, b2: int, b1: int, corr: int, sssi: int):
+        self._bcv_stats[0] += int(b2)
+        self._bcv_stats[1] += int(b1)
+        self._bcv_stats[2] += int(corr)
+        self._bcv_stats[3] += int(sssi)
 
     def _need_for(self, model: TrtModel, want_shallow: bool, call_shape: tuple = None, min_calls: int = 0) -> int:
         load_need = trt_model.load_bytes(model, want_shallow, self.weights)
@@ -477,11 +528,17 @@ class Pass(torch_fallback.TorchFallbackMixin):
             fits(trt_model.model_for(record), self, x, unet_batch=padded)
         model = self.use(record, call_shape)
         if fit:
-            make_room_for_activations(model, self.patcher, x, unet_batch=padded)
+            make_room_for_activations(model, self.patcher, x, unet_batch=padded, p=self)
         return model
 
     def _wants_shallow(self, model: TrtModel) -> bool:
-        return bool(self.schedule is not None and model.hacks is not None and not model.shallow_failed)
+        return bool(
+            self._sched is not None
+            and model.hacks is not None
+            and not model.shallow_failed
+            and model.record.key not in self._no_shallow
+            and not bcv.wants_bcv_rts(self.arch.is_dit, self._sched.quality)
+        )
 
     def _sync_model(self, model: TrtModel, *, run_sync: bool = True):
         if run_sync:
@@ -556,6 +613,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
             else:
                 if uuid is not None and model.shallow_loaded:
                     self._synced[record.key] = (uuid, True)
+        if self.dit_speed is not None:
+            self.dit_speed.set_has_shallow(model.shallow_loaded)
         return model
 
     def preferred(self) -> set:
@@ -580,13 +639,14 @@ class Pass(torch_fallback.TorchFallbackMixin):
 
         def apply_model(*args, **kwargs):
             prev_sigma = self._apply_sigma
-            if self.dit_speed is not None and self.dit_speed.active:
-                self._apply_sigma = args[1] if len(args) > 1 else kwargs.get("t")
-            if self.schedule is not None and self.tracker is not None and self.schedule.active:
-                with self._speed_hacks():
-                    x = args[0] if args else kwargs.get("x")
-                    t = args[1] if len(args) > 1 else kwargs.get("t")
-                    self.tracker.see(x, t)
+            if not self.bcv_owns:
+                if self.dit_speed is not None and self.dit_speed.active:
+                    self._apply_sigma = args[1] if len(args) > 1 else kwargs.get("t")
+                if self.schedule is not None and self.tracker is not None and self.schedule.active:
+                    with self._speed_hacks():
+                        x = args[0] if args else kwargs.get("x")
+                        t = args[1] if len(args) > 1 else kwargs.get("t")
+                        self.tracker.see(x, t)
             try:
                 return original(*args, **kwargs)
             finally:
@@ -717,11 +777,12 @@ class Pass(torch_fallback.TorchFallbackMixin):
         hacks = self.started
         hacks_used = False
         if isinstance(hacks, dit_speed.DiTSchedule):
-            if hacks.shallow_calls or hacks.tier1_calls:
+            if hacks.shallow_calls or hacks.core_shallow_calls or hacks.tier1_calls:
                 hacks_used = True
-                total = hacks.shallow_calls + hacks.full_calls + hacks.cfg_unbatched_calls
+                total = hacks.shallow_calls + hacks.core_shallow_calls + hacks.full_calls + hacks.cfg_unbatched_calls
                 parts = [
                     msg for flag, msg in (
+                        (hacks.core_shallow_calls, f"ran {hacks.core_shallow_calls} split-depth shallow"),
                         (hacks.shallow_calls, f"skipped {hacks.shallow_calls} full"),
                         (hacks.cfg_unbatched_calls, f"saved {hacks.cfg_unbatched_calls} CFG-uncond"),
                         (hacks.cfg_batched_calls, f"halved {hacks.cfg_batched_calls} batched-CFG"),
@@ -731,6 +792,17 @@ class Pass(torch_fallback.TorchFallbackMixin):
         elif hacks is not None and hacks.shallow_calls:
             hacks_used = True
             logger.info(f"Speed Hacks ran {hacks.shallow_calls} of {hacks.shallow_calls + hacks.full_calls} UNet calls on the shallow engine.")
+        b2, b1, corr, sssi = self._bcv_stats
+        if b1 or corr or sssi:
+            hacks_used = True
+            b_parts = [
+                msg for flag, msg in (
+                    (b1, f"{b2} full-CFG + {b1} cond-only BCV"),
+                    (corr, f"{corr} B=1 correctors"),
+                    (sssi, f"{sssi} SSSI steps"),
+                ) if flag
+            ]
+            logger.info(f"Speed Hacks Layer 2: {', '.join(b_parts)}.")
         if self._diag_entry is not None:
             backend = "pytorch" if (self.fallback and self._calls_trt == 0) else ("mixed" if (self._calls_torch > 0 or self.fallback) else "tensorrt")
             diagnostics.update_pass_diag(
@@ -742,7 +814,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 precision=(self.model.record.precision if self.model is not None else self._diag_entry.get("precision", "")),
                 engine=(self.model.name if self.model is not None else self._diag_entry.get("engine", "")),
             )
-        if not hacks_used:
+        if not hacks_used or hacks is None:
             return
         if hacks.checks:
             logger.debug("Speed Hacks checks (call, age, error): " + ", ".join(f"{i} {a} {e:.4f}" for i, a, e in hacks.checks))
@@ -931,17 +1003,27 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self._touch_anchor(engine_key, b, h, w, ctx_len)
         return self._finish(out_t, b, dtype, orig_spatial)
 
+    def _prep_core_delta(self, dit_plan: dict, feed: dict, b_cur: int, padded_cur: int, *, groups=None):
+        if not self.model.shallow_loaded:
+            return None
+        exp_tok = dit_specs.dit_core_tokens(self.arch.kind, feed)
+        cd = self.dit_speed.prepare_core_delta(dit_plan, groups=groups, dtype=self.model.model_dtype(), expected_tokens=exp_tok)
+        if cd is not None and padded_cur > b_cur:
+            cd = cd.repeat(-(-padded_cur // b_cur), 1, 1)[:padded_cur].contiguous()
+        return cd
+
     def _run_dit_speed(
-        self, x, timesteps, context, y, b: int, h: int, w: int, padded: int, ctx_len: int,
+        self, x, timesteps, context, y, b: int, h: int, w: int, profile: int, padded: int, repeats: int, ctx_len: int,
         edit_kw: dict, refs, extra_conds, cond_or_uncond, skip_blocks: tuple, prompt_ids: tuple,
         record, stream, engine_key, orig_spatial,
     ) -> tuple:
-        if not (self.arch.is_dit and self.dit_speed is not None and not self.dit_speed.idle):
+        if self.bcv_owns or not (self.arch.is_dit and self.dit_speed is not None and not self.dit_speed.idle):
             return None, None, None
+        self.dit_speed.set_has_shallow(self.model.shallow_loaded)
         if self.dit_speed.done and not self.dit_speed.tail_cfg_active():
             self.dit_speed.full_calls += 1
             return None, None, None
-        dit_plan = dit_sigma = batched_cfg = None
+        dit_plan = dit_sigma = batched_cfg = dit_shallow_run = None
         ref_sig = ()
         if refs or (extra_conds and (extra_conds.get("ref_kv") is not None or extra_conds.get("lq_latent") is not None)):
             ec = extra_conds or {}
@@ -964,13 +1046,22 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     return res, None, None
                 dit_plan = None
             elif mode in ("unbatched_cfg_drop", "unbatched_fastercache"):
-                cond_out = self.dit_speed.fresh_cond_for(dit_plan["skey"])
+                cond_out = self.dit_speed.fresh_cond_for(dit_plan["skey"], require_real=True)
                 if cond_out is not None:
-                    res = self._try_dit_out(engine_key, self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype), mode, b, h, w, ctx_len, x.dtype, orig_spatial)
+                    res = self._try_dit_out(
+                        engine_key,
+                        self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype, sigma_slice=dit_sigma, u_now=dit_plan["u"]),
+                        mode, b, h, w, ctx_len, x.dtype, orig_spatial,
+                    )
                     if res is not None:
                         return res, None, None
                     dit_plan = None
-            elif mode in ("batched_cfg_drop", "batched_fastercache"):
+            elif mode == "shallow" and self.model.shallow_loaded:
+                feed_s = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds, skip_blocks=skip_blocks, profile=profile)
+                cd = self._prep_core_delta(dit_plan, feed_s, b, padded)
+                if cd is not None:
+                    dit_shallow_run = (feed_s, cd)
+            elif mode in ("batched_cfg_drop", "batched_fastercache", "batched_shallow_cfg"):
                 run_groups = [(gi, slc, bkey) for gi, (slc, bkey, is_u, _) in enumerate(dit_plan["groups"]) if not is_u]
                 synth_groups = [gi for gi, (_, _, is_u, _) in enumerate(dit_plan["groups"]) if is_u]
                 if run_groups and synth_groups:
@@ -989,25 +1080,65 @@ class Pass(torch_fallback.TorchFallbackMixin):
                         y_sub = None if y is None else take(y if y.shape[0] == b else y.expand(b, *y.shape[1:]))
                         extra_sub = feeds.slice_extra_conds(extra_conds, b, take)
                         feed_sub = self._build_feed(x_sub, t_sub, ctx_sub, y_sub, b_sub, h, w, sub_padded, sub_repeats, extra_sub, skip_blocks=skip_blocks, profile=sub_profile)
-                        batched_cfg = (mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub)
+                        cd_sub = None
+                        if mode == "batched_shallow_cfg":
+                            cd_sub = self._prep_core_delta(
+                                dit_plan, feed_sub, b_sub, sub_padded,
+                                groups=[dit_plan["groups"][gi] for gi, _, _ in run_groups],
+                            )
+                            if cd_sub is None:
+                                mode = dit_plan["cfg_kind"]
+                        batched_cfg = (mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub, cd_sub)
+        if dit_shallow_run is not None and self.dit_speed is not None:
+            feed_s, cd_s = dit_shallow_run
+            out_raw = self._infer_with_room({**feed_s, "core_delta": cd_s}, profile, stream, vol=b * h * w, dit_shallow=True)
+            if out_raw is not None and self.dit_speed is not None:
+                out_s = self._unpack(out_raw[:b], h, w, b)
+                with self._speed_hacks():
+                    res = self._try_dit_out(engine_key, out_s, "shallow", b, h, w, ctx_len, x.dtype, orig_spatial)
+                    if res is not None:
+                        for slc, bkey, _, _ in dit_plan["groups"]:
+                            self.dit_speed.note_shallow_group(bkey, x[slc], out_s[slc])
+                        return res, None, None
+            return None, None, None
         if batched_cfg is not None and self.dit_speed is not None:
-            mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub = batched_cfg
-            out_sub = self._unpack(self._infer_with_room(feed_sub, sub_profile, stream, vol=b_sub * h * w)[:b_sub], h, w, b_sub)
-            self._check_finite(engine_key, out_sub)
+            mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub, cd_sub = batched_cfg
+            is_shallow_sub = mode == "batched_shallow_cfg" and cd_sub is not None
+            cfg_kind = dit_plan.get("cfg_kind", mode) if is_shallow_sub else mode
+            sub_core = [] if (not is_shallow_sub and self.dit_speed.core_max_consec > 0) else None
+            if is_shallow_sub:
+                out_raw = self._infer_with_room({**feed_sub, "core_delta": cd_sub}, sub_profile, stream, vol=b_sub * h * w, dit_shallow=True)
+                if out_raw is None or self.dit_speed is None:
+                    return None, None, None
+                out_sub = self._unpack(out_raw[:b_sub], h, w, b_sub)
+            else:
+                out_sub = self._unpack(self._infer_with_room(feed_sub, sub_profile, stream, vol=b_sub * h * w, capture_core=sub_core)[:b_sub], h, w, b_sub)
+                self._check_finite(engine_key, out_sub)
             with self._speed_hacks():
                 assembled, off, cond_out = [None] * len(dit_plan["groups"]), 0, None
+                cd_full = sub_core[0] if sub_core else None
                 for gi, slc, bkey in run_groups:
                     n_rows = slc.stop - slc.start
                     o_slc = out_sub[off : off + n_rows]
+                    cd_slc = cd_full[off : off + n_rows] if cd_full is not None else None
                     off += n_rows
                     assembled[gi] = o_slc.to(x.dtype)
                     cond_out = o_slc
-                    self.dit_speed.record_full(bkey, x[slc], dit_sigma[slc], o_slc, context[slc], dit_plan["u"], skip_blocks=skip_blocks)
-                if mode == "batched_fastercache" and not self.dit_speed.has_cfg_delta(dit_plan["skey"]):
+                    if is_shallow_sub:
+                        self.dit_speed.note_shallow_group(bkey, x[slc], o_slc)
+                    else:
+                        self.dit_speed.record_full(
+                            bkey, x[slc], dit_sigma[slc], o_slc, context[slc], dit_plan["u"],
+                            skip_blocks=skip_blocks, core_delta=cd_slc,
+                        )
+                if cfg_kind == "batched_fastercache" and not self.dit_speed.has_cfg_delta(dit_plan["skey"]):
                     dit_plan = None
                 else:
                     for gi in synth_groups:
-                        assembled[gi] = self.dit_speed.synthesize_uncond(dit_plan["skey"], mode, cond_out, x.dtype)
+                        slc_u = dit_plan["groups"][gi][0]
+                        assembled[gi] = self.dit_speed.synthesize_uncond(
+                            dit_plan["skey"], cfg_kind, cond_out, x.dtype, sigma_slice=dit_sigma[slc_u], u_now=dit_plan["u"],
+                        )
                     res = self._try_dit_out(engine_key, torch.cat(assembled, dim=0), mode, b, h, w, ctx_len, x.dtype, orig_spatial)
                     if res is not None:
                         return res, None, None
@@ -1015,6 +1146,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
         return None, dit_plan, dit_sigma
 
     def _plan_unet_shallow(self, feed: dict, b: int, cond_or_uncond, prompt_ids: tuple, control):
+        if self.bcv_owns:
+            return None
         if control is not None and self.schedule is not None:
             self.schedule.deep.clear()
             self.schedule.full_calls += 1
@@ -1057,7 +1190,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             self.started.ran_full()
         return hack
 
-    def _record_dit_full(self, dit_plan, x, dit_sigma, out, context, skip_blocks: tuple):
+    def _record_dit_full(self, dit_plan, x, dit_sigma, out, context, skip_blocks: tuple, core_delta=None):
         if dit_plan is None or self.dit_speed is None:
             return
         with self._speed_hacks():
@@ -1068,6 +1201,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 self.dit_speed.record_full(
                     bkey, x[slc], dit_sigma[slc], out[slc], context[slc], dit_plan["u"],
                     same_latent=same_lat, batched=b1to1, wiener_x_ref=w_ref, skip_blocks=skip_blocks,
+                    core_delta=core_delta[slc] if core_delta is not None else None,
                 )
             self.dit_speed.note_counts("full")
 
@@ -1119,7 +1253,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
 
         dit_ctx = context if (self.dit_speed is None or context.shape[0] == b) else context.expand(b, *context.shape[1:])
         early, dit_plan, dit_sigma = self._run_dit_speed(
-            x, timesteps, dit_ctx, y, b, h, w, padded, ctx_len,
+            x, timesteps, dit_ctx, y, b, h, w, profile, padded, repeats, ctx_len,
             edit_kw, refs, extra_conds, cond_or_uncond, skip_blocks, prompt_ids,
             record, stream, engine_key, orig_spatial,
         )
@@ -1130,8 +1264,9 @@ class Pass(torch_fallback.TorchFallbackMixin):
         control = (extra_conds or {}).get("control") if not self.arch.is_dit else None
         feed = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds, skip_blocks=skip_blocks, profile=profile)
         hack = self._plan_unet_shallow(feed, b, cond_or_uncond, prompt_ids, control)
+        capture_core = [] if (dit_plan is not None and self.dit_speed is not None and self.dit_speed.core_max_consec > 0) else None
 
-        out = self._unpack(self._infer_with_room(feed, profile, stream, hack, vol=vol), h, w, b)
+        out = self._unpack(self._infer_with_room(feed, profile, stream, hack, vol=vol, capture_core=capture_core), h, w, b)
         shallow = bool(hack) and hack[2] is not None and self.schedule is not None
         if not shallow:
             self._check_finite(engine_key, out)
@@ -1143,7 +1278,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
                 out = self._unpack(self._infer_with_room(feed, profile, stream, vol=vol), h, w, b)
                 self._check_finite(engine_key, out)
-        self._record_dit_full(dit_plan, x, dit_sigma, out, dit_ctx, skip_blocks)
+        self._record_dit_full(dit_plan, x, dit_sigma, out, dit_ctx, skip_blocks, core_delta=capture_core[0] if capture_core else None)
         self._touch_anchor(engine_key, b, h, w, ctx_len)
         self._note_trt_call()
         return self._finish(out, b, x.dtype, orig_spatial)
@@ -1163,9 +1298,9 @@ class Pass(torch_fallback.TorchFallbackMixin):
             self._infotext_noted = True
             diagnostics.write_infotext_pass(mode=diagnostics.SPEED_HACKS if self._sched is not None else diagnostics.AUTOMATIC, precision=prec)
 
-    def _infer_with_room(self, feed, profile, stream, hack=None, vol: int = 0):
+    def _infer_with_room(self, feed, profile, stream, hack=None, vol: int = 0, *, capture_core: list = None, dit_shallow: bool = False):
         try:
-            return self._infer(feed, profile, stream, hack)
+            return self._infer(feed, profile, stream, hack, capture_core=capture_core, dit_shallow=dit_shallow)
         except torch.cuda.OutOfMemoryError as e:
             common.clear_traceback(e)
             dev = self.model.load_device
@@ -1184,7 +1319,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 freed = trt_model.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models, *active_other), soft=True)
                 if unloaded_torch or freed or common.free(dev) > before_free:
                     try:
-                        return self._infer(feed, profile, stream, hack, retry=False)
+                        return self._infer(feed, profile, stream, hack, retry=False, capture_core=capture_core, dit_shallow=dit_shallow)
                     except torch.cuda.OutOfMemoryError as e1:
                         common.clear_traceback(e1)
                         self.model.engine.release_activations()
@@ -1194,17 +1329,27 @@ class Pass(torch_fallback.TorchFallbackMixin):
             if evicted and self._anchor is not None and (self._eval_id - self._last_anchor_eval) <= 2:
                 self._note_evictions(evicted, self.model.record, vol)
             try:
-                return self._infer(feed, profile, stream, hack, retry=True)
+                return self._infer(feed, profile, stream, hack, retry=True, capture_core=capture_core, dit_shallow=dit_shallow)
             except torch.cuda.OutOfMemoryError as e:
                 common.clear_traceback(e)
+                if dit_shallow:
+                    if self.model is not None and self.model.shallow_loaded:
+                        _drop_shallow_for_vram(self.model, self)
+                    self.drop_speed_hacks("Speed Hacks ran out of VRAM")
+                    return None
                 if hack and hack[2] is not None and self.schedule is not None and self.started is not None:
                     self.started.ran_full()
                 if hack:
                     hack.clear()
                 self.fall_back("The engine ran out of VRAM")
 
-    def _infer(self, feed, profile, stream, hack=None, retry: bool = False):
+    def _infer(self, feed, profile, stream, hack=None, retry: bool = False, *, capture_core: list = None, dit_shallow: bool = False):
         from ..engine import runner as engine_mod
+
+        if dit_shallow:
+            with self._speed_hacks(rethrow_oom=True):
+                return self.model.shallow.infer(feed, profile, stream)["latent"]
+            return None
 
         slot, key, deep, origin, stale, kind, entry, cond_or_uncond, b = hack or (None,) * 9
         engine_mod.LOGGER.clear()
@@ -1229,6 +1374,9 @@ class Pass(torch_fallback.TorchFallbackMixin):
             failures = gpu.failures()
             outputs = self.model.engine.infer(feed, profile, stream)
             out = outputs["latent"]
+            if capture_core is not None and "core_delta" in outputs:
+                capture_core.clear()
+                capture_core.append(outputs["core_delta"])
             if slot is not None and "deep" in outputs and self.schedule is not None:
                 with self._speed_hacks():
                     self.schedule.keep(slot, key, outputs["deep"], feeds.deep_prompt(self.arch, feed))

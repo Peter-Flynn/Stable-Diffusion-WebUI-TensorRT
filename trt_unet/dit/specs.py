@@ -37,6 +37,7 @@ class DitSpec:
     edit_mode: str = ""  # "", "flat_tokens", "prefix_gather", "ref_kv"
     allow_replicate_conv: bool = False
     max_tokens: int = 0
+    bcv_corrector: bool = False
     detect: Callable = None
     input_names: Callable = None
     engine_extra_shapes: Callable = None
@@ -373,7 +374,7 @@ def _make_detect_flux(ps: int, default_ctx: int, *, check_flux1: bool = False, i
 
 
 def _make_flux_trace_forward(with_txt: bool):
-    def _fwd(module, *inputs, attn_fn=None):
+    def _fwd(module, *inputs, attn_fn=None, core_mode=None, core_delta=None):
         idx = 3
         x, timesteps, context = inputs[0], inputs[1], inputs[2]
         y = guidance = None
@@ -382,7 +383,9 @@ def _make_flux_trace_forward(with_txt: bool):
         if getattr(module, "guidance_embed", False):
             guidance, idx = inputs[idx], idx + 1
         return dit.flux_traceable_forward(
-            module, x, timesteps, context, y=y, guidance=guidance, rope_img=inputs[idx], rope_txt=inputs[idx + 1] if with_txt else None, attn_fn=attn_fn,
+            module, x, timesteps, context, y=y, guidance=guidance,
+            rope_img=inputs[idx], rope_txt=inputs[idx + 1] if with_txt else None,
+            attn_fn=attn_fn, core_mode=core_mode, core_delta=core_delta,
         )
 
     return _fwd
@@ -782,7 +785,7 @@ SPECS = {
             latent_ndim=5,
             patch_spatial=2,
             allow_context_repeat=True,
-            opt_batch_mult=2,
+            bcv_corrector=True,
             preset_name="Anima",
             preset_tokens=(1, 512, 1024),
             quant_prefixes=("blocks.",),
@@ -1031,3 +1034,65 @@ def edit_dims(spec, h: int, w: int, refs=()) -> dict:
 
 def out_channels(module, arch) -> int:
     return arch.out_channels or arch.in_channels
+
+
+def supports_core_split(kind: str, module) -> bool:
+    if module is None or kind == "pid":
+        return False
+    if kind in ("anima", "krea2"):
+        blocks = getattr(module, "blocks", None)
+        return bool(blocks) and dit.core_bounds(len(blocks)) is not None
+    if kind == "moss_image":
+        layers = getattr(module, "layers", None)
+        return bool(layers) and dit.core_bounds(len(layers)) is not None
+    if kind == "lumina2":
+        layers = getattr(module, "layers", None)
+        return bool(layers) and dit.core_bounds(len(layers), k1=1) is not None
+    if kind in ("qwen", "qwen21"):
+        blocks = getattr(module, "transformer_blocks", None)
+        return bool(blocks) and dit.core_bounds(len(blocks)) is not None
+    if kind in ("flux", "flux2", "chroma"):
+        d = getattr(module, "double_blocks", None)
+        s = getattr(module, "single_blocks", None)
+        if not (d and s):
+            return False
+        if kind == "chroma":
+            skip_d = set(getattr(module, "skip_mmdit", ()) or ())
+            skip_s = set(getattr(module, "skip_dit", ()) or ())
+            nd = sum(1 for i in range(len(d)) if i not in skip_d)
+            ns = sum(1 for i in range(len(s)) if i not in skip_s)
+        else:
+            nd, ns = len(d), len(s)
+        return nd >= 2 and ns >= 4 and (nd + ns) >= 12
+    return False
+
+
+def _core_tokens(kind: str, shapes: dict) -> int:
+    s = shapes["sample"]
+    if kind == "anima":
+        return int(s[1])
+    if kind == "moss_image":
+        return int(s[2]) * int(s[3]) + int(shapes["encoder_hidden_states"][1])
+    if kind in ("flux", "flux2", "qwen", "krea2"):
+        return int(shapes["encoder_hidden_states"][1]) + int(s[1])
+    if kind == "chroma":
+        r = shapes["rope_img"]
+        return int(shapes["encoder_hidden_states"][1]) + int(r[1]) * int(r[2])
+    if kind == "lumina2":
+        return int(shapes["rope_cap"][1]) + int(shapes["rope_img"][1])
+    if kind == "qwen21":
+        return int(shapes["rope_txt"][1]) + int(s[2]) * int(s[3])
+    return 0
+
+
+def dit_shallow_shapes(kind: str, unet_shapes: dict, hidden_dim: int) -> dict:
+    s = unet_shapes["sample"]
+    lens = [_core_tokens(kind, {k: v[i] for k, v in unet_shapes.items()}) for i in range(3)]
+    if not all(lens):
+        raise ValueError(f"Unsupported split-depth DiT kind {kind!r}")
+    return {**unet_shapes, "core_delta": [[s[i][0], lens[i], int(hidden_dim)] for i in range(3)]}
+
+
+def dit_core_tokens(kind: str, feed: dict) -> int:
+    return _core_tokens(kind, {k: v.shape for k, v in feed.items()})
+

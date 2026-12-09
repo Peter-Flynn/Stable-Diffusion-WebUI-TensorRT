@@ -23,7 +23,7 @@ import torch.nn.functional as F
 from . import quant
 from .. import common, compat, store
 from ..engine import staging
-from ..speed import fresh, unet as speed
+from ..speed import dit_math, fresh, unet as speed
 from ..arch import Arch, unet_config
 from ..common import duration, gib, logger
 
@@ -398,27 +398,97 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
     trace_dev = _dit_trace_device(device)
     model = _randomize(compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype, shared=True), trace_dev)
     onnx_path = os.path.join(folder, "unet.onnx")
+    shallow_path = os.path.join(folder, "shallow.onnx")
     names, inputs, axes = spec.trace_inputs(arch, model, act_dtype, trace_dev)
-    full_fn = lambda m, *args: spec.trace_forward(m, *args, attn_fn=_optimized_attention)
+    want_shallow = dit_specs.supports_core_split(arch.kind, model)
+    dit_core_info = cd_sample = shallow_model = None
+    axes_full = dict(axes)
 
     logger.info(f"Exporting the {arch.name} DiT to ONNX ({quant.LABELS.get(precision, precision)}).")
     with _traceable_attention(), fast_weightless_export(), quiet_warnings():
-        try:
-            model.forward = types.MethodType(full_fn, model)
-            onnx_model = _export_onnx_mem(model, inputs, input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
-        finally:
-            with contextlib.suppress(AttributeError):
-                del model.forward
+        if want_shallow:
+            try:
+                _, cd_sample = spec.trace_forward(model, *inputs, attn_fn=_optimized_attention, core_mode="full")
+                if cd_sample is None:
+                    want_shallow = False
+                else:
+                    dit_core_info = {"hidden_dim": int(cd_sample.shape[-1])}
+                    axes_full["core_delta"] = {0: "batch", 1: "core_tokens"}
+            except Exception as e:
+                logger.warning(f"Couldn't probe {arch.name} for Split-Depth Speed Hacks, building without shallow engine: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                want_shallow, cd_sample, dit_core_info = False, None, None
+        while True:
+            try:
+                kw = {"core_mode": "full"} if want_shallow else {}
+                full_fn = lambda m, *args, _kw=kw: spec.trace_forward(m, *args, attn_fn=_optimized_attention, **_kw)
+                model.forward = types.MethodType(full_fn, model)
+                onnx_model = _export_onnx_mem(
+                    model, inputs, input_names=names,
+                    output_names=["latent", "core_delta"] if want_shallow else ["latent"],
+                    dynamic_axes=axes_full if want_shallow else axes, **ONNX_KWARGS,
+                )
+                break
+            except Exception as e:
+                if want_shallow:
+                    logger.warning(f"Couldn't export {arch.name} for Split-Depth Speed Hacks, building without shallow engine: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                    want_shallow, cd_sample, dit_core_info = False, None, None
+                    axes_full.pop("core_delta", None)
+                else:
+                    raise
+            finally:
+                with contextlib.suppress(AttributeError):
+                    del model.forward
+        if want_shallow and cd_sample is not None:
+            try:
+                shallow_fn = lambda m, *args: spec.trace_forward(m, *args[:-1], attn_fn=_optimized_attention, core_mode="shallow", core_delta=args[-1])
+                model.forward = types.MethodType(shallow_fn, model)
+                shallow_model = _export_onnx_mem(
+                    model, (*inputs, cd_sample), input_names=names + ["core_delta"],
+                    output_names=["latent"], dynamic_axes=axes_full, **ONNX_KWARGS,
+                )
+            except Exception as e:
+                logger.warning(f"Couldn't export {arch.name}'s Split-Depth shallow graph, building without shallow engine: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                want_shallow, dit_core_info, shallow_model = False, None, None
+                del onnx_model.graph.output[1:]
+            finally:
+                with contextlib.suppress(AttributeError):
+                    del model.forward
 
     exported = _finish_export(model)
-    del model, inputs
+    del model, inputs, cd_sample
     _release_export_memory()
+    loaded = _loaded_shapes(patcher)
+
+    shallow_shapes = None
+    wb_shallow = []
+    if want_shallow and shallow_model is not None:
+        try:
+            # Prepare shallow BEFORE unet so a shallow failure still strips the unused "core_delta" output from unet.onnx.
+            shallow_shapes = _weightless_graph(
+                shallow_path, names + ["core_delta"], (exported, loaded),
+                quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_shallow,
+                arch=arch, model=shallow_model, fuse_linears=True,
+            )
+        except Exception as e:
+            logger.warning(f"Couldn't prepare {arch.name}'s Split-Depth shallow graph, building without shallow engine: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+            shallow_shapes, dit_core_info = None, None
+            del onnx_model.graph.output[1:]
+    del shallow_model
 
     wb_full = []
     full_shapes = _weightless_graph(
-        onnx_path, names, (exported, _loaded_shapes(patcher)), quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_full, arch=arch, model=onnx_model, fuse_linears=True,
+        onnx_path, names, (exported, loaded), quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_full, arch=arch, model=onnx_model, fuse_linears=True,
     )
-    return {"unet": full_shapes, "shallow": None, "deep": None, "weight_bytes": wb_full[0], "precision": precision}
+    del onnx_model
+    return {
+        "unet": full_shapes,
+        "shallow": shallow_shapes,
+        "deep": None,
+        "dit_core": dit_core_info,
+        "weight_bytes": wb_full[0],
+        "shallow_weight_bytes": wb_shallow[0] if wb_shallow else 0,
+        "precision": precision,
+    }
 
 
 @common.inference_mode
@@ -985,8 +1055,10 @@ def build(
     groups = [] if vae_only else (([todo] if todo else []) if merged else [[item] for item in todo])
     total = len(groups) + (1 if vae_part else 0)
     vae_record = vae_error = None
+    from ..dit import specs as dit_specs
+
     module = getattr(getattr(patcher, "model", None), "diffusion_model", None)
-    expect_shallow = not arch.is_dit
+    expect_shallow = (not arch.is_dit) or (module is not None and dit_specs.supports_core_split(arch.kind, module))
     try:
         graphs = shapes = None
         if groups:
@@ -1035,8 +1107,14 @@ def build(
                 hacks = shallow_plan = hack_error = None
                 if expect_shallow:
                     if graphs["shallow"] is not None:
-                        shallow_profiles = [{**speed.shallow_shapes(s, graphs["deep"]), **fresh.input_shapes(s, graphs["deep"]["latent_channels"])} for s in unet_shapes]
                         shallow_opt = min(int(optimization_level), 1) if optimization_level is not None else 1
+                        if arch.is_dit:
+                            shallow_profiles = [
+                                dit_specs.dit_shallow_shapes(arch.kind, s, graphs["dit_core"]["hidden_dim"])
+                                for s in unet_shapes
+                            ]
+                        else:
+                            shallow_profiles = [{**speed.shallow_shapes(s, graphs["deep"]), **fresh.input_shapes(s, graphs["deep"]["latent_channels"])} for s in unet_shapes]
                         shallow_job = {
                             **job,
                             "onnx": os.path.join(folder, "shallow.onnx"),
@@ -1045,7 +1123,7 @@ def build(
                             "profiles": shallow_profiles,
                             "optimization_level": shallow_opt,
                             "distributive": False,
-                            "exact_fp32": True,
+                            **({} if arch.is_dit else {"exact_fp32": True}),
                         }
                         logger.info(f"Building the {what}'s Speed Hacks part.")
                         shallow = _build_plan(shallow_job, folder, shallow_step)
@@ -1055,13 +1133,13 @@ def build(
                             break
                         if shallow["ok"]:
                             shallow_plan = shallow_job["plan"]
+                            fallback_wb = sum(math.prod(graphs["shallow"][w]) * 2 for w in shallow_job["weights"])
                             hacks = {
-                                "deep": graphs["deep"],
                                 "shapes": shallow_job["profiles"],
                                 "weights": shallow_job["weights"],
-                                "weight_bytes": sum(math.prod(graphs["shallow"][w]) * 2 for w in shallow_job["weights"]),
+                                "weight_bytes": int(graphs.get("shallow_weight_bytes") or fallback_wb) if arch.is_dit else fallback_wb,
                                 "stripped": shallow["stripped"],
-                                "fresh": fresh.SIGNATURE,
+                                **({"dit_core": dit_math.DIT_CORE_SIGNATURE, "core": graphs["dit_core"]} if arch.is_dit else {"deep": graphs["deep"], "fresh": fresh.SIGNATURE}),
                             }
                         else:
                             hack_error = str(shallow.get("error"))

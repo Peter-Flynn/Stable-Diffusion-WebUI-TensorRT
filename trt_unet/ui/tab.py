@@ -43,11 +43,12 @@ Swapped-out engines are kept in RAM (with their weights) when there's room to sp
 
 **The VAE**'s encoder and decoder get engines too (for SD 1.x / SD 2.x / SDXL / Mugen, 16-ch Flux / Chroma / Lumina2 / Z-Image, Flux.2 / MOSS-Image, and single-frame Wan / Qwen2D / Qwen2.1 VAEs for Anima, Qwen-Image, and Krea 2), built alongside the UNet/DiT's for the sizes its profiles cover. Whole images run in the precision the WebUI uses for the VAE (BF16, or FP16/FP32 on GPUs without it). Large decodes (ex. Hires. fix) are split into exact strips to save VRAM, with identical results – scaled down between normalizations in FP16 so nothing overflows. Each decode and encode takes the first of these with room: whole, in strips, then either with the model engine unloaded – otherwise, it runs on PyTorch.
 
-**Speed Hacks** accelerate denoising steps with adaptive closed-loop error control:
-- On **UNets** (SD 1.x / SD 2.x / SDXL / Mugen), they implement [DeepCache](https://github.com/horseee/DeepCache) – about half of the steps run on a small engine of the outermost blocks using cached deep features, with fresh noise separated out for ancestral/SDE samplers.
-- On **DiTs** (Flux.1, Flux.2, Chroma, Lumina2 / Z-Image, Anima, MOSS-Image, Qwen-Image, Krea 2), they combine quality-tiered trajectory forecasting (self-selecting between VDE and FreqCa in clean-image $\\hat{x}_0$-space with Wiener/guidance-aware error checks) and late/mid-pass CFG acceleration, with zero extra engine or VRAM overhead while keeping ancestral/SDE samplers fresh-noise safe.
+**Speed Hacks** accelerate denoising without changing your step count, across a **quality** scale from `0.0` to `1.2`:
+- On **UNets** (SD 1.x / SD 2.x / SDXL / Mugen), quality `≤ 1.0` uses [DeepCache](https://github.com/horseee/DeepCache) with a shallow outer-block engine (keeping ancestral/SDE fresh noise exact) and Stein-pure spectral detail restoration (`SSSI-Stein`) below `1.0`.
+- On **DiTs** (Flux.1, Flux.2, Chroma, Lumina2 / Z-Image, Anima, MOSS-Image, Qwen-Image, Krea 2), quality `< 1.0` uses a Split-Depth shallow engine (reusing deep core-block residuals while recomputing early and late blocks, plus trajectory/CFG shortcuts at low quality) paired with `SSSI-Stein`; quality `1.0` switches to bidirectional CFG control-variate smoothing (`BCV-RTS`).
+- Above `1.0` (up to `1.2`), both UNets and DiTs use `BCV-RTS` + `SSSI-Stein` (with targeted 2nd-order correctors where beneficial) to push visual detail beyond `Automatic` while still running faster than `Automatic`.
 
-The first 15%, and last 5% of steps are always computed in full, as they determine composition, and fine detail. In between, **quality** sets how long a full step may wait while the measured error stays within tolerance. All three are adjustable in **Settings → Stable Diffusion → TensorRT**, and in the X/Y/Z plot script.
+`1.0` targets visual identity with `Automatic`, `0.8` is the default speed/quality balance, and `0.0` is the maximum-speed floor. The first 15% and last 5% of steps default to running in full (adjustable down to 0%). All three controls are in **Settings → Stable Diffusion → TensorRT**, and in the X/Y/Z plot script.
 """
 
 
@@ -273,7 +274,7 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
         lines.append(f"**Engines:** {api.plural(held, 'profile')}, last built {created}; the one in use takes about {common.gib(records[0].weight_bytes)} of VRAM.")
     setting = getattr(shared.opts, "sd_unet", "Automatic")
     if setting in ("Automatic", "Speed Hacks"):
-        extra = " `Speed Hacks` runs them faster, a little less precisely." if setting == "Automatic" else ""
+        extra = " `Speed Hacks` runs them faster." if setting == "Automatic" else ""
         suffix = ", with Speed Hacks" if setting == "Speed Hacks" else ""
         lines.append(f"`SD Unet` is `{setting}`, so every {arch.name} checkpoint runs on them{suffix}.{extra}")
     else:
@@ -693,8 +694,8 @@ def on_ui_settings():
          "where composition and colors settle; more keeps images closer to running without Speed Hacks, less runs faster"),
         (runtime.FULL_END, round(speed.TAIL * 100), "Speed Hacks: share of steps at the end that run in full (%)", pct,
          "where fine detail settles; the last step always runs in full"),
-        (runtime.QUALITY, speed.QUALITY, "Speed Hacks: quality", {"minimum": 0, "maximum": 1, "step": 0.01},
-         f"higher stays closer to full denoising (1.0 targets visual parity with Automatic via conservative closed-loop skipping); {speed.QUALITY:g} is the default balance; lower skips more work (longer gaps between full UNet steps, looser error tolerance and more CFG shortcuts on DiTs) for extra speed, down to maximum skipping between the start and end shares at 0"),
+        (runtime.QUALITY, speed.QUALITY, "Speed Hacks: quality", {"minimum": 0, "maximum": speed.QUALITY_MAX, "step": 0.01},
+         f"1.2 maximizes visual quality while staying faster than Automatic; 1.0 targets visual identity with Automatic; {speed.QUALITY:g} is the default balance; lower values skip progressively more work down to maximum speed at 0.0"),
     ):
         shared.opts.add_option(
             key, shared.OptionInfo(default, title, gr.Slider, params, section=section, category_id="sd", infotext=runtime.INFOTEXT[key]).info(info),

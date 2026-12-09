@@ -59,7 +59,7 @@ class TestVAE(unittest.TestCase):
         g1d = wan_vae.extract_weight(torch.full((4, 1, 1, 1), 0.5), "decoder.norm_out.gamma")
         self.assertEqual(g1d.shape, (4, 1, 1))
 
-        # Round 3 fix: Wan22VAE without fsm.dim falls back cleanly to sub.dim
+        # Wan22VAE without fsm.dim falls back cleanly to sub.dim
         class Wan22VAE(nn.Module):
             pass
 
@@ -114,7 +114,7 @@ class TestVAE(unittest.TestCase):
         self.assertEqual(strips.pinned_bytes(), 0)
 
     def test_vae_run_nan_input_guard_and_lifecycle(self):
-        rec_fp16 = vae.Record("/tmp/v", {"version": 2, "gpu": "sm89", "trt": "11.5", "dtype": "float16", "config": {}})
+        rec_fp16 = vae.Record("/tmp/v", {"version": vae.ENGINE_VERSION, "gpu": "sm89", "trt": "11.5", "dtype": "float16", "config": {}})
         # NaN in caller input must return False (PyTorch fallback), NOT raise _WholeOverflow
         nan_src = torch.tensor([1.0, float("nan")])
         with mock.patch.object(vae_run, "notify"):

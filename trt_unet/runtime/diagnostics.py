@@ -44,13 +44,17 @@ def setting() -> str:
 def speed_settings() -> tuple:
     from modules import shared
 
-    def fraction(key, default, scale=1.0):
+    def fraction(key, default, scale=1.0, hi=1.0):
         try:
-            return min(max(float(getattr(shared.opts, key)) / scale, 0.0), 1.0)
+            return min(max(float(getattr(shared.opts, key)) / scale, 0.0), hi)
         except Exception:
             return default
 
-    return fraction(FULL_START, speed.WARMUP, 100), fraction(FULL_END, speed.TAIL, 100), fraction(QUALITY, speed.QUALITY)
+    return (
+        fraction(FULL_START, speed.WARMUP, 100),
+        fraction(FULL_END, speed.TAIL, 100),
+        fraction(QUALITY, speed.QUALITY, hi=speed.QUALITY_MAX),
+    )
 
 
 class SpeedHacksOption(sd_unet.SdUnetOption):
