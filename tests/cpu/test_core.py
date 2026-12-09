@@ -35,8 +35,6 @@ class _Obj:
 
 class TestCore(unittest.TestCase):
     def test_zero_bc_engine_versions(self):
-        self.assertEqual(store.ENGINE_VERSION, 6)
-        self.assertEqual(vae.ENGINE_VERSION, 2)
         sdxl = _sdxl_arch()
         p = profiles.Profile((512, 1024, 1536), (512, 1024, 1536), (1, 1, 1), (75, 150, 300))
         shapes = p.engine_shapes(sdxl)
@@ -49,13 +47,13 @@ class TestCore(unittest.TestCase):
             rec_ok = store.Record("/tmp/a.plan", base_meta)
             self.assertTrue(rec_ok.loadable)
             self.assertFalse(rec_ok.outdated)
-            for bad_ver in (None, 5, 7, "6"):
+            for bad_ver in (None, store.ENGINE_VERSION - 1, store.ENGINE_VERSION + 1, str(store.ENGINE_VERSION)):
                 rec_bad = store.Record("/tmp/a.plan", {**base_meta, "graph": bad_ver})
                 self.assertFalse(rec_bad.loadable)
                 self.assertTrue(rec_bad.outdated)
 
-            v_ok = vae.Record("/tmp/v", {"version": 2, "gpu": "sm89", "trt": "11.5", "dtype": "bfloat16", "config": {}})
-            v_old = vae.Record("/tmp/v", {"version": 1, "gpu": "sm89", "trt": "11.5", "dtype": "bfloat16", "config": {}})
+            v_ok = vae.Record("/tmp/v", {"version": vae.ENGINE_VERSION, "gpu": "sm89", "trt": "11.5", "dtype": "bfloat16", "config": {}})
+            v_old = vae.Record("/tmp/v", {"version": vae.ENGINE_VERSION - 1, "gpu": "sm89", "trt": "11.5", "dtype": "bfloat16", "config": {}})
             self.assertTrue(v_ok.loadable)
             self.assertFalse(v_old.loadable)
 
@@ -65,7 +63,7 @@ class TestCore(unittest.TestCase):
         p2 = profiles.Profile((512, 1024, 2048), (512, 1024, 2048), (1, 1, 2), (75, 150, 300))
         s1, s2 = p1.engine_shapes(sdxl), p2.engine_shapes(sdxl)
 
-        # Reject <= 0 dimensions (Round 3 guard)
+        # Reject <= 0 dimensions
         self.assertIsNone(profiles.fit(s1, 0, 128, 128, 77))
         self.assertIsNone(profiles.fit(s1, 1, 0, 128, 77))
         self.assertIsNone(profiles.fit(s1, 1, 128, -1, 77))

@@ -7,6 +7,9 @@
 #   feeds.py           — FeedBuilder, ControlNet zero-slab/injection, MOSS ref_kv cache, DiT padding
 #   sampling.py        — Pass orchestration, activation sizing, preflight resolution, side-call fallback
 import contextlib
+import functools
+import importlib
+import inspect
 import sys
 
 import torch
@@ -15,6 +18,7 @@ from . import diagnostics, guards, sampling, torch_fallback, trt_model
 from .. import common, compat
 from ..dit import specs as dit_specs
 from ..engine import refits, staging
+from ..speed import bcv
 from ..vae import strips, run as vae_run
 from ..common import logger, notify
 from .diagnostics import (  # noqa: F401 — public re-exports for ui/ & scripts/tensorrt_extension.py
@@ -45,11 +49,16 @@ _hook_failures = set()  # install_hooks runs every generation: log each failure 
 _prompts = []
 _prompt_seen = {}  # id(cond) -> (cond, rep id), cleared at pass end, capped at 128
 _prompt_reps = []  # [(rep id, cond), ...], capped at 32
+_bcv = bcv.BcvController()
 
 
 def end_pass():
     global _pass
     p, _pass = _pass, None
+    if p is not None and _bcv.expected_model is p.patcher.model:
+        p.bcv_owns = False
+        p.note_bcv_stats(_bcv.b2_calls, _bcv.b1_calls, _bcv.corr_calls, _bcv.sssi_calls)
+    _bcv.reset()
     _prompts.clear()
     _prompt_seen.clear()
     _prompt_reps.clear()
@@ -59,6 +68,7 @@ def end_pass():
 
 def release_all(clear_ram_cache: bool = True):
     end_pass()
+    bcv._sssi_rings.cache_clear()
     trt_model.release_models(clear_ram_cache=clear_ram_cache)
 
 
@@ -129,6 +139,9 @@ def _begin(records, hacks, patcher, x, prepare):
 
 
 def _begin_step(p: Pass, index: int, total, steps, step, x, sigma, cond_scale=None):
+    if p.bcv_owns:
+        _prompts.clear()
+        return
     try:
         if p.schedule is not None:
             p.schedule.begin(index, total, steps, step, sigma)
@@ -267,6 +280,8 @@ def _wrap_denoiser(original):
                     cond_scale = hr_cfg
                 if getattr(self, "_refiner_pass", False) and proc is not None and (ref_cfg := getattr(proc, "refiner_cfg", None)):
                     cond_scale = ref_cfg
+                if (ref_scale := getattr(self, "_refiner_cfg_scale", None)) is not None:
+                    cond_scale = ref_scale
                 current_state = (int(self.step), self.total_steps, state.sampling_steps, state.sampling_step, x, sigma, cond_scale)
                 if p is not None and p.fallback is None and state.sampling_steps:
                     step_now = int(state.sampling_step)
@@ -290,7 +305,7 @@ def _wrap_denoiser(original):
         finally:
             _denoiser_state = prev_state
         active = _pass
-        if active is not None and active.schedule is not None and active.tracker is not None and active.tracker.current is not None:
+        if active is not None and not active.bcv_owns and active.schedule is not None and active.tracker is not None and active.tracker.current is not None:
             try:
                 tiled = active.tracker.current.x is None
                 checked = active.tracker.finish(denoised, x, sigma, eps=bool(getattr(self, "classic_ddim_eps_estimation", False)))
@@ -401,7 +416,7 @@ def _note_prompts(schedules_of, step):
     if _pass is None or _pass.fallback is not None:
         return
     sched = _pass._sched
-    if sched is None or not sched.active:
+    if sched is None or (not sched.active and not _pass.bcv_owns):
         return
     try:
         _prompts.append(tuple(_cond_key(s, step) for s in schedules_of()))
@@ -431,8 +446,11 @@ def _wrap_reconstruct_multicond_batch(original):
 
 def _wrap_calc_cond_uncond_batch(original, *, allow_slg: bool = False):
     # Forge Neo reverses [COND, UNCOND] when 2*B splits by memory_required, starving unbatched CFG shortcuts.
-    # Only reorder when Forge Neo would split into two calls anyway.
+    # Only reorder when Forge Neo would split into two calls anyway. Layer 2 BCV/SSSI relies on _bcv._in_call
+    # (not allow_slg) so Forge Neo works regardless of whether tensorrt_extension.py or slg.py loads first.
     def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options):
+        if _bcv.mode in ("anchor", "cond_only", "corrector"):
+            return _bcv.handle_calc_cond(original, model, cond, uncond, x_in, timestep, model_options, list_return=False)
         p = _pass
         split_cond_first = False
         opts = model_options or {}
@@ -471,13 +489,100 @@ def _wrap_calc_cond_uncond_batch(original, *, allow_slg: bool = False):
                 except TypeError:
                     req = model.memory_required(in_shape)
                 split_cond_first = req >= common.mm().get_free_memory(x_in.device)
-        if split_cond_first:
-            out_cond, _ = original(model, cond, None, x_in, timestep, model_options)
-            _, out_uncond = original(model, [], uncond, x_in, timestep, model_options)
-            return out_cond, out_uncond
-        return original(model, cond, uncond, x_in, timestep, model_options)
+        capture_sssi = (
+            _bcv.mode == "passive_sssi"
+            and not _bcv._in_call
+            and not _bcv.aborted
+            and bool(cond)
+            and (_bcv.expected_model is None or model is _bcv.expected_model)
+        )
+        if capture_sssi:
+            _bcv._in_call = True
+        try:
+            if split_cond_first:
+                out_cond, _ = original(model, cond, None, x_in, timestep, model_options)
+                _, out_uncond = original(model, [], uncond, x_in, timestep, model_options)
+                res = (out_cond, out_uncond)
+            else:
+                res = original(model, cond, uncond, x_in, timestep, model_options)
+        finally:
+            if capture_sssi:
+                _bcv._in_call = False
+        if capture_sssi:
+            oc = res[0]
+            _bcv.last_dc = oc.float().detach() if isinstance(oc, torch.Tensor) else None
+        return res
 
     return calc_cond_uncond_batch
+
+
+def _wrap_reforge_calc_cond_batch(original):
+    def calc_cond_batch(model, conds, x_in, timestep, model_options):
+        if _bcv.mode != "off" and isinstance(conds, (list, tuple)) and len(conds) == 2:
+            return _bcv.handle_calc_cond(original, model, conds[0], conds[1], x_in, timestep, model_options, list_return=True)
+        return original(model, conds, x_in, timestep, model_options)
+
+    return calc_cond_batch
+
+
+def _wrap_k_sampler(kind: str):
+    def wrap(original):
+        sig = inspect.signature(original)
+
+        @functools.wraps(original)
+        def wrapped(*args, **kwargs):
+            p = _pass
+            if (
+                p is None
+                or p.fallback is not None
+                or p._torch_mode
+                or p._sched is None
+                or setting() != SPEED_HACKS
+                or _bcv.mode != "off"
+            ):
+                return original(*args, **kwargs)
+            try:
+                bound = sig.bind(*args, **kwargs)
+                bound.apply_defaults()
+                ba = bound.arguments
+                model, x, sigmas = ba["model"], ba["x"], ba["sigmas"]
+            except Exception:
+                return original(*args, **kwargs)
+            inner = getattr(model, "inner_model", None)
+            target_m = getattr(inner, "inner_model", None)
+            target_unet = getattr(getattr(target_m, "forge_objects", None), "unet", None)
+            if target_m is not None and target_m not in (p.patcher, p.patcher.model, p.module) and target_unet is not p.patcher:
+                return original(*args, **kwargs)
+            sched = p._sched
+            pred = compat.model_sampling(p.patcher.model)
+            is_flow = bcv.is_flow_predictor(pred)
+            allow_corr = bool(p._dit_spec.bcv_corrector) if p._dit_spec is not None else False
+            return _bcv.run_sampler(
+                kind, original, model, x, sigmas,
+                pass_obj=p,
+                is_dit=p.arch.is_dit,
+                is_flow=is_flow,
+                warmup=sched.warmup,
+                tail=sched.tail,
+                quality=sched.quality,
+                allow_corrector=allow_corr,
+                get_prompt_sig=lambda: (tuple(_prompts), p._sched_lora_strengths),
+                is_pass_live=lambda: _pass is p and p.fallback is None and not p._torch_mode,
+                extra_args=ba.get("extra_args"),
+                callback=ba.get("callback"),
+                disable=ba.get("disable"),
+                eta=float(ba.get("eta", 1.0) if ba.get("eta") is not None else 1.0),
+                s_noise=float(ba.get("s_noise", 1.0) if ba.get("s_noise") is not None else 1.0),
+                s_churn=float(ba.get("s_churn", 0.0) if ba.get("s_churn") is not None else 0.0),
+                rf_noise_scale=float(getattr(pred, "noise_scale", 1.0) or 1.0),
+                noise_sampler=ba.get("noise_sampler"),
+                orig_args=args,
+                orig_kwargs=kwargs,
+            )
+
+        return wrapped
+
+    return wrap
 
 
 def _hook(owner, name, wrap, *, rebind: bool = False):
@@ -549,6 +654,29 @@ def install_hooks():
                 logger.debug("Applied record_stream workaround for reForge's --async-offload cast_bias_weight.")
         except Exception as e:
             logger.debug(f"Couldn't check reForge's cast_bias_weight for --async-offload workaround: {e}")
+        # Hook comfy.samplers on modern reForge; only probe legacy ldm_patched.modules.samplers when comfy is absent.
+        for mod_name in ("comfy.samplers", "ldm_patched.modules.samplers"):
+            try:
+                cmod = importlib.import_module(mod_name)
+            except Exception:
+                continue
+            if callable(getattr(cmod, "calc_cond_batch", None)):
+                _hook(cmod, "calc_cond_batch", _wrap_reforge_calc_cond_batch, rebind=True)
+                break
+    k_mods = ["k_diffusion.sampling", "k_diff.k_diffusion.sampling"]
+    try:
+        importlib.import_module("comfy.k_diffusion.sampling")
+        k_mods.append("comfy.k_diffusion.sampling")
+    except Exception:
+        k_mods.append("ldm_patched.k_diffusion.sampling")
+    for mod_name in k_mods:
+        try:
+            kmod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        for fn_name in bcv.SUPPORTED_SAMPLERS:
+            if callable(getattr(kmod, fn_name, None)):
+                _hook(kmod, fn_name, _wrap_k_sampler(fn_name[len("sample_"):]), rebind=True)
     try:
         vae_cls = compat.vae_class()
         _hook(vae_cls, "decode", _wrap_vae(vae_run.decode, "decoder", "decode", "samples_in", check_options=True))

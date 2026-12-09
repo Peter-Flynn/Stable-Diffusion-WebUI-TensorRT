@@ -29,6 +29,7 @@ _BUILD_SRC_FILES = (
     "trt_unet/build/quant.py",
     "trt_unet/dit/models.py",
     "trt_unet/dit/specs.py",
+    "trt_unet/speed/dit_math.py",
     "trt_unet/speed/fresh.py",
     "trt_unet/speed/unet.py",
     "trt_unet/vae/build.py",
@@ -277,7 +278,7 @@ def load_or_build_engine(arch, patcher, profile, precision: str, *, need_shallow
         for rec in store.engines(arch.id, precision=precision):
             if rec.profiles and rec.profiles[0] == profile and (not need_shallow or rec.shallow_plan):
                 return rec
-    if not arch.is_dit and not need_shallow:
+    if not need_shallow:
         orig_export = export.export_onnx
 
         def _no_shallow(*a, **kw):

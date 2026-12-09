@@ -268,7 +268,7 @@ class TrtModel(common.ManagedModel):
     def model_dtype(self):
         return quant.compute_dtype(self.record.precision)
 
-    def _drop_shallow(self, *, account: bool = False, grew: int = 0):
+    def _drop_shallow(self, *, account: bool = False, grew: int = 0, mark_failed: bool = True):
         engine = self.shallow
         if account and not gpu.counting(self.owner):
             if gpu.attached():
@@ -291,7 +291,9 @@ class TrtModel(common.ManagedModel):
             if grew:
                 gpu.unloaded(self.owner, grew)
         self.applied.pop("shallow", None)
-        self.want_shallow, self.shallow_failed = False, True
+        self.want_shallow = False
+        if mark_failed:
+            self.shallow_failed = True
 
     def partially_load(self, device, extra_memory=0, force_patch_weights=False):
         from ..engine import runner as engine_mod

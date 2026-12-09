@@ -287,6 +287,70 @@ class TestDiTAndControlNet(unittest.TestCase):
             self.assertIsNotNone(a_inp)
             self.assertEqual(a_inp.in_channels, 9)
 
+    def test_split_depth_forward_parity_and_specs(self):
+        self.assertEqual(dit.core_bounds(10), (2, 6))
+        self.assertIsNone(dit.core_bounds(9))
+
+        # Anima & MOSS Split-Depth: core_mode="full" and core_mode="shallow" must match core_mode=None.
+        t = torch.tensor([0.5])
+        with torch.no_grad(), mock.patch.object(dit, "core_bounds", return_value=(1, 2)):
+            x_a = torch.randn(1, 1, 8)
+            ctx_a = torch.randn(1, 1, 4)
+            rope_a = torch.zeros(1, 1, 1, 2, 2)
+            rope_a[..., 0] = 1.0
+            with mock.patch.object(self.anima, "blocks", nn.ModuleList([self.anima.blocks[0]] * 3)):
+                y_ref = dit.anima_traceable_forward(self.anima, x_a, t, ctx_a, rope_a)
+                y_full, cd = dit.anima_traceable_forward(self.anima, x_a, t, ctx_a, rope_a, core_mode="full")
+                y_sh = dit.anima_traceable_forward(self.anima, x_a, t, ctx_a, rope_a, core_mode="shallow", core_delta=cd)
+            self.assertEqual(tuple(cd.shape), (1, 1, 8))
+            self.assertTrue(torch.allclose(y_ref, y_full, atol=1e-5))
+            self.assertTrue(torch.allclose(y_ref, y_sh, atol=1e-5))
+
+            x_m = torch.randn(1, 2, 1, 1)
+            ctx_m = torch.randn(1, 1, 4)
+            rope_img = torch.zeros(1, 1, 1, 2, 2)
+            rope_img[..., 0] = 1.0
+            rope_txt = torch.zeros(1, 1, 1, 2, 2)
+            rope_txt[..., 0] = 1.0
+            skip_none = torch.zeros(3, dtype=torch.bool)
+            with mock.patch.object(self.moss, "layers", nn.ModuleList([self.moss.layers[0]] * 3)):
+                ym_ref = dit.moss_traceable_forward(self.moss, x_m, t, ctx_m, rope_img, rope_txt, skip=skip_none)
+                ym_full, cdm = dit.moss_traceable_forward(self.moss, x_m, t, ctx_m, rope_img, rope_txt, skip=skip_none, core_mode="full")
+                ym_sh = dit.moss_traceable_forward(self.moss, x_m, t, ctx_m, rope_img, rope_txt, skip=skip_none, core_mode="shallow", core_delta=cdm)
+            self.assertEqual(tuple(cdm.shape), (1, 2, 8))
+            self.assertTrue(torch.allclose(ym_ref, ym_full, atol=1e-5))
+            self.assertTrue(torch.allclose(ym_ref, ym_sh, atol=1e-5))
+
+        # Split-Depth eligibility & token-count shapes across all 9 supported DiT families (and PixelDiT rejection).
+        self.assertFalse(dit_specs.supports_core_split("pid", types.SimpleNamespace(blocks=[None] * 20)))
+        self.assertFalse(dit_specs.supports_core_split("anima", types.SimpleNamespace(blocks=[None] * 8)))
+        self.assertTrue(dit_specs.supports_core_split("anima", types.SimpleNamespace(blocks=[None] * 12)))
+        self.assertTrue(dit_specs.supports_core_split("lumina2", types.SimpleNamespace(layers=[None] * 10)))
+        self.assertTrue(dit_specs.supports_core_split("qwen21", types.SimpleNamespace(transformer_blocks=[None] * 12)))
+        self.assertTrue(dit_specs.supports_core_split("chroma", types.SimpleNamespace(
+            double_blocks=[None] * 6, single_blocks=[None] * 10, skip_mmdit=(0,), skip_dit=(0, 1),
+        )))
+        self.assertFalse(dit_specs.supports_core_split("chroma", types.SimpleNamespace(
+            double_blocks=[None] * 3, single_blocks=[None] * 4, skip_mmdit=(0, 1), skip_dit=(),
+        )))
+
+        family_cases = [
+            ("anima", {"sample": [[1, 16, 8]] * 3}, 16),
+            ("moss_image", {"sample": [[1, 4, 4, 4]] * 3, "encoder_hidden_states": [[1, 5, 8]] * 3}, 21),
+            ("flux", {"sample": [[1, 16, 8]] * 3, "encoder_hidden_states": [[1, 7, 8]] * 3}, 23),
+            ("flux2", {"sample": [[1, 16, 8]] * 3, "encoder_hidden_states": [[1, 7, 8]] * 3}, 23),
+            ("qwen", {"sample": [[1, 16, 8]] * 3, "encoder_hidden_states": [[1, 7, 8]] * 3}, 23),
+            ("krea2", {"sample": [[1, 16, 8]] * 3, "encoder_hidden_states": [[1, 7, 8]] * 3}, 23),
+            ("chroma", {"sample": [[1, 4, 4, 4]] * 3, "encoder_hidden_states": [[1, 6, 8]] * 3, "rope_img": [[1, 4, 4, 2, 2]] * 3}, 22),
+            ("lumina2", {"sample": [[1, 4, 4, 4]] * 3, "rope_cap": [[1, 5, 1, 2, 2]] * 3, "rope_img": [[1, 16, 1, 2, 2]] * 3}, 21),
+            ("qwen21", {"sample": [[1, 4, 4, 4]] * 3, "rope_txt": [[1, 6, 1, 2, 2]] * 3}, 22),
+        ]
+        for kind, shapes, exp_tok in family_cases:
+            sh = dit_specs.dit_shallow_shapes(kind, shapes, hidden_dim=32)
+            self.assertEqual(sh["core_delta"], [[1, exp_tok, 32]] * 3)
+            feed = {k: torch.empty(v[0]) for k, v in shapes.items()}
+            self.assertEqual(dit_specs.dit_core_tokens(kind, feed), exp_tok)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,11 +7,12 @@ import torch
 from .. import compat
 from ..common import Readback, tensor_version
 
-BRANCH = 0  # shallow engine = input blocks 0..BRANCH and output blocks from deep_block(BRANCH) on
+BRANCH = 1  # shallow engine = input blocks 0..BRANCH and output blocks from deep_block(BRANCH) on
 INTERVAL = 3
 WARMUP = 0.15
 TAIL = 0.05
 QUALITY = 0.8
+QUALITY_MAX = 1.2
 MIN_STEPS = 12
 PARTIAL_MIN_STEPS = 6
 CHECKS = 4
@@ -22,32 +23,63 @@ AGE_EXPONENT = 0.5
 
 
 HIGH_QUALITY_START = 0.8
-HIGH_QUALITY_TOLERANCE = 0.15  # measured on SDXL/WAI across 5 samplers: LPIPS 0.016-0.027 at 1.12-1.30x
-HIGH_QUALITY_WARMUP = 0.40     # avoids wasted early checks where BRANCH=0 age=1 error is 0.6-1.5
+HIGH_QUALITY_TOLERANCE = 0.22  # Calibrated on SDXL (WAI + Base): visually identical to Automatic at 1.11-1.24x
+HIGH_QUALITY_WARMUP = 0.25     # Protects early lighting formation while keeping q=1.0 fast
 HIGH_QUALITY_CHECKS = 2
 
 
 def tolerance(quality: float) -> float:
-    if quality <= 0:
+    q = min(1.0, float(quality))
+    if q <= 0:
         return math.inf
-    if quality <= HIGH_QUALITY_START:
-        return 1.5 * ((1 - quality) / quality) ** (2 / 3)
+    if q <= HIGH_QUALITY_START:
+        return 1.5 * ((1 - q) / q) ** (2 / 3)
     base = 1.5 * ((1 - HIGH_QUALITY_START) / HIGH_QUALITY_START) ** (2 / 3)
-    t = min(1.0, (quality - HIGH_QUALITY_START) / (1.0 - HIGH_QUALITY_START))
+    t = (q - HIGH_QUALITY_START) / (1.0 - HIGH_QUALITY_START)
     return base + (HIGH_QUALITY_TOLERANCE - base) * t
 
 
 def min_interval(quality: float) -> int:
-    if quality <= HIGH_QUALITY_START:
+    q = min(1.0, float(quality))
+    if q <= 0.0:
+        return 6
+    if q < 0.35:
+        return 4
+    if q < 0.78:
         return INTERVAL
-    return 2 if quality <= 0.85 else 1
+    if q <= 0.85:
+        return 2
+    return 1
 
 
 def quality_warmup(quality: float) -> float:
-    if quality <= HIGH_QUALITY_START:
+    # Protects SDXL's early high-sigma global lighting regime (steps 0..4-5) from BRANCH=1 shallow drift at q >= 0.40.
+    q = min(1.0, float(quality))
+    if q <= 0.15:
         return 0.0
-    t = min(1.0, (quality - HIGH_QUALITY_START) / (1.0 - HIGH_QUALITY_START))
-    return WARMUP + (HIGH_QUALITY_WARMUP - WARMUP) * t
+    if q < 0.50:
+        t = (q - 0.15) / 0.35
+        return 0.15 + (0.25 - 0.15) * t
+    if q < 0.78:
+        return 0.25
+    if q <= 0.85:
+        return 0.30
+    t = (q - 0.85) / 0.15
+    return 0.30 + (HIGH_QUALITY_WARMUP - 0.30) * t
+
+
+def max_log_sigma_span(quality: float) -> float:
+    # Caps Δlog(σ) across consecutive shallow steps so steep/short schedules (e.g. 12-step Exponential, 0.565/step) never stripe at q >= 0.75.
+    q = min(1.0, float(quality))
+    if q <= 0:
+        return math.inf
+    if q <= 0.50:
+        t = q / 0.50
+        return 1.60 + (0.85 - 1.60) * t
+    if q <= HIGH_QUALITY_START:
+        t = (q - 0.50) / (HIGH_QUALITY_START - 0.50)
+        return 0.85 + (0.54 - 0.85) * t
+    return 0.54
 
 
 def drift(check: tuple, age: int) -> float:
@@ -210,8 +242,10 @@ def shallow_shapes(shapes: dict, deep: dict) -> dict:
 class Schedule:
     def __init__(self, warmup: float = WARMUP, tail: float = TAIL, quality: float = QUALITY):
         self.warmup, self.tail, self.quality = warmup, tail, quality
-        self._eff_warmup = max(warmup, quality_warmup(quality))
+        self._eff_warmup = max(warmup, quality_warmup(quality)) if warmup > 0.0 else 0.0
         self._min_interval = min_interval(quality)
+        self._max_log_span = max_log_sigma_span(quality)
+        self._cur_log_sigma = None
         self.tolerance = tolerance(quality)
         self.index = None
         self.region = self.idle = self.done = False
@@ -224,7 +258,7 @@ class Schedule:
         self._checked_at = -math.inf
         self._step = self._start = self._anchor = self.per = None
         self.slot = 0
-        self.deep = {}  # (slot, key) -> [deep, index, [[prompt_tensor, norm, version], ...], last_used_index]
+        self.deep = {}  # (slot, key) -> [deep, index, [[prompt_tensor, norm, version], ...], last_used_index, log_sigma]
         self.shallow_calls = self.full_calls = 0
         self.latest = None  # (error, age)
         self.checks = []  # (index, age, error)
@@ -247,6 +281,10 @@ class Schedule:
 
     def begin(self, index: int, total, steps, step, sigma):
         self.index, self.slot = index, 0
+        self._cur_log_sigma = None
+        if self.quality > 1.0 + 1e-6:
+            self.idle, self.region, self.kind, self._undecided = True, False, None, None
+            return
         self._collect()
         self._follow(index, step)
         self._levels, self.idle, self.done = window_state(
@@ -303,6 +341,8 @@ class Schedule:
         start, end = window_bounds(self._eff_warmup, self.tail, self._levels, total, steps)
         if self._levels is not None:
             position = sigma_position(self._levels, sigma, step, index)
+            if 0 <= position < len(self._levels) and -self._levels[position] > 0:
+                self._cur_log_sigma = math.log(max(-self._levels[position], 1e-6))
             fallback_per = None
         else:
             position, fallback_per = index, max(1, total // steps)
@@ -380,7 +420,13 @@ class Schedule:
         # checks; re-align on a due first-of-step call at age >= 2, or after 2 consecutive age-1 misses.
         off_phase = self.kind == "check" and self.per > 1 and not self._first(kept[1])
         realign = off_phase and (age >= 2 or self._missed.get(where, 0) >= 2)
-        if self.region and not realign and self._wait(age):
+        span_ok = (
+            self._max_log_span == math.inf
+            or self._cur_log_sigma is None
+            or kept[4] is None
+            or abs(kept[4] - self._cur_log_sigma) <= self._max_log_span
+        )
+        if self.region and not realign and span_ok and self._wait(age):
             if off_phase:
                 self._missed[where] = self._missed.get(where, 0) + 1
             self.shallow_calls += 1
@@ -429,7 +475,7 @@ class Schedule:
 
     def keep(self, slot: int, key: tuple, deep, prompt: tuple):
         if (slot, key) not in self.volatile:
-            self.deep[(slot, key)] = [deep, self.index, [[t, None, tensor_version(t)] for t in prompt], self.index]
+            self.deep[(slot, key)] = [deep, self.index, [[t, None, tensor_version(t)] for t in prompt], self.index, self._cur_log_sigma]
 
     def release(self):
         self.deep.clear()

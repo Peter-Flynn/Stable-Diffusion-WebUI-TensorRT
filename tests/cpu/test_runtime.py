@@ -1,4 +1,4 @@
-"""Runtime, strict DAG, guards, trt_model LRU/arena, sampling, torch_fallback, diagnostics, and UI tests."""
+"""Runtime, strict DAG, hard constraints, guards, feeds, trt_model LRU/arena, sampling, torch_fallback, diagnostics, and UI tests."""
 import os
 import re
 import types
@@ -13,6 +13,7 @@ from trt_unet import arch as arch_mod, common, profiles
 from trt_unet.dit import specs as dit_specs
 from trt_unet.runtime import (
     diagnostics,
+    feeds,
     guards,
     hooks as runtime,
     sampling,
@@ -76,6 +77,17 @@ class TestRuntimeAndStack(unittest.TestCase):
             "runtime.trt_model", "runtime.torch_fallback", "runtime.sampling", "runtime.hooks",
         }))
         self.assertNotIn("runtime.hooks", _rel_imports("runtime", "sampling"))
+
+        # Hard constraints: builder.py never imports torch, and all trt_unet/**/__init__.py stay empty.
+        with open(os.path.join(TRT_DIR, "build", "builder.py"), encoding="utf-8") as f:
+            for line in f:
+                code = _COMMENT_RE.sub("", line).strip()
+                if code.startswith(("import ", "from ")) and re.search(r"\btorch\b", code):
+                    self.fail(f"builder.py must not import torch: {code}")
+        for root_d, _, files in os.walk(TRT_DIR):
+            if "__init__.py" in files:
+                with open(os.path.join(root_d, "__init__.py"), encoding="utf-8") as f:
+                    self.assertEqual(f.read().strip(), "")
 
         self.assertIs(runtime.Pass, sampling.Pass)
         self.assertIs(runtime.TrtModel, trt_model.TrtModel)
@@ -167,12 +179,97 @@ class TestRuntimeAndStack(unittest.TestCase):
             trt_model._use_order.clear()
             trt_model._use_order.update(orig_order)
 
+        # Non-permanent tight-VRAM shallow eviction must clear shallow without permanently setting shallow_failed.
+        unloaded = []
+        tm = object.__new__(trt_model.TrtModel)
+        tm.owner = "test-owner"
+        tm.shallow = types.SimpleNamespace(unload=lambda: unloaded.append(1), release_activations=lambda: None, extra=0)
+        tm.applied = {"shallow": {"w": 1}}
+        tm.want_shallow = True
+        tm.shallow_failed = False
+        tm._drop_shallow(mark_failed=False)
+        self.assertEqual(len(unloaded), 1)
+        self.assertFalse(tm.want_shallow)
+        self.assertFalse(tm.shallow_failed)
+        self.assertNotIn("shallow", tm.applied)
+        tm._drop_shallow(mark_failed=True)
+        self.assertTrue(tm.shallow_failed)
+
         a1 = trt_model.unet_arena(dev)
         a2 = trt_model.unet_arena(dev)
         self.assertIs(a1, a2)
         trt_model.release_unet_arena(dev)
         self.assertNotIn(dev, trt_model._unet_arenas)
         self.assertIn("unet_engines", trt_model.memory_snapshot())
+
+    def test_feeds_slice_extra_conds_and_dit_pad(self):
+        extra = {
+            "ref_latents": [torch.arange(8).reshape(2, 4)],
+            "ref_kv": torch.arange(16).reshape(2, 2, 4),
+            "degrade_sigma": torch.tensor([0.5]),
+            "tag": "keep",
+        }
+        sliced = feeds.slice_extra_conds(extra, 2, lambda t: t[:1])
+        self.assertEqual(tuple(sliced["ref_latents"][0].shape), (1, 4))
+        self.assertEqual(tuple(sliced["ref_kv"].shape), (1, 2, 4))
+        self.assertEqual(tuple(sliced["degrade_sigma"].shape), (1,))
+        self.assertEqual(sliced["tag"], "keep")
+
+        arch = arch_mod.Arch(id="a", family="Anima", in_channels=2, context_dim=4, adm_channels=0, multiple=16, kind="anima", downscale=8, latent_ndim=5)
+        rec = types.SimpleNamespace(skip_count=0, ctrl_slots=())
+        fb = feeds.FeedBuilder(arch, None, dit_specs.spec_for("anima"), rec)
+        x_odd = torch.randn(1, 2, 1, 3, 5)
+        ctx_4d = torch.randn(1, 2, 2, 4)
+        x_pad, ctx_3d, orig_sp = fb.pad_dit_input(x_odd, ctx_4d)
+        self.assertEqual(tuple(x_pad.shape), (1, 2, 1, 4, 6))
+        self.assertEqual(tuple(ctx_3d.shape), (1, 4, 4))
+        self.assertEqual(orig_sp, (1, 3, 5))
+
+    def test_hooks_slg_double_wrap_and_reforge_calc_cond(self):
+        # Simulate Forge Neo load order where tensorrt_extension wraps before slg.py, then hooks re-wrap with allow_slg=True.
+        calls = []
+        mdl = types.SimpleNamespace()
+        x = torch.ones(1, 2, 4, 4)
+
+        def _base(m, c, u, x_in, t, opts):
+            calls.append((c is not None, u is not None))
+            return (x_in * 2.0, None if u is None else x_in * 1.5)
+
+        inner = runtime._wrap_calc_cond_uncond_batch(_base, allow_slg=False)
+        outer = runtime._wrap_calc_cond_uncond_batch(inner, allow_slg=True)
+        runtime._bcv.reset()
+        try:
+            runtime._bcv.expected_model = mdl
+            runtime._bcv.mode = "cond_only"
+            runtime._bcv.dd = torch.full_like(x, 0.25)
+            oc, ou = outer(mdl, [{}], [{}], x, torch.tensor([0.5]), {})
+            self.assertEqual(calls, [(True, False)])
+            self.assertEqual(runtime._bcv.b1_calls, 1)
+            self.assertTrue(torch.allclose(ou, oc - 0.25))
+
+            calls.clear()
+            runtime._bcv.mode = "passive_sssi"
+            runtime._bcv.last_dc = None
+            outer(mdl, [{}], [{}], x, torch.tensor([0.5]), {})
+            self.assertEqual(calls, [(True, True)])
+            self.assertIsNotNone(runtime._bcv.last_dc)
+            self.assertFalse(runtime._bcv._in_call)
+
+            # reForge calc_cond_batch list-return wrapper.
+            rf_calls = []
+
+            def _rf_base(m, conds, x_in, t, opts):
+                rf_calls.append([c is not None for c in conds])
+                return [x_in * 2.0 if c is not None else None for c in conds]
+
+            rf_wrapped = runtime._wrap_reforge_calc_cond_batch(_rf_base)
+            runtime._bcv.mode = "cond_only"
+            res = rf_wrapped(mdl, [[{}], [{}]], x, torch.tensor([0.5]), {})
+            self.assertEqual(rf_calls, [[True, False]])
+            self.assertIsInstance(res, list)
+            self.assertTrue(torch.allclose(res[1], res[0] - 0.25))
+        finally:
+            runtime._bcv.reset()
 
     def test_sampling_call_shapes_and_took_key(self):
         sdxl = arch_mod.Arch(
