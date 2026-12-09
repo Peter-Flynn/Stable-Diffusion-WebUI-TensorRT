@@ -163,6 +163,28 @@ class TestQuantAndWeights(unittest.TestCase):
         self.assertEqual(seen_dts, [torch.bfloat16])
         self.assertIsInstance(stager, staging.WeightStager)
 
+    def test_staging_detection_shape_and_fp8_cat(self):
+        plain = torch.zeros(2, 4)
+        fp8_a = torch.tensor([[0.5, -1.0], [2.0, 0.25]], dtype=torch.float8_e4m3fn)
+        fp8_b = torch.tensor([[-0.5, 1.5], [0.0, -2.0]], dtype=torch.float8_e4m3fn)
+        self.assertFalse(staging.is_quantized_weight(plain))
+        self.assertFalse(staging.is_quantized_weight(torch.nn.Parameter(plain)))
+        self.assertFalse(staging.is_quantized_weight(fp8_a))
+        self.assertTrue(staging.is_plain_fp8_tensor(fp8_a))
+
+        Params4bit = type("Params4bit", (), {"quant_state": types.SimpleNamespace(shape=(8, 16)), "shape": (64, 1)})
+        GGMLTensor = type("GGMLTensor", (), {"tensor_type": object(), "tensor_shape": (16, 32), "shape": (256,)})
+        p4, gg = Params4bit(), GGMLTensor()
+        self.assertTrue(staging.is_quantized_weight(p4))
+        self.assertTrue(staging.is_quantized_weight(gg))
+        self.assertEqual(staging.logical_shape(p4), (8, 16))
+        self.assertEqual(staging.logical_shape(gg), (16, 32))
+
+        cat = staging.cat_raw([fp8_a, fp8_b], dim=0)
+        self.assertEqual(cat.dtype, torch.float8_e4m3fn)
+        self.assertEqual(tuple(cat.shape), (4, 2))
+        self.assertTrue(torch.equal(cat.float(), torch.cat([fp8_a.float(), fp8_b.float()], dim=0)))
+
 
 if __name__ == "__main__":
     unittest.main()
