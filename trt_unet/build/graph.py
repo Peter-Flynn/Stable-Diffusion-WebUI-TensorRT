@@ -276,7 +276,8 @@ def _eval_fast(node, values):
         if n > MAX_FOLDED:
             raise ValueError("range too large")
         dt = ins[0].dtype
-        return [np.asarray(np.array(s, dtype=dt) + np.arange(n, dtype=dt) * np.array(d, dtype=dt), dtype=dt)]
+        wide = dt if dt in (np.int64, np.uint64) else (np.int64 if np.issubdtype(dt, np.integer) else np.float64)
+        return [np.asarray(np.asarray(s, dtype=wide) + np.arange(n, dtype=wide) * np.asarray(d, dtype=wide), dtype=dt)]
     if op == "Expand":
         target = np.broadcast_shapes(ins[0].shape, tuple(int(v) for v in ins[1].reshape(-1)))
         if math.prod(target) > MAX_FOLDED:

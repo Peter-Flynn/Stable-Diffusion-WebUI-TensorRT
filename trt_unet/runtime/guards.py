@@ -257,15 +257,8 @@ def unsupported(patcher, arch=None, records=(), *, x=None, sigmas=None) -> str:
     extra_cc = getattr(patcher, "extra_concat_condition", None)
     if extra_cc is not None:
         kmodel_mc = compat.model_config(patcher)
-        dm = getattr(getattr(patcher, "model", None), "diffusion_model", None)
-        if arch is not None and not arch.is_dit:
-            out_ch, arch_inpaint = arch.out_channels or 4, arch.is_inpaint
-        elif arch is not None:
-            out_ch = dit_specs.out_channels(dm, arch) if dm is not None else (arch.out_channels or arch.in_channels)
-            arch_inpaint = arch.in_channels > out_ch > 0
-        else:
-            out_ch, arch_inpaint = 4, False
-        is_inpaint = bool(getattr(kmodel_mc, "inpaint", False)) or arch_inpaint
+        out_ch = (arch.out_channels or (arch.in_channels if arch.is_dit else 4)) if arch is not None else 4
+        is_inpaint = bool(getattr(kmodel_mc, "inpaint", False)) or (arch is not None and arch.is_inpaint)
         if not (compat.is_neo() and not is_inpaint):
             want_ndim = arch.latent_ndim if arch is not None else 4
             if arch is None or not isinstance(extra_cc, torch.Tensor) or extra_cc.ndim != want_ndim:

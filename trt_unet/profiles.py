@@ -62,8 +62,7 @@ class Profile:
             spec = dit_specs.spec_for(getattr(arch, "kind", ""))
             if spec is not None and spec.max_tokens > 0:
                 cap = spec.max_tokens
-                lo, opt, hi = (min(v, cap) for v in p.tokens)
-                p = Profile(p.width, p.height, p.batch, (min(lo, opt), opt, max(hi, opt)))
+                p = Profile(p.width, p.height, p.batch, tuple(min(v, cap) for v in p.tokens))
             return p
         return self.validated(arch.multiple)
 
@@ -91,8 +90,7 @@ class Profile:
         is_dit = getattr(arch, "is_dit", False)
         kind = getattr(arch, "kind", "unet")
         spec = dit_specs.spec_for(kind) if is_dit else None
-        opt_mult = spec.opt_batch_mult if spec is not None else 2
-        batch = (lo, opt_mult * opt, 2 * hi)
+        batch = (lo, opt if is_dit else 2 * opt, 2 * hi)
         down = getattr(arch, "downscale", 8)
         ctx_extra = list(getattr(arch, "context_extra", ()))
         tok_cap = (int(getattr(module, "txt_max_length", 0) or 0) or spec.max_tokens) if (spec is not None and spec.max_tokens > 0) else 0

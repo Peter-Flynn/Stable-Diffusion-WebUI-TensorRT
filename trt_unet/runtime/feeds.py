@@ -27,7 +27,7 @@ def _slice_ref(t, b: int, take):
         if t.shape[0] == b:
             return take(t)
         if 1 < t.shape[0] < b and b % t.shape[0] == 0:
-            return take(t.repeat(b // t.shape[0], *([1] * (t.ndim - 1))))
+            return take(dit.match_batch(t, b))
     return t
 
 
@@ -44,10 +44,8 @@ def slice_extra_conds(extra_conds: dict, b: int, take):
             extra_sub[ek] = _slice_ref(ev, b, take)
         elif isinstance(ev, torch.Tensor):
             ef = ev.reshape(-1) if (ek == "degrade_sigma" or ev.ndim <= 1) else ev
-            if ef.shape[0] == 1 and b > 1:
-                ef = ef.expand(b, *ef.shape[1:])
-            elif ef.shape[0] != b and ef.shape[0] > 0 and b % ef.shape[0] == 0:
-                ef = ef.repeat(b // ef.shape[0], *([1] * (ef.ndim - 1)))
+            if ef.shape[0] == 1 or (ef.shape[0] > 0 and b % ef.shape[0] == 0):
+                ef = dit.match_batch(ef, b)
             extra_sub[ek] = take(ef) if ef.shape[0] == b else ev
         else:
             extra_sub[ek] = ev
@@ -119,7 +117,7 @@ class FeedBuilder:
                 cand = getattr(dyn, "moss_ref_kv", None)
                 if isinstance(cand, torch.Tensor) and cand.ndim == 5:
                     n_ref = sum(int(r.shape[-2]) * int(r.shape[-1]) for r in refs)
-                    b_ref = max(int(r.shape[0]) for r in refs)
+                    b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
                     if (
                         cand.shape[0] in (1, b_ref)
                         and cand.shape[1] == dit_specs._moss_layers(self.module)
@@ -258,13 +256,7 @@ class FeedBuilder:
                 raise FeedError(f"ControlNet tensor for {cname} has shape {tuple(raw.shape) if isinstance(raw, torch.Tensor) else type(raw).__name__}")
             if raw.shape[-2] != th or raw.shape[-1] != tw:
                 raw = torch.nn.functional.interpolate(raw.float(), size=(th, tw), mode="bicubic", align_corners=False)
-            t = raw.to(device=dev, dtype=dtype)
-            if t.shape[0] == 1 and padded > 1:
-                t = t.expand(padded, ch, th, tw).contiguous()
-            elif t.shape[0] < padded:
-                t = t.repeat(-(-padded // t.shape[0]), 1, 1, 1)[:padded].contiguous()
-            else:
-                t = t.contiguous()
+            t = dit.match_batch(raw.to(device=dev, dtype=dtype), padded).contiguous()
             feed[cname] = t
 
     def build(self, model, x, timesteps, context, y, b: int, h: int, w: int, padded: int, repeats: int, extra_conds=None, skip_blocks: tuple = (), profile: int = 0) -> dict:
@@ -272,12 +264,12 @@ class FeedBuilder:
         if repeats > 1:
             cver = common.tensor_version(context)
             hit = self._ctx_rep_cache
-            if cver is not None and hit is not None and hit[0] is context and hit[1] == cver and hit[2] == repeats:
+            if hit is not None and hit[0] is context and hit[1] == cver and hit[2] == repeats:
                 ctx_t = hit[3]
             else:
                 self._ctx_rep_cache = None
                 ctx_t = context.repeat(1, repeats, 1)
-                self._ctx_rep_cache = (context, cver, repeats, ctx_t) if cver is not None else None
+                self._ctx_rep_cache = (context, cver, repeats, ctx_t)
         else:
             ctx_t = context
         if ctx_t.shape[0] == 1 and b > 1:
@@ -316,7 +308,7 @@ class FeedBuilder:
             feed = {
                 k: v
                 if (k in no_rep or (k.startswith("ctrl_") and v.shape[0] == padded) or (k in ("ref_tokens", "ref_kv") and v.shape[0] == 1))
-                else v.repeat(-(-padded // v.shape[0]), *([1] * (v.dim() - 1)))[:padded]
+                else dit.match_batch(v, padded)
                 for k, v in feed.items()
             }
         return feed

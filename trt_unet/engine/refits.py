@@ -603,12 +603,12 @@ def _schedule_give(memory: _Memory):
         except Exception:
             ok = False
         finally:
-            with _pending_lock:
-                _pending_fills.discard(memory)
             with memory._state:
                 if memory._doomed or not ok:
                     memory._release()
                 memory._give_done.set()
+            with _pending_lock:
+                _pending_fills.discard(memory)
 
     try:
         with _lock:
@@ -648,21 +648,21 @@ def store_async(source, on_error=None):
                     with contextlib.suppress(Exception):
                         on_error(err, memory)
             finally:
+                memory._complete_fill()
                 with _pending_lock:
                     _pending_fills.discard(memory)
-                memory._complete_fill()
 
     try:
         with _lock:
             executor = _get_fill_exec()
         executor.submit(_run)
     except BaseException:
-        with _pending_lock:
-            _pending_fills.discard(memory)
         source = None
         _give_back()
         memory._end_fill(RuntimeError("couldn't schedule background RAM fill"))
         memory._complete_fill()
+        with _pending_lock:
+            _pending_fills.discard(memory)
         raise
     return memory
 

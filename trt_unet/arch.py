@@ -244,9 +244,7 @@ def detect(patcher=None):
         for k, v in compat.module_params(module).items():
             if k.endswith(_IGNORED_WEIGHTS):
                 continue
-            orig = backup.get("diffusion_model." + k)
-            orig_w = getattr(orig, "weight", orig) if orig is not None else None
-            shapes.append((k, list(staging.logical_shape(orig_w if orig_w is not None else v))))
+            shapes.append((k, list(staging.logical_shape(compat.backup_weight(backup, "diffusion_model." + k, v)))))
         shapes.sort()
         family = type(compat.model_config(patcher)).__name__
         digest = hashlib.sha256(json.dumps([sorted((k, repr(v)) for k, v in config.items()), shapes]).encode()).hexdigest()

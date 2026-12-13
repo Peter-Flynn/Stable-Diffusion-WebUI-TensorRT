@@ -156,8 +156,12 @@ def materialize_shared(model: torch.nn.Module, device) -> torch.nn.Module:
             # Fast distinct finite values without slow CPU RNG across millions of elements (4099 is coprime to stride=16).
             pattern = torch.linspace(-0.02, 0.02, min(total, 4099), dtype=torch.float32)
             pattern = torch.where(pattern.abs() < 1e-4, torch.full_like(pattern, 0.01), pattern).to(dt)
-            reps = (total + pattern.numel() - 1) // pattern.numel()
-            slab.copy_(pattern.repeat(reps)[:total])
+            p_len = pattern.numel()
+            full = (total // p_len) * p_len
+            if full:
+                slab[:full].view(-1, p_len).copy_(pattern)
+            if full < total:
+                slab[full:].copy_(pattern[: total - full])
         slabs[dt] = [slab, 0]
     mapped = {}
     for mod in model.modules():
@@ -264,9 +268,6 @@ def patch_attention(fn):
         swaps = [(attention, "attention_function", fn), (neo_unet, "attention_function", fn)]
         for mod_name in dict.fromkeys(s.cls_path[0] for s in dit_specs.all_specs()):
             mod = sys.modules.get(mod_name)
-            if mod is None:
-                with contextlib.suppress(ImportError):
-                    mod = importlib.import_module(mod_name)
             if mod is not None and hasattr(mod, "attention_function"):
                 swaps.append((mod, "attention_function", fn))
     else:
@@ -332,6 +333,16 @@ def fresh_vae(cfg: dict, device, dtype, encoding: bool = False, *, shared: bool 
 def module_params(module) -> dict:
     # Overlay named_parameters() so QuantizedTensor / ParameterGGUF wrappers keep their metadata and logical shapes.
     return {**module.state_dict(keep_vars=True), **dict(module.named_parameters())}
+
+
+def backup_weight(backup: dict, full_key: str, fallback=None):
+    if backup:
+        entry = backup.get(full_key)
+        if entry is not None:
+            w = getattr(entry, "weight", entry)
+            if w is not None:
+                return w
+    return fallback
 
 
 def vae_nonlinearity_module():
@@ -484,8 +495,6 @@ def _eval_lora_schedule(schedule, t: float):
         w1, t1 = schedule[i]
         w2, t2 = schedule[i + 1]
         if t1 <= t < t2:
-            if t2 == t1:
-                return float(w2)
             return float(w1 + (w2 - w1) * ((t - t1) / (t2 - t1)))
     return None
 
@@ -581,8 +590,7 @@ def scheduled_lora_cost(patcher) -> tuple:
         if k in seen_k:
             continue
         seen_k.add(k)
-        b_entry = backup.get(k)
-        src = getattr(b_entry, "weight", b_entry) if b_entry is not None else params.get(k[plen:])
+        src = backup_weight(backup, k, params.get(k[plen:]))
         if src is not None:
             esize = int(src.element_size()) if type(src) in (torch.Tensor, torch.nn.Parameter) else 2
             total_bytes += math.prod(int(d) for d in logical_shape(src)) * max(1, esize)

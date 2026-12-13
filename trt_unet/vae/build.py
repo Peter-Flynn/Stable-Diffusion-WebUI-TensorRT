@@ -1,9 +1,11 @@
 import contextlib
+import errno
 import gc
 import glob
 import hashlib
 import json
 import os
+import shutil
 import time
 
 import torch
@@ -98,15 +100,32 @@ def _env_opt(name: str, default: int) -> int:
 def _place_plan(src: str, dst: str, *, link: bool = False):
     if src == dst:
         return
-    if link:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(dst)
+    if not link:
         try:
-            os.link(src, dst)
+            os.replace(src, dst)
             return
-        except OSError:
-            pass
-    os.replace(src, dst)
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+    tmp = dst + ".tmp"
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+        if link:
+            try:
+                os.link(src, tmp)
+            except OSError:
+                shutil.copy2(src, tmp)
+        else:
+            shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+        raise
+    if not link:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(src)
 
 
 @common.inference_mode
@@ -246,13 +265,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
         is_wan = wan_vae.is_wan_vae(vae)
         shapes, pre_asked, post_asked = {PRE: asked[PRE], POST: asked[POST]}, asked[PRE], asked[POST]
         if old is not None:
-            todo = parts_missing(old, asked, strip_wanted, enc_wanted)
-            if old.meta.get("strips_error"):
-                todo += [k for k in strip_wanted if k not in old.strips and k not in todo]
-            if old.meta.get("encoder_error") and enc_wanted and ENCODE_PRE not in todo:
-                todo += list(ENCODER) + [k for k in enc_kinds if k not in todo]
-            if enc_wanted and (old.encoder or {}).get("strips_error"):
-                todo += [k for k in enc_kinds if k[len(ENCODE_STRIP):] not in old.encoder_strips and k not in todo]
+            todo = parts_missing(old, asked, strip_wanted, enc_wanted, retry_failed=True)
             if PRE not in todo:
                 shapes[PRE], pre_asked = old.meta["shapes"][PRE], old.meta["asked"][PRE]
             if POST not in todo:
@@ -433,6 +446,8 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                     }
                     if PRE not in graphs:
                         graphs.update(export_onnx(vae, work, dtype, device, seen_warnings, fp32_gn=small_fp32_gn(shapes[PRE]["latent"]), scale_exponent=whole_exp, only={PRE}, cfg=cfg))
+                        gc.collect()
+                        torch.cuda.empty_cache()
                     total += 1
                     shapes, dec_error = build_parts([PRE], shapes, "", lambda _: shapes, "decoder")
             if dec_error:

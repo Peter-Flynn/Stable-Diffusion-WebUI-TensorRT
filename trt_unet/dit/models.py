@@ -30,6 +30,10 @@ def core_bounds(n: int, k1: int = 2, k2_tail: int = 4):
     return (k1, k2) if (n >= k1 + k2_tail + 4 and k2 > k1) else None
 
 
+def can_split_dual(nd: int, ns: int) -> bool:
+    return nd >= 2 and ns >= 4 and (nd + ns) >= 12
+
+
 def _run_split_blocks(
     blocks,
     x_res: torch.Tensor,
@@ -496,7 +500,7 @@ def _flux_split_run(
     core_mode: str = None,
     core_delta: torch.Tensor = None,
 ) -> tuple:
-    can_split = bool(core_mode) and len(double_items) >= 2 and len(single_items) >= 4 and (len(double_items) + len(single_items)) >= 12
+    can_split = bool(core_mode) and can_split_dual(len(double_items), len(single_items))
     if not can_split:
         for item in double_items:
             img_res, txt_res = double_fn(item, img_res, txt_res)
@@ -810,10 +814,10 @@ def qwen_traceable_forward(
             txt_res = txt_res + core_delta[:, :txt_len].to(res_dtype)
             img_res = img_res + core_delta[:, txt_len:].to(res_dtype)
         else:
-            x_k1 = torch.cat((txt_res, img_res), dim=1)
+            txt_k1, img_k1 = txt_res, img_res
             for block in blocks[b1:b2]:
                 img_res, txt_res = _qwen_block(block, img_res, txt_res, temb, rope_all_pair, compute_dtype, attn_fn=attn_fn)
-            cd_out = _to_dtype(torch.cat((txt_res, img_res), dim=1) - x_k1, compute_dtype)
+            cd_out = _to_dtype(torch.cat((txt_res - txt_k1, img_res - img_k1), dim=1), compute_dtype)
         for block in blocks[b2:]:
             img_res, txt_res = _qwen_block(block, img_res, txt_res, temb, rope_all_pair, compute_dtype, attn_fn=attn_fn)
 
@@ -1010,7 +1014,7 @@ def _cached_tensors(cache, tag: str, tensors, extra_key, fn):
         return fn()
     from .. import common
 
-    sig = tuple((tuple(t.shape), t.data_ptr(), common.tensor_version(t)) for t in tensors)
+    sig = tuple((tuple(t.shape), tuple(t.stride()), t.dtype, t.data_ptr(), common.tensor_version(t)) for t in tensors)
     key = (tag, sig, extra_key)
     hit = cache.get(key)
     if hit is not None:
@@ -1115,6 +1119,16 @@ def _anima_patchify_5d(x: torch.Tensor, ps: int) -> torch.Tensor:
     return x.reshape(b, c, t, h_p, ps, w_p, ps).permute(0, 2, 3, 5, 1, 4, 6).reshape(b, t * h_p * w_p, c * ps * ps)
 
 
+def _pack_cached_refs(cache: dict, tag: str, refs, extra_key: tuple, encode_ref, *, extra_meta=None):
+    def _build():
+        b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
+        parts = [encode_ref(r, b_ref) for r in refs]
+        joined = (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).contiguous()
+        return (joined, extra_meta(refs)) if extra_meta is not None else joined
+
+    return _cached_tensors(cache, tag, refs, extra_key, _build)
+
+
 def anima_pack_and_rope(module, x: torch.Tensor, refs, device, cache: dict = None) -> tuple:
     # x: (B, C, 1, h_pad, w_pad) already circular-padded to patch_spatial by Pass.run.
     ps = int(getattr(module, "patch_spatial", 2) or 2)
@@ -1123,16 +1137,11 @@ def anima_pack_and_rope(module, x: torch.Tensor, refs, device, cache: dict = Non
     if not refs:
         return img_tok.contiguous(), anima_rope(module, h_lat, w_lat, device, cache, n_frames=t0)
 
-    def _pack_refs():
-        b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
-        parts, ref_t = [], 0
-        for ref in refs:
-            rt = _pad_to_patch(match_batch(ref.to(device=x.device, dtype=x.dtype), b_ref), ps, mode="circular")
-            parts.append(_anima_patchify_5d(rt, ps))
-            ref_t += int(rt.shape[2])
-        return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).contiguous(), ref_t
-
-    ref_tok, ref_t = _cached_tensors(cache, "anima_refs", refs, (ps, str(x.dtype), str(x.device)), _pack_refs)
+    ref_tok, ref_t = _pack_cached_refs(
+        cache, "anima_refs", refs, (ps, str(x.dtype), str(x.device)),
+        lambda ref, b_ref: _anima_patchify_5d(_pad_to_patch(match_batch(ref.to(device=x.device, dtype=x.dtype), b_ref), ps, mode="circular"), ps),
+        extra_meta=lambda rs: sum(int(r.shape[2]) for r in rs),
+    )
     return torch.cat((img_tok, match_batch(ref_tok, b)), dim=1).contiguous(), anima_rope(module, h_lat, w_lat, device, cache, n_frames=t0 + ref_t)
 
 
@@ -1228,22 +1237,19 @@ def _pack_offset_edit_refs(
             h_acc, w_acc = max(h_acc, rh_orig + ho), max(w_acc, rw_orig + wo)
         ref_sig.append((rh_orig, rw_orig, index, ho, wo))
 
-    def _pack_refs():
-        b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
-        parts = []
-        for ref in refs:
-            r4 = ref.squeeze(2) if ref.ndim == 5 else ref
-            rtok, _, _ = _patchify_2d(_pad_to_patch(r4.to(device=img_tok.device, dtype=img_tok.dtype), ps, mode="circular"), ps)
-            parts.append(match_batch(rtok, b_ref))
-        return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).contiguous()
-
     def _build_rope():
         id_parts = [_grid_ids(h_lat, w_lat, ps, n_axes, device, center=center)]
         for rh, rw, idx, ho, wo in ref_sig:
             id_parts.append(_grid_ids(rh, rw, ps, n_axes, device, index=idx, h_offset=ho, w_offset=wo, center=center))
         return _embed_nd_cs(module.pe_embedder, torch.cat(id_parts, dim=1))
 
-    ref_tok = _cached_tensors(cache, f"{tag}_refs", refs, (ps, str(img_tok.dtype), str(img_tok.device)), _pack_refs)
+    ref_tok = _pack_cached_refs(
+        cache, f"{tag}_refs", refs, (ps, str(img_tok.dtype), str(img_tok.device)),
+        lambda ref, b_ref: match_batch(
+            _patchify_2d(_pad_to_patch((ref.squeeze(2) if ref.ndim == 5 else ref).to(device=img_tok.device, dtype=img_tok.dtype), ps, mode="circular"), ps)[0],
+            b_ref,
+        ),
+    )
     rope_img = _cached(cache, (tag, id(module.pe_embedder), h_p, w_p, n_axes, tuple(ref_sig), str(device)), _build_rope)
     return torch.cat((img_tok, match_batch(ref_tok, img_tok.shape[0])), dim=1), rope_img
 
@@ -1408,12 +1414,10 @@ def qwen21_edit_inputs(module, h: int, w: int, text_len: int, refs, image_slots,
         cur_ref += rh * rw
     ref_sig = tuple((rh, rw) for _, _, rh, rw in ref_offsets)
 
-    def _pack_refs():
-        b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
-        parts = [match_batch(r.to(device=device, dtype=dtype), b_ref).flatten(2).transpose(1, 2) for r in refs]
-        return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).contiguous()
-
-    ref_tokens = _cached_tensors(cache, "qwen21_refs", refs, (str(dtype), str(device)), _pack_refs)
+    ref_tokens = _pack_cached_refs(
+        cache, "qwen21_refs", refs, (str(dtype), str(device)),
+        lambda r, b_ref: match_batch(r.to(device=device, dtype=dtype), b_ref).flatten(2).transpose(1, 2),
+    )
 
     def _build_edit():
         gather_parts, prefix_ids, segs = [], [], []
@@ -1456,11 +1460,11 @@ def _adaptive_resize_area_center(t: torch.Tensor, target_w: int, target_h: int) 
     old_aspect, new_aspect = ow / oh, target_w / target_h
     if old_aspect > new_aspect:
         x0 = round((ow - ow * (new_aspect / old_aspect)) / 2)
-        if x0 > 0:
+        if 0 < x0 * 2 < ow:
             t = t[:, :, :, x0 : ow - x0]
     elif old_aspect < new_aspect:
         y0 = round((oh - oh * (old_aspect / new_aspect)) / 2)
-        if y0 > 0:
+        if 0 < y0 * 2 < oh:
             t = t[:, :, y0 : oh - y0, :]
     return F.interpolate(t.float(), size=(target_h, target_w), mode="area").to(t.dtype)
 
@@ -1483,18 +1487,13 @@ def krea2_pack_and_rope(module, x: torch.Tensor, refs, device, cache: dict = Non
     if not refs:
         return img_tok, krea2_rope(module, h_lat, w_lat, device, cache)
 
-    def _pack_refs():
-        b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
-        parts = []
-        for ref in refs:
-            r4 = (ref.squeeze(2) if ref.ndim == 5 else ref).to(device=x4.device, dtype=x4.dtype)
-            if r4.shape[-2] != h_lat or r4.shape[-1] != w_lat:
-                r4 = _adaptive_resize_area_center(r4, w_lat, h_lat)
-            rtok, _, _ = _patchify_2d(r4, ps)
-            parts.append(match_batch(rtok, b_ref))
-        return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).contiguous()
+    def _encode_krea_ref(ref, b_ref):
+        r4 = (ref.squeeze(2) if ref.ndim == 5 else ref).to(device=x4.device, dtype=x4.dtype)
+        if r4.shape[-2] != h_lat or r4.shape[-1] != w_lat:
+            r4 = _adaptive_resize_area_center(r4, w_lat, h_lat)
+        return match_batch(_patchify_2d(r4, ps)[0], b_ref)
 
-    ref_tok = _cached_tensors(cache, "krea2_refs", refs, (ps, h_lat, w_lat, str(x4.dtype), str(x4.device)), _pack_refs)
+    ref_tok = _pack_cached_refs(cache, "krea2_refs", refs, (ps, h_lat, w_lat, str(x4.dtype), str(x4.device)), _encode_krea_ref)
     n_refs = len(refs)
     rope_img = _cached(
         cache,

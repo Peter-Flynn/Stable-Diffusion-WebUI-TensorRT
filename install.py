@@ -13,7 +13,8 @@ logger = logging.getLogger("TensorRT")
 def installed_tensorrt():
     found = []
     for dist in metadata.distributions():
-        name = (dist.metadata.get("Name") or "").lower().replace("_", "-")
+        meta = dist.metadata
+        name = ((meta.get("Name") if meta is not None else None) or "").lower().replace("_", "-")
         match = re.fullmatch(r"(tensorrt(?:-cu\d+)?)(-bindings)?", name)
         if match:
             raw_ver = dist.version or ""
@@ -48,9 +49,11 @@ def _install_onnx():
     np_pin = [f'"numpy=={np_ver}"'] if np_ver else []
     pb_pin = []
     if pb_ver:
-        major = int(re.findall(r"\d+", pb_ver)[0])
-        if major >= 4 or sys.version_info < (3, 13):
-            pb_pin = [f'"protobuf<{major + 1}"']
+        nums = re.findall(r"\d+", pb_ver)
+        if nums:
+            major = int(nums[0])
+            if major >= 4 or sys.version_info < (3, 13):
+                pb_pin = [f'"protobuf<{major + 1}"']
     try:
         launch.run_pip(" ".join(["install", "onnx", *np_pin, *pb_pin]), "onnx", live=True)
     except Exception:

@@ -9,7 +9,7 @@ from .. import arch as arch_mod
 from . import diagnostics, feeds, guards, torch_fallback, trt_model
 from .. import common, compat, profiles, store
 from ..build import quant
-from ..dit import specs as dit_specs
+from ..dit import models as dit, specs as dit_specs
 from ..engine import gpu, refits, working
 from ..speed import bcv, dit_math, dit as dit_speed, fresh, unet as speed
 from ..common import logger, notify
@@ -59,17 +59,14 @@ def took_key(model: TrtModel, x, unet_batch: int = None, *, has_control: bool = 
     return (batch, h, w)
 
 
-def call_bytes_for(arch, patcher, batch: int, h: int, w: int, precision=None) -> int:
-    return working.call_bytes(arch, patcher, batch, w * arch.downscale, h * arch.downscale, precision=precision)
-
-
 def call_vram(model: TrtModel, patcher, x, unet_batch: int = None, *, with_took: bool = True) -> int:
     arch = model.record.arch
     has_ctrl = not arch.is_dit and getattr(patcher, "controlnet_linked_list", None) is not None
     key = took_key(model, x, unet_batch=unet_batch, has_control=has_ctrl)
-    cb = call_bytes_for(arch, patcher, *key[:3], model.record.precision)
-    if len(key) > 3 and isinstance(key[3], int) and key[1] * key[2] > 0:
-        cb = int(cb * (key[1] * key[2] + key[3]) / (key[1] * key[2]))
+    batch, h, w = key[:3]
+    cb = working.call_bytes(arch, patcher, batch, w * arch.downscale, h * arch.downscale, precision=model.record.precision)
+    if len(key) > 3 and isinstance(key[3], int) and h * w > 0:
+        cb = int(cb * (h * w + key[3]) / (h * w))
     return max(cb, model.took.get(key, 0)) if with_took else cb
 
 
@@ -136,11 +133,12 @@ def call_bytes(model: TrtModel, x, unet_batch: int = None, *, has_control: bool 
         return cache[key]
     act = model.engine.estimate_activation_bytes(profile, shapes, torch.cuda.current_stream(model.load_device).cuda_stream)
     io = model.engine.io_bytes()
+    # ref_kv is already accounted for in extra_call_vram() via moss_ref_kv_bytes.
     if has_control:
-        io_total = sum(io.values())
+        io_total = sum(v for k, v in io.items() if k != "ref_kv")
     else:
         ctrl_io = [v for k, v in io.items() if k.startswith("ctrl_")]
-        io_total = sum(v for k, v in io.items() if not k.startswith("ctrl_")) + max(ctrl_io, default=0)
+        io_total = sum(v for k, v in io.items() if k != "ref_kv" and not k.startswith("ctrl_")) + max(ctrl_io, default=0)
     total = act + io_total
     if cache is not None:
         if len(cache) >= 32:
@@ -183,7 +181,7 @@ def fits(model: TrtModel, p: "Pass", x, unet_batch: int = None):
                 )
                 return
         elif model.loaded and model.shallow_loaded:
-            shallow_est = model._serialized_size("shallow") + (model.shallow.extra if model.shallow is not None else 0)
+            shallow_est = model._serialized_size("shallow") + (model.shallow.total_extra if model.shallow is not None else 0)
             if max(0, held - shallow_est) + common.padded(calls) <= room:
                 _drop_shallow_for_vram(model, p)
                 held = model.loaded_size()
@@ -319,10 +317,7 @@ def run_torch_side_call(p: "Pass", call, x, cond_or_uncond):
         return _done(call())
     except torch.cuda.OutOfMemoryError as e:
         common.clear_traceback(e)
-        if p._torch_partial:
-            if not p._torch_mode:
-                p._no_coexist = True
-            p._unload_torch_weights()
+        if p._drop_coexist_torch():
             try:
                 return _done(call())
             except torch.cuda.OutOfMemoryError as e2:
@@ -333,9 +328,6 @@ def run_torch_side_call(p: "Pass", call, x, cond_or_uncond):
 
 
 class Pass(torch_fallback.TorchFallbackMixin):
-    _ctrl_slots = ()
-    _cnet_models = ()
-
     def __init__(self, records: list, patcher, x, hacks: bool = False):
         self.patcher = patcher
         model = patcher.model
@@ -351,7 +343,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         if hacks:
             try:
                 if arch.is_dit:
-                    if dit_specs.out_channels(model.diffusion_model, arch) == arch.in_channels:
+                    if (arch.out_channels or arch.in_channels) == arch.in_channels:
                         self.dit_speed = dit_speed.DiTSchedule(compat.model_sampling(model), *diagnostics.speed_settings())
                     else:
                         logger.debug(f"Disabled TensorRT Speed Hacks for {arch.name} (in_channels != out_channels).")
@@ -541,8 +533,11 @@ class Pass(torch_fallback.TorchFallbackMixin):
         )
 
     def _sync_model(self, model: TrtModel, *, run_sync: bool = True):
+        had_shallow = model.shallow_loaded
         if run_sync:
             model.sync(keep_act_scales=self._lora_transitioned)
+        if had_shallow and not model.shallow_loaded:
+            self._no_shallow.add(model.record.key)
         uuid = getattr(self.patcher, "patches_uuid", None)
         if uuid is not None:
             self._synced[model.record.key] = (uuid, model.shallow_loaded)
@@ -587,6 +582,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     common.register(model)
             finally:
                 model._keep_act_scales = False
+            if not was_loaded and want_shallow and not model.shallow_loaded:
+                self._no_shallow.add(record.key)
             freshly_synced = getattr(model, "_sync_seq", 0) != sync_before
             if was_loaded and not trt_model.is_most_recent(record.key):
                 refits.used(record.key)
@@ -609,6 +606,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 with torch.inference_mode():
                     model.load_shallow(keep_act_scales=self._lora_transitioned)
             except Exception as e:
+                self._no_shallow.add(record.key)
                 notify(f"Couldn't load the Speed Hacks part of the {model.name}, so it runs without Speed Hacks: {e}")
             else:
                 if uuid is not None and model.shallow_loaded:
@@ -871,10 +869,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
             self.weights.refresh(keep_act_scales=True)
             self._synced.clear()
             self._lora_synced.clear()
-            if self.schedule is not None:
-                self.schedule.reset_weights()
-            if self.dit_speed is not None:
-                self.dit_speed.reset_weights()
+            if self._sched is not None:
+                self._sched.reset_weights()
 
     def _select_and_load(self, x, b: int, h: int, w: int, ctx_len: int, cur_shape: tuple, edit_kw: dict, refs, resumed_choice):
         ds = self.arch.downscale
@@ -932,8 +928,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     elif self._torch_partial:
                         need_t = max(0, self._need_for(target, want_shallow, (padded, h, w)) - trt_model.arena_bytes(target))
                         if common.obtainable(target.load_device, keep=[target, self.patcher, *self._cnet_models], engines=False, at_least=need_t) < need_t:
-                            self._no_coexist = True
-                            self._unload_torch_weights()
+                            self._drop_coexist_torch()
                     self._activate(record, x, padded=padded, call_shape=(padded, h, w), fit=prev_model is None)
                     did_sync = True
                 except Exception as e:
@@ -1009,7 +1004,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         exp_tok = dit_specs.dit_core_tokens(self.arch.kind, feed)
         cd = self.dit_speed.prepare_core_delta(dit_plan, groups=groups, dtype=self.model.model_dtype(), expected_tokens=exp_tok)
         if cd is not None and padded_cur > b_cur:
-            cd = cd.repeat(-(-padded_cur // b_cur), 1, 1)[:padded_cur].contiguous()
+            cd = dit.match_batch(cd, padded_cur).contiguous()
         return cd
 
     def _run_dit_speed(
@@ -1056,12 +1051,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     if res is not None:
                         return res, None, None
                     dit_plan = None
-            elif mode == "shallow" and self.model.shallow_loaded:
-                feed_s = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds, skip_blocks=skip_blocks, profile=profile)
-                cd = self._prep_core_delta(dit_plan, feed_s, b, padded)
-                if cd is not None:
-                    dit_shallow_run = (feed_s, cd)
-            elif mode in ("batched_cfg_drop", "batched_fastercache", "batched_shallow_cfg"):
+            try_shallow = mode == "shallow"
+            if mode in ("batched_cfg_drop", "batched_fastercache", "batched_shallow_cfg"):
                 run_groups = [(gi, slc, bkey) for gi, (slc, bkey, is_u, _) in enumerate(dit_plan["groups"]) if not is_u]
                 synth_groups = [gi for gi, (_, _, is_u, _) in enumerate(dit_plan["groups"]) if is_u]
                 if run_groups and synth_groups:
@@ -1089,6 +1080,13 @@ class Pass(torch_fallback.TorchFallbackMixin):
                             if cd_sub is None:
                                 mode = dit_plan["cfg_kind"]
                         batched_cfg = (mode, run_groups, synth_groups, b_sub, sub_profile, feed_sub, cd_sub)
+                    elif mode == "batched_shallow_cfg" and dit_plan.get("shallow_fallback"):
+                        try_shallow = True
+            if try_shallow and self.model.shallow_loaded:
+                feed_s = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds, skip_blocks=skip_blocks, profile=profile)
+                cd = self._prep_core_delta(dit_plan, feed_s, b, padded)
+                if cd is not None:
+                    dit_shallow_run = (feed_s, cd)
         if dit_shallow_run is not None and self.dit_speed is not None:
             feed_s, cd_s = dit_shallow_run
             out_raw = self._infer_with_room({**feed_s, "core_delta": cd_s}, profile, stream, vol=b * h * w, dit_shallow=True)
@@ -1296,7 +1294,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
             )
         if not self._infotext_noted:
             self._infotext_noted = True
-            diagnostics.write_infotext_pass(mode=diagnostics.SPEED_HACKS if self._sched is not None else diagnostics.AUTOMATIC, precision=prec)
+            # Start as Automatic; Pass.end() upgrades infotext to Speed Hacks via note_speed_hacks() only when hacks actually fire.
+            diagnostics.write_infotext_pass(mode=diagnostics.AUTOMATIC, precision=prec)
 
     def _infer_with_room(self, feed, profile, stream, hack=None, vol: int = 0, *, capture_core: list = None, dit_shallow: bool = False):
         try:
@@ -1306,17 +1305,14 @@ class Pass(torch_fallback.TorchFallbackMixin):
             dev = self.model.load_device
             before_free = common.free(dev)
             self.model.engine.release_activations()
-            unloaded_torch = self._torch_partial
-            if self._torch_partial:
-                self._no_coexist = True
-            self._unload_torch_weights()
+            unloaded_torch = self._drop_coexist_torch()
             active_other = [
                 m for m in trt_model._models.values()
                 if m is not self.model and m.loaded and (self._eval_id - self._engine_eval.get(m.record.key, -99)) <= 2
             ]
             # Evict non-engine models (CLIP/VAE) and stale engines first while keeping active engines of this pass resident.
             if active_other:
-                freed = trt_model.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models, *active_other), soft=True)
+                freed = common.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models, *active_other), soft=True)
                 if unloaded_torch or freed or common.free(dev) > before_free:
                     try:
                         return self._infer(feed, profile, stream, hack, retry=False, capture_core=capture_core, dit_shallow=dit_shallow)
@@ -1324,7 +1320,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                         common.clear_traceback(e1)
                         self.model.engine.release_activations()
             active_before = {m.record.key: m for m in active_other if m.loaded}
-            trt_model.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models), soft=True)
+            common.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models), soft=True)
             evicted = [k for k, m in active_before.items() if not m.loaded]
             if evicted and self._anchor is not None and (self._eval_id - self._last_anchor_eval) <= 2:
                 self._note_evictions(evicted, self.model.record, vol)
@@ -1341,6 +1337,15 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     self.started.ran_full()
                 if hack:
                     hack.clear()
+                if self.model is not None and self.model.shallow_loaded:
+                    self.model.engine.release_activations()
+                    _drop_shallow_for_vram(self.model, self)
+                    if self.schedule is not None:
+                        self.drop_speed_hacks("Speed Hacks ran out of VRAM")
+                    try:
+                        return self._infer(feed, profile, stream, None, retry=True, capture_core=None)
+                    except torch.cuda.OutOfMemoryError as e2:
+                        common.clear_traceback(e2)
                 self.fall_back("The engine ran out of VRAM")
 
     def _infer(self, feed, profile, stream, hack=None, retry: bool = False, *, capture_core: list = None, dit_shallow: bool = False):
@@ -1369,7 +1374,10 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     hack.clear()
                 if retry:
                     self.model.engine.release_activations()
-                    common.mm().soft_empty_cache(force=True)
+                    if self.model.shallow_loaded:
+                        _drop_shallow_for_vram(self.model, self)
+                    else:
+                        common.mm().soft_empty_cache(force=True)
             engine_mod.LOGGER.clear()
             failures = gpu.failures()
             outputs = self.model.engine.infer(feed, profile, stream)

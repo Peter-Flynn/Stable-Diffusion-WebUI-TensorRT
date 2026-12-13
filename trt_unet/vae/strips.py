@@ -880,7 +880,7 @@ class Decode:
             elif self.device.type == "cuda":
                 need = t.numel() * t.element_size() * 2 + (64 << 20)
                 with contextlib.suppress(Exception):
-                    if common._free_now(self.device, trim_cache=False) >= need:
+                    if common.free(self.device, trim=False) >= need:
                         return t.to(self.device, non_blocking=True).permute(1, 0, 2).unsqueeze(0).contiguous()
         out = torch.empty((1, t.shape[1], t.shape[0], t.shape[2]), dtype=t.dtype, device=target_dev)
         out[0].copy_(t.permute(1, 0, 2))

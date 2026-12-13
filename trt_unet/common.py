@@ -207,8 +207,16 @@ def trt_tag(version: str = None) -> str:
     return "trt" + ".".join((version or trt_version()).split(".")[:2])
 
 
+def same_env(meta: dict) -> bool:
+    try:
+        return meta["gpu"] == gpu_tag() and trt_tag(meta["trt"]) == trt_tag()
+    except Exception:
+        return False
+
+
 _json = {}
 _json_lock = threading.Lock()
+_JSON_CACHE_MAX = 256
 
 
 def read_json(path: str):
@@ -216,13 +224,28 @@ def read_json(path: str):
     # is a new file renamed into place, so (inode, mtime, size) identifies a version. The returned dict is shared:
     # never mutate it.
     with _json_lock:
-        stat = os.stat(path)
+        try:
+            stat = os.stat(path)
+        except OSError:
+            _json.pop(path, None)
+            raise
         version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
         cached = _json.get(path)
-        if cached is None or cached[0] != version:
+        if cached is not None and cached[0] == version:
+            _json.pop(path, None)
+            _json[path] = cached
+            return cached[1]
+        try:
             with open(path, encoding="utf-8") as f:
-                cached = _json[path] = (version, json.load(f))
-        return cached[1]
+                data = json.load(f)
+        except (OSError, ValueError):
+            _json.pop(path, None)
+            raise
+        _json.pop(path, None)
+        while len(_json) >= _JSON_CACHE_MAX:
+            _json.pop(next(iter(_json)))
+        _json[path] = (version, data)
+        return data
 
 
 def write_json(path: str, data, indent=1):
@@ -240,6 +263,14 @@ def write_json(path: str, data, indent=1):
         with contextlib.suppress(OSError):
             os.remove(tmp)
         raise
+
+
+class DummyModel:
+    # Placeholder .model stub for ManagedModel subclasses (TrtModel, VaeModel).
+    gguf_baked = True
+
+    def parameters(self):
+        return iter(())
 
 
 class ManagedModel:
@@ -415,6 +446,25 @@ def register(model):
     entry.model_load()
     entry.currently_used = True
     m.current_loaded_models.insert(0, entry)
+
+
+@inference_mode
+def unregister(model):
+    m = mm()
+    for i in reversed(range(len(m.current_loaded_models))):
+        if m.current_loaded_models[i].model is model:
+            m.current_loaded_models.pop(i).model_unload()
+    model.detach()
+
+
+def free_all(device, keep_loaded=(), *, soft: bool = False):
+    with evictable():
+        freed = inference_mode(mm().free_memory)(sys.maxsize // 2, device, keep_loaded=list(keep_loaded))
+    if soft:
+        mm().soft_empty_cache(force=True)
+    else:
+        trim()
+    return freed
 
 
 def make_room(nbytes: int, device, keep_loaded=()) -> int:

@@ -305,10 +305,7 @@ class Record:
 
     @property
     def same_env(self) -> bool:
-        try:
-            return self.meta["gpu"] == common.gpu_tag() and common.trt_tag(self.meta["trt"]) == common.trt_tag()
-        except Exception:
-            return False
+        return common.same_env(self.meta)
 
     @property
     def loadable(self) -> bool:
@@ -451,6 +448,8 @@ def save(arch: Arch, plan_tmp: str, meta: dict, shallow_tmp: str = None) -> Reco
 
 
 def wanted_keys(profiles: list, mode_: str, precision: str = None) -> set:
+    if not profiles:
+        return set()
     base = {merged_key(profiles)} if mode_ == MERGED else {profile_key(p) for p in profiles}
     return {f"{precision}-{k}" for k in base} if precision else base
 
@@ -462,6 +461,8 @@ def _remove_engine(base: str):
 
 
 def keep_only(arch_id: str, profiles: list, mode_: str, *, precision: str = None, keep_other_precisions: bool = None) -> int:
+    if profiles and precision not in quant.EXPLICIT_PRECISIONS:
+        raise ValueError(f"keep_only with non-empty profiles requires an explicit precision, got {precision!r}")
     position = {profile_key(p): i for i, p in enumerate(profiles)}
     wanted = wanted_keys(profiles, mode_, precision=precision)
     keep_others = keep_precisions() if keep_other_precisions is None else bool(keep_other_precisions)

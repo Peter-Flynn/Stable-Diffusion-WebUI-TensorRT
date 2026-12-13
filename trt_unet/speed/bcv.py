@@ -25,6 +25,7 @@ _BLOCKING_MODEL_OPTS = (
     "sampler_calc_cond_batch_function",
     "sampler_cfg_function",
     "sampler_post_cfg_function",
+    "conditioning_modifiers",
 )
 
 
@@ -57,17 +58,6 @@ def lam_coord(sigma: float, *, is_flow: bool) -> float:
     return -math.log(max(float(sigma), 1e-5))
 
 
-def spectral_combine(lf_part: torch.Tensor, hf_part: torch.Tensor, cutoff: float = dit_math.FREQCA_CUTOFF) -> torch.Tensor:
-    lf4, was_5d = _squeeze_5d(lf_part.float())
-    hf4, _ = _squeeze_5d(hf_part.float())
-    h, w = lf4.shape[-2], lf4.shape[-1]
-    if h < 4 or w < 4:
-        return _unsqueeze_5d(hf4, was_5d)
-    m_lf = dit_math._lf_mask(h, w, cutoff, lf4.device)
-    out4 = hf4 + torch.fft.irfft2(m_lf * torch.fft.rfft2(lf4 - hf4), s=(h, w))
-    return _unsqueeze_5d(out4, was_5d)
-
-
 def bcv_causal(lams: list, vals: list, lam_t: float) -> torch.Tensor:
     if len(vals) == 1:
         return vals[-1]
@@ -75,7 +65,7 @@ def bcv_causal(lams: list, vals: list, lam_t: float) -> torch.Tensor:
     if abs(dl) < 1e-6:
         return vals[-1]
     s = max(-1.5, min(1.5, (lam_t - lams[-1]) / dl))
-    return spectral_combine(vals[-1], vals[-1] + s * (vals[-1] - vals[-2]))
+    return dit_math.spectral_combine(vals[-1], vals[-1] + s * (vals[-1] - vals[-2]))
 
 
 def bcv_rts(lams_a: list, vals_a: list, lam_b: float, val_b: torch.Tensor, lam_t: float) -> torch.Tensor:
@@ -85,7 +75,8 @@ def bcv_rts(lams_a: list, vals_a: list, lam_b: float, val_b: torch.Tensor, lam_t
         return val_a
     tau = max(0.0, min(1.0, (lam_t - lam_a) / denom))
     lf_lin = (1.0 - tau) * val_a + tau * val_b
-    if len(lams_a) >= 2 and abs(lam_a - lams_a[-2]) > 1e-6:
+    dl0 = (lam_a - lams_a[-2]) if len(lams_a) >= 2 else 0.0
+    if abs(dl0) > 1e-6 and denom * dl0 > 0.0:
         l0, l1, l2 = lams_a[-2], lam_a, lam_b
         w0 = max(-0.35, min(0.35, ((lam_t - l1) * (lam_t - l2)) / ((l0 - l1) * (l0 - l2))))
         w1 = ((lam_t - l0) * (lam_t - l2)) / ((l1 - l0) * (l1 - l2))
@@ -93,7 +84,7 @@ def bcv_rts(lams_a: list, vals_a: list, lam_b: float, val_b: torch.Tensor, lam_t
         rem = 1.0 - w0
         s12 = w1 + w2
         w1, w2 = (w1 * (rem / s12), w2 * (rem / s12)) if abs(s12) > 1e-6 else (rem * (1.0 - tau), rem * tau)
-        return spectral_combine(lf_lin, w0 * vals_a[-2] + w1 * val_a + w2 * val_b)
+        return dit_math.spectral_combine(lf_lin, w0 * vals_a[-2] + w1 * val_a + w2 * val_b)
     return lf_lin
 
 
@@ -110,13 +101,13 @@ def _sssi_rings(h: int, w: int, n_rings: int, device) -> tuple:
     if n_bins <= _PROJ_MAX_BINS:
         proj = torch.zeros(n_rings, n_bins, device=device, dtype=torch.float32)
         proj.scatter_(0, idx_flat.unsqueeze(0), pw_2d.unsqueeze(0))
-        return idx, idx_flat, pw_2d, proj, dof
+        return idx, idx_flat, pw_2d, proj.t().contiguous(), dof
     return idx, idx_flat, pw_2d, None, dof
 
 
-def _ring_sum(vals: torch.Tensor, n_rings: int, idx_flat: torch.Tensor, pw_2d: torch.Tensor, proj) -> torch.Tensor:
-    if proj is not None:
-        return vals @ proj.t()
+def _ring_sum(vals: torch.Tensor, n_rings: int, idx_flat: torch.Tensor, pw_2d: torch.Tensor, proj_t) -> torch.Tensor:
+    if proj_t is not None:
+        return vals @ proj_t
     out = torch.zeros((vals.shape[0], n_rings), device=vals.device, dtype=torch.float32)
     out.scatter_add_(1, idx_flat.unsqueeze(0).expand(vals.shape[0], -1), vals * pw_2d.unsqueeze(0))
     return out
@@ -157,30 +148,25 @@ def sssi_stein_midhf(
     if h < 8 or w < 8:
         return y_chord
     r_ratio = sigma_down / sigma_cur
-    ref4 = r_ratio * x4 + (1.0 - r_ratio) * dc4
-    idx, idx_flat, pw_2d, proj, dof = _sssi_rings(h, w, n_rings, y4.device)
+    idx, idx_flat, pw_2d, proj_t, dof = _sssi_rings(h, w, n_rings, y4.device)
     fx = torch.fft.rfft2(x4, norm="ortho")
     fdc = torch.fft.rfft2(dc4, norm="ortho")
     fy = torch.fft.rfft2(y4, norm="ortho")
-    fref = torch.fft.rfft2(ref4, norm="ortho")
+    fref = r_ratio * fx + (1.0 - r_ratio) * fdc
     cross = (fx.real * fdc.real + fx.imag * fdc.imag).sum(dim=1).reshape(b, -1)
     y_pow = (fy.real.square() + fy.imag.square()).sum(dim=1).reshape(b, -1)
     ref_pow = (fref.real.square() + fref.imag.square()).sum(dim=1).reshape(b, -1)
-    e_x0 = _ring_sum(cross, n_rings, idx_flat, pw_2d, proj)
+    rings_all = _ring_sum(torch.cat((cross, y_pow, ref_pow), dim=0), n_rings, idx_flat, pw_2d, proj_t)
+    e_x0, e_y, e_ref = rings_all[:b], rings_all[b : 2 * b], rings_all[2 * b :]
     if is_flow:
         e_x0 = e_x0 / alpha_cur
     e_x0 = e_x0.clamp_min(0.0)
     # Guard against high-CFG / DeepCache runaway: never inject energy into rings where y_chord already meets e_shell.
-    e_cur = torch.maximum(
-        _ring_sum(y_pow, n_rings, idx_flat, pw_2d, proj),
-        _ring_sum(ref_pow, n_rings, idx_flat, pw_2d, proj),
-    ).clamp_min(1e-8)
+    e_cur = torch.maximum(e_y, e_ref).clamp_min(1e-8)
     e_shell = (alpha_down * alpha_down) * e_x0 + (sigma_down * sigma_down) * (c * dof).unsqueeze(0)
-    g = torch.sqrt((e_shell / e_cur).clamp_min(1e-6)).clamp(1.0, g_max)
-    g[:, :SSSI_MIN_RING] = 1.0
-    if strength < 1.0:
-        g = 1.0 + strength * (g - 1.0)
-    out4 = torch.fft.irfft2(fref * g[:, idx].unsqueeze(1), s=(h, w), norm="ortho") + (y4 - ref4)
+    dg = (torch.sqrt((e_shell / e_cur).clamp_min(1e-6)).clamp(1.0, g_max) - 1.0) * strength
+    dg[:, :SSSI_MIN_RING] = 0.0
+    out4 = y4 + torch.fft.irfft2(fref * dg[:, idx].unsqueeze(1), s=(h, w), norm="ortho")
     return _unsqueeze_5d(out4, was_5d).to(orig_dtype)
 
 
@@ -210,7 +196,6 @@ def plan_bcv_schedule(
     allow_corrector: bool = False,
     allow_tail_drop: bool = True,
 ) -> dict:
-    # Produces strictly fixed-step anchor / tail / corrector sets calibrated to stay < Automatic wall-clock time.
     n = int(n_steps)
     q = float(quality)
     w_frac = max(0.0, min(1.0, float(warmup)))
@@ -246,6 +231,8 @@ def plan_bcv_schedule(
 
     anchors = set(range(head_end))
     anchors.update(i for i in range(head_end, mid_end) if (i - head_end) % 2 == 1)
+    if tail_from is not None and mid_end > head_end and (mid_end - head_end) % 2 == 1:
+        anchors.add(mid_end - 1)  # close the final mid bridge before tail_from so no cond_only step goes unsmoothed
     anchors.update(tail_anchors)
 
     corr_steps = set()
@@ -278,7 +265,6 @@ def _ancestral_step(sigma_from: float, sigma_to: float, eta: float) -> tuple:
 
 
 def _euler_step_params(eff_kind: str, sc: float, sn: float, eta: float, is_flow: bool) -> tuple:
-    # Returns (s_down, s_up, scale_rf, sssi_flow).
     if eff_kind == "euler":
         return sn, 0.0, 1.0, is_flow
     if eff_kind == "euler_ancestral":
@@ -294,12 +280,11 @@ def _euler_step_params(eff_kind: str, sc: float, sn: float, eta: float, is_flow:
 def _dpm2m_step(xv: torch.Tensor, dv: torch.Tensor, od, sc: float, sn: float, sp) -> torch.Tensor:
     if sn <= 0.0 or sc <= 0.0:
         return dv
-    tc = -math.log(max(sc, 1e-6))
-    tn = -math.log(max(sn, 1e-6))
+    tc, tn = -math.log(sc), -math.log(sn)
     h = tn - tc
-    if od is None or sp is None or abs(h) < 1e-8:
+    if od is None or sp is None or sp <= 0.0 or abs(h) < 1e-8:
         return (sn / sc) * xv - math.expm1(-h) * dv
-    r = (tc - (-math.log(max(sp, 1e-6)))) / h
+    r = (tc - (-math.log(sp))) / h
     if abs(r) < 1e-6:
         return (sn / sc) * xv - math.expm1(-h) * dv
     den_d = (1.0 + 1.0 / (2.0 * r)) * dv - (1.0 / (2.0 * r)) * od
@@ -309,10 +294,10 @@ def _dpm2m_step(xv: torch.Tensor, dv: torch.Tensor, od, sc: float, sn: float, sp
 def _etd2rk_step(xv: torch.Tensor, d1: torch.Tensor, d2: torch.Tensor, sc: float, sn: float) -> torch.Tensor:
     if sn <= 0.0 or sc <= 0.0:
         return d1
-    tc = -math.log(max(sc, 1e-6))
-    tn = -math.log(max(sn, 1e-6))
-    h = max(tn - tc, 1e-6)
+    h = -math.log(sn) - (-math.log(sc))
     phi1 = -math.expm1(-h)
+    if abs(h) < 1e-6:
+        return (sn / sc) * xv + phi1 * d1
     phi2 = 1.0 - phi1 / h
     return (sn / sc) * xv + (phi1 - phi2) * d1 + phi2 * d2
 
@@ -382,25 +367,29 @@ def _is_plain_cond_pair(cond, uncond, model_options: dict) -> bool:
     )
 
 
-def _read_effective_cfg(model, extra_args: dict):
-    c_scale = (extra_args or {}).get("cond_scale")
+def _read_effective_cfg(model, extra_args: dict = None, *, cond_scale=None, multi_max: bool = False):
+    c_scale = cond_scale if cond_scale is not None else (extra_args or {}).get("cond_scale")
     if c_scale is None:
         c_scale = getattr(model, "cfg", None)
         if c_scale is None:
             c_scale = getattr(getattr(model, "inner_model", None), "cfg", None)
     proc = getattr(model, "p", None)
     if proc is not None:
-        if getattr(proc, "is_hr_pass", False) and (hr_cfg := getattr(proc, "hr_cfg", None)) is not None:
+        if getattr(proc, "is_hr_pass", False) and (hr_cfg := getattr(proc, "hr_cfg", None)):
             c_scale = hr_cfg
         if getattr(model, "_refiner_pass", False) and (ref_cfg := getattr(proc, "refiner_cfg", None)):
             c_scale = ref_cfg
     if (ref_scale := getattr(model, "_refiner_cfg_scale", None)) is not None:
         c_scale = ref_scale
-    mult_raw = getattr(model, "cond_scale_miltiplier", None)
-    mult = 1.0 if mult_raw is None else float(mult_raw)
     try:
+        mult_raw = getattr(model, "cond_scale_miltiplier", None)
+        mult = 1.0 if mult_raw is None else float(mult_raw)
         if isinstance(c_scale, torch.Tensor):
-            return float(c_scale.reshape(-1)[0].item()) * mult if c_scale.numel() == 1 else None
+            if c_scale.numel() == 1:
+                return float(c_scale.reshape(-1)[0].item()) * mult
+            if multi_max and c_scale.numel() > 1:
+                return float(c_scale.max().item()) * mult
+            return None
         return float(c_scale) * mult if c_scale is not None else None
     except (TypeError, ValueError):
         return None
@@ -414,7 +403,6 @@ def _has_active_refiner(model) -> bool:
 
 
 class BcvController:
-    # Active per-sampling-loop controller mediating between the k_diffusion sampler wrapper and calc_cond_uncond_batch.
     def __init__(self):
         self.reset()
 
@@ -432,7 +420,6 @@ class BcvController:
         self.sssi_calls = 0
 
     def handle_calc_cond(self, original, model, cond, uncond, x_in, timestep, model_options, *, list_return: bool = False):
-        # Unified hook for Forge Neo calc_cond_uncond_batch (tuple) and reForge calc_cond_batch (list).
         def _call(c, u):
             return original(model, [c, u], x_in, timestep, model_options) if list_return else original(model, c, u, x_in, timestep, model_options)
 
@@ -444,8 +431,9 @@ class BcvController:
         try:
             if mode == "passive_sssi":
                 res = _call(cond, uncond)
-                oc = res[0]
-                self.last_dc = oc.float().detach() if isinstance(oc, torch.Tensor) else None
+                if cond:
+                    oc = res[0]
+                    self.last_dc = oc.float().detach() if isinstance(oc, torch.Tensor) else None
                 return res
 
             if not _is_plain_cond_pair(cond, uncond, model_options) or (
@@ -552,6 +540,8 @@ class BcvController:
         if not use_bcv and sssi_str <= 0.0:
             return original(*orig_args, **orig_kwargs)
 
+        # Single D2H read avoids 2 GPU syncs per step inside the sampler loop.
+        sig_vals = sigmas.detach().float().cpu().tolist()
         s_in = x.new_ones([x.shape[0]])
         eff_s_noise = s_noise * rf_noise_scale if eff_kind == "euler_ancestral_RF" else s_noise
         is_anc = eff_kind in ("euler_ancestral", "euler_ancestral_RF")
@@ -592,9 +582,10 @@ class BcvController:
                 yc = xv + ((xv - den) / sc) * (s_down - sc)
                 dc_eff = dc
             if sssi_active and dc_eff is not None and s_down > 0.0:
-                yc = sssi_stein_midhf(yc, xv, dc_eff, sc, s_down, is_flow=sssi_flow, strength=sssi_w)
-                if count_sssi:
+                yc_out = sssi_stein_midhf(yc, xv, dc_eff, sc, s_down, is_flow=sssi_flow, strength=sssi_w)
+                if count_sssi and yc_out is not yc:
                     self.sssi_calls += 1
+                yc = yc_out
             if scale_rf != 1.0:
                 yc = scale_rf * yc
             if s_up > 0.0 and z is not None:
@@ -604,13 +595,13 @@ class BcvController:
         self.reset()
         self.expected_model = pass_obj.patcher.model
 
-        # Passive SSSI-only path (q < 1.0, or q > 1.0 with CFG <= 1.01 on Euler / Euler a / Euler a RF).
         if not use_bcv:
-            self.mode = "passive_sssi"
             c_is_one = c_scale is not None and abs(c_scale - 1.0) <= 0.01
             try:
                 for i in trange_fn(n, disable=disable):
-                    sc, sn = float(sigmas[i]), float(sigmas[i + 1])
+                    sc, sn = sig_vals[i], sig_vals[i + 1]
+                    live = is_pass_live()
+                    self.mode = "passive_sssi" if live else "off"
                     self.last_dc = None
                     den = model(x, sigmas[i] * s_in, **extra_args)
                     _emit_cb(i, den)
@@ -618,7 +609,7 @@ class BcvController:
                     z_i = _draw_noise(i, sc, sn)
                     x = _integrate(
                         x, den, dc, None, None, sc, sn, z_i, None, None,
-                        sssi_active=is_pass_live(), sssi_w=sssi_str, count_sssi=True,
+                        sssi_active=live and is_pass_live(), sssi_w=sssi_str, count_sssi=True,
                     )
                 return x
             finally:
@@ -626,21 +617,35 @@ class BcvController:
                     pass_obj.note_bcv_stats(self.b2_calls, self.b1_calls, self.corr_calls, self.sssi_calls)
                 self.reset()
 
-        # Full Layer 2 BCV-RTS path (DiT q=1.0 identity, UNet/DiT q > 1.0 super-quality).
-        allow_tail_drop = float(sigmas[-1]) <= 1e-4
+        allow_tail_drop = sig_vals[-1] <= 1e-4
         plan = plan_bcv_schedule(
             n, warmup, tail, quality, is_dit=is_dit, allow_corrector=allow_corrector, allow_tail_drop=allow_tail_drop,
         )
         u_set = plan["u_anchors"]
         tail_from = plan["tail_from"]
         corr_set = plan["corr_steps"]
+        last_anchor = max((k for k in u_set if tail_from is None or k < tail_from), default=-1)
         use_sssi = eff_kind != "dpmpp_2m" and plan["sssi_strength"] > 0.0
         sssi_str = plan["sssi_strength"]
         has_refiner = _has_active_refiner(model)
 
         dd_l, dd_v = [], []
         b_state, bridge, bridge_prompt = None, [], None
+        last_prompt, prompt_changes = None, 0
         old_den = s_prev = None
+
+        def _note_prompt():
+            nonlocal last_prompt, prompt_changes
+            cur = get_prompt_sig()
+            if cur is not None and last_prompt is not None and cur != last_prompt:
+                prompt_changes += 1
+                dd_l.clear()
+                dd_v.clear()
+                if prompt_changes >= 2:
+                    self.aborted = True
+            if cur is not None:
+                last_prompt = cur
+            return cur
 
         def _corrector_call(xv, den, sc, sn, od, sp):
             if sc <= 0.0 or sn <= 0.0:
@@ -669,7 +674,7 @@ class BcvController:
         pass_obj.bcv_owns = True
         try:
             for i in trange_fn(n, disable=disable):
-                sc, sn = float(sigmas[i]), float(sigmas[i + 1])
+                sc, sn = sig_vals[i], sig_vals[i + 1]
                 live = is_pass_live() and not self.aborted
                 if not live:
                     bridge.clear()
@@ -700,16 +705,19 @@ class BcvController:
                         dd_l.clear()
                         dd_v.clear()
                         b_state = None
-                        x = _integrate(x, den, dc, None, None, sc, sn, z_i, old_den, s_prev, sssi_active=use_sssi, sssi_w=sssi_str, count_sssi=True)
+                        x = _integrate(
+                            x, den, dc, None, None, sc, sn, z_i, old_den, s_prev,
+                            sssi_active=use_sssi and is_pass_live() and not self.aborted, sssi_w=sssi_str, count_sssi=True,
+                        )
                         old_den, s_prev = den, sc
                         continue
                     dd = dc - du
-                    cur_prompt = get_prompt_sig()
-                    if bridge and dd_l and cur_prompt == bridge_prompt:
+                    cur_prompt = _note_prompt()
+                    if not self.aborted and bridge and dd_l and cur_prompt == bridge_prompt:
                         if eff_kind == "dpmpp_2m":
-                            xr, od_r, sp_r = b_state[0].clone(), b_state[1], b_state[2]
+                            xr, od_r, sp_r = b_state
                         else:
-                            xr, od_r, sp_r = b_state.clone(), None, None
+                            xr, od_r, sp_r = b_state, None, None
                         for (bs, bsn, bdc, bz, bc_scale) in bridge:
                             dd_r = bcv_rts(dd_l, dd_v, li, dd, lam_coord(bs, is_flow=is_flow))
                             den_r = (bdc + (bc_scale - 1.0) * dd_r).to(x.dtype)
@@ -718,25 +726,27 @@ class BcvController:
                         x = xr
                         if eff_kind == "dpmpp_2m":
                             old_den, s_prev = od_r, sp_r
-                    elif cur_prompt != bridge_prompt and bridge_prompt is not None:
-                        dd_l.clear()
-                        dd_v.clear()
                     bridge.clear()
                     b_state = None
                     bridge_prompt = cur_prompt
-                    dd_l.append(li)
-                    dd_v.append(dd)
-                    if len(dd_l) > 3:
-                        dd_l.pop(0)
-                        dd_v.pop(0)
+                    if not self.aborted:
+                        dd_l.append(li)
+                        dd_v.append(dd)
+                        if len(dd_l) > 2:
+                            dd_l.pop(0)
+                            dd_v.pop(0)
                     dc2 = den2 = None
                     if i in corr_set and sn > 0.0 and not has_refiner and is_pass_live() and not self.aborted:
                         dc2, den2 = _corrector_call(x, den, sc, sn, old_den, s_prev)
-                    x = _integrate(x, den, dc, dc2, den2, sc, sn, z_i, old_den, s_prev, sssi_active=use_sssi, sssi_w=sssi_str, count_sssi=True)
+                    x = _integrate(
+                        x, den, dc, dc2, den2, sc, sn, z_i, old_den, s_prev,
+                        sssi_active=use_sssi and is_pass_live() and not self.aborted, sssi_w=sssi_str, count_sssi=True,
+                    )
                     old_den, s_prev = den, sc
                 else:
-                    if not bridge and not is_tail:
-                        b_state = (x.clone(), old_den, s_prev) if eff_kind == "dpmpp_2m" else x.clone()
+                    can_bridge = not is_tail and i < last_anchor
+                    if not bridge and can_bridge:
+                        b_state = (x, old_den, s_prev) if eff_kind == "dpmpp_2m" else x
                         if bridge_prompt is None:
                             bridge_prompt = get_prompt_sig()
                     self.mode = "cond_only"
@@ -746,14 +756,17 @@ class BcvController:
                     _emit_cb(i, den)
                     dc = self.last_dc
                     z_i = _draw_noise(i, sc, sn)
-                    if not is_tail and dc is not None and not self.aborted and is_pass_live():
-                        if get_prompt_sig() != bridge_prompt:
-                            bridge.clear()
-                            b_state = None
-                        elif b_state is not None:
-                            cfg_step = _read_effective_cfg(model, extra_args)
-                            bridge.append((sc, sn, dc, z_i, c_scale if cfg_step is None else cfg_step))
-                    x = _integrate(x, den, dc, None, None, sc, sn, z_i, old_den, s_prev, sssi_active=use_sssi, sssi_w=sssi_str, count_sssi=True)
+                    cur_prompt = _note_prompt()
+                    if self.aborted or cur_prompt != bridge_prompt:
+                        bridge.clear()
+                        b_state = None
+                    elif can_bridge and dc is not None and b_state is not None and is_pass_live():
+                        cfg_step = _read_effective_cfg(model, extra_args)
+                        bridge.append((sc, sn, dc, z_i, c_scale if cfg_step is None else cfg_step))
+                    x = _integrate(
+                        x, den, dc, None, None, sc, sn, z_i, old_den, s_prev,
+                        sssi_active=use_sssi and is_pass_live() and not self.aborted, sssi_w=sssi_str, count_sssi=True,
+                    )
                     old_den, s_prev = den, sc
             return x
         finally:

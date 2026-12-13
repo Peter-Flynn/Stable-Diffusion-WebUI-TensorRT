@@ -110,6 +110,17 @@ class Logger(trt.ILogger):
 
 
 LOGGER = Logger()
+
+
+def is_oom(error, failures_before: int = None, *, failed: bool = False) -> bool:
+    return (
+        isinstance(error, torch.cuda.OutOfMemoryError)
+        or failed
+        or (failures_before is not None and gpu.failures() != failures_before)
+        or LOGGER.out_of_memory
+    )
+
+
 _runtime = None
 _set_aside = []  # runtimes replaced after an allocator failure, kept alive: engines may still belong to them
 
@@ -290,6 +301,10 @@ class Engine:
         self._graph_zero_slab = None
         self._bound_ptrs.clear()
 
+    @property
+    def total_extra(self) -> int:
+        return self.extra + (self._alt.extra if self._alt is not None else 0)
+
     def _drop_alt(self):
         alt, self._alt = self._alt, None
         if alt is not None:
@@ -399,14 +414,19 @@ class Engine:
     def _context(self):
         if self.context is None:
             LOGGER.clear()
+            err = None
             try:
                 with common.on_device(), self._taking():
                     self.context = self.engine.create_execution_context(trt.ExecutionContextAllocationStrategy.USER_MANAGED)
-            except Exception:
+            except torch.cuda.OutOfMemoryError:
                 self.context = None
+                raise
+            except Exception as e:
+                self.context = None
+                err = e
             if self.context is None:
-                said = f": {LOGGER.errors[-1]}" if LOGGER.errors else ""
-                raise RuntimeError(f"Could not create a TensorRT execution context{said}")
+                said = f": {LOGGER.errors[-1]}" if LOGGER.errors else (f": {err}" if err is not None else "")
+                raise RuntimeError(f"Could not create a TensorRT execution context{said}") from err
             if PROFILE:
                 try:
                     self._profiler = _LayerTimes(self.plan_path)  # TensorRT doesn't keep the Python object alive
@@ -736,7 +756,7 @@ class Engine:
                         try:
                             return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
                         except Exception as e:
-                            if not (isinstance(e, torch.cuda.OutOfMemoryError) or LOGGER.out_of_memory or gpu.failures() != failures):
+                            if not is_oom(e, failures):
                                 raise
                             common.clear_traceback(e)
                             self._drop_alt()
@@ -1096,12 +1116,13 @@ class _RefitSession:
                     and (1 << 20) <= nb <= dma_budget
                     and isinstance(b := self.source.base(name), torch.Tensor)
                     and not b.is_cuda
+                    and b.dtype == dt
                     and (self.stager.pin_nb >= nb or b.is_pinned())
                 ):
                     if est_device > 0 and est_device + nb > dma_budget:
                         break
                     est_device += nb
-                    dma_items.append((name, proto, dt))
+                    dma_items.append((name, proto, b))
                 else:
                     host_items.append((name, proto, dt))
                 self.seen_in_chunk.add(name)
@@ -1110,14 +1131,12 @@ class _RefitSession:
             for name, proto, dt in host_items:
                 self._put(name, proto, dt)
             has_dma = False
-            for name, proto, dt in dma_items:
-                raw = self.source.tensor(name, None, dt)
-                if not raw.is_cuda:
-                    g = self.stager.copy_to_gpu(raw)
-                    if g is not None:
-                        self._bind(name, proto, g, trt.TensorLocation.DEVICE)
-                        has_dma = True
-                        continue
+            for name, proto, raw in dma_items:
+                g = self.stager.copy_to_gpu(raw)
+                if g is not None:
+                    self._bind(name, proto, g, trt.TensorLocation.DEVICE)
+                    has_dma = True
+                    continue
                 self._bind_tensor(name, proto, raw)
             if gpu_items:
                 stage = lambda n: (None, None, None) if quant.is_any_scale_weight(n) else self.stager.stage(self.source.base(n), self.fast_map.get(n))

@@ -18,7 +18,7 @@ from . import diagnostics, guards, sampling, torch_fallback, trt_model
 from .. import common, compat
 from ..dit import specs as dit_specs
 from ..engine import refits, staging
-from ..speed import bcv
+from ..speed import bcv, dit_math, fresh
 from ..vae import strips, run as vae_run
 from ..common import logger, notify
 from .diagnostics import (  # noqa: F401 — public re-exports for ui/ & scripts/tensorrt_extension.py
@@ -69,6 +69,10 @@ def end_pass():
 def release_all(clear_ram_cache: bool = True):
     end_pass()
     bcv._sssi_rings.cache_clear()
+    dit_math._radial_freq_grid.cache_clear()
+    dit_math._lf_mask.cache_clear()
+    dit_math._parseval_weights.cache_clear()
+    fresh._TABLES_CACHE.clear()
     trt_model.release_models(clear_ram_cache=clear_ram_cache)
 
 
@@ -91,24 +95,24 @@ def _begin(records, hacks, patcher, x, prepare):
                     mm.load_models_gpu(cnet_models, memory_required=guards.controlnet_infer_bytes(patcher))
             except Exception as e:
                 logger.debug(f"Couldn't pre-load ControlNet models onto GPU: {e}")
-        # Pre-apply initial scheduled LoRA weights (at current progress during mid-generation refiner switches) to avoid double-refit.
-        start_t = float(_denoiser_state[3]) / float(_denoiser_state[2]) if (_denoiser_state is not None and _denoiser_state[2]) else 0.0
-        compat.apply_scheduled_lora_step0(patcher, start_t)
-        p = Pass(records, patcher, x, hacks)
-        p._diag_entry = diagnostics.new_pass_diag(
-            p.arch,
-            x,
-            backend="tensorrt",
-            precision=(records[0].precision if records else ""),
-            speed_hacks="active" if p._sched is not None else "off",
-        )
-        if p._deferred:
-            # Wrappers such as MultiDiffusion rewrite x into smaller tiles before the UNet runs: wait for the first
-            # actual UNet call so we load the tile engine directly instead of loading and immediately evicting the canvas one.
-            p._hold(patcher, *p._cnet_models)
-            return p
-        record = None
+        p = record = None
         try:
+            # Pre-apply initial scheduled LoRA weights (at current progress during mid-generation refiner switches) to avoid double-refit.
+            start_t = float(_denoiser_state[3]) / float(_denoiser_state[2]) if (_denoiser_state is not None and _denoiser_state[2]) else 0.0
+            compat.apply_scheduled_lora_step0(patcher, start_t)
+            p = Pass(records, patcher, x, hacks)
+            p._diag_entry = diagnostics.new_pass_diag(
+                p.arch,
+                x,
+                backend="tensorrt",
+                precision=(records[0].precision if records else ""),
+                speed_hacks="active" if p._sched is not None else "off",
+            )
+            if p._deferred:
+                # Wrappers such as MultiDiffusion rewrite x into smaller tiles before the UNet runs: wait for the first
+                # actual UNet call so we load the tile engine directly instead of loading and immediately evicting the canvas one.
+                p._hold(patcher, *p._cnet_models)
+                return p
             arch = p.arch
             b, _, h, w = arch.spatial(x.shape)
             h, w = guards.padded_hw(arch, h, w)
@@ -118,12 +122,20 @@ def _begin(records, hacks, patcher, x, prepare):
             record = p.slots[choice[0]][0]
             p._activate(record, x)
             diagnostics.update_pass_diag(p._diag_entry, engine=p.model.name, precision=record.precision)
-        except Exception as e:
+        except BaseException as e:
             if record is not None:
                 trt_model.drop_unloaded(record)
+            if not isinstance(e, Exception):
+                if p is not None:
+                    p._restore()
+                else:
+                    Pass._unwrap_attr(patcher.model, "memory_required")
+                    Pass._unwrap_attr(patcher.model, "apply_model")
+                raise
             why = str(e)
+            entry = p._diag_entry if (p is not None and p._diag_entry is not None) else diagnostics.new_pass_diag(records[0].arch if records else None, x, backend="pytorch")
             diagnostics.update_pass_diag(
-                p._diag_entry,
+                entry,
                 backend="pytorch",
                 fallback_stage="load",
                 fallback_category="oom" if isinstance(e, DoesNotFit) or "vram" in why.lower() else "load_error",
@@ -131,8 +143,12 @@ def _begin(records, hacks, patcher, x, prepare):
             )
             diagnostics.write_infotext_pass(mode="PyTorch fallback", fallback=why)
             notify(f"Couldn't run the engine ({e}), so this pass runs on PyTorch.", sampling.unexpected(e))
-            p.fallback = why
-            p.end()
+            if p is not None:
+                p.fallback = why
+                p.end()
+            else:
+                Pass._unwrap_attr(patcher.model, "memory_required")
+                Pass._unwrap_attr(patcher.model, "apply_model")
             torch_fallback.load_torch_unet(patcher, (x.shape[0] * 2, *x.shape[1:]))
             return None
     return p
@@ -180,9 +196,14 @@ def _wrap_forward(original):
                 p.fall_back("TensorRT engines can't apply ControlNet")
             return guards.check_transformer_options(p, opts, "UNet")
 
+        def _orig():
+            # Host UNet forward pops from control["input"/"middle"/"output"] lists in-place; copy lists so OOM retries see intact control tensors.
+            ctrl = {k: list(v) if isinstance(v, list) else v for k, v in control.items()} if isinstance(control, dict) else control
+            return original(self, x, timesteps, context, y, ctrl, transformer_options, **kwargs)
+
         return _dispatch_forward(
             self, x, transformer_options, (x, timesteps, context, y),
-            lambda: original(self, x, timesteps, context, y, control, transformer_options, **kwargs), _check,
+            _orig, _check,
             extra_conds={"control": control} if control is not None else None,
         )
 
@@ -212,7 +233,7 @@ def _wrap_dit_forward(original):
                 ec["ref_latents"] = list(refs)
                 if dyn_slots and "image_slots" not in ec:
                     ec["image_slots"] = list(dyn_slots)
-                if p.arch.kind == "moss_image":
+                if p.arch.kind == "moss_image" and isinstance(context, torch.Tensor) and context.ndim >= 2:
                     ec["f_offset"] = -context.shape[1] if moss_method != "index_timestep_zero_text_start" else 0
                 extra_conds = ec
             return _dispatch_forward(
@@ -234,7 +255,7 @@ def _wrap_prepare(original):
             _latest_sigmas = None
         records, hacks = sampling.engine_records(unet, x, sigmas=_latest_sigmas)
         if records is None:
-            with trt_model.evictable():
+            with common.evictable():
                 return original(unet, x, *args, **kwargs)
         _pass = _begin(records, hacks, unet, x, lambda u, v: original(u, v, *args, **kwargs))
         if _pass is not None and _denoiser_state is not None:
@@ -274,14 +295,8 @@ def _wrap_denoiser(original):
                 from modules import shared
 
                 state = shared.state
-                cond_scale = kwargs.get("cond_scale") if "cond_scale" in kwargs else (args[2] if len(args) >= 3 else None)
-                proc = getattr(self, "p", None)
-                if proc is not None and getattr(proc, "is_hr_pass", False) and (hr_cfg := getattr(proc, "hr_cfg", None)):
-                    cond_scale = hr_cfg
-                if getattr(self, "_refiner_pass", False) and proc is not None and (ref_cfg := getattr(proc, "refiner_cfg", None)):
-                    cond_scale = ref_cfg
-                if (ref_scale := getattr(self, "_refiner_cfg_scale", None)) is not None:
-                    cond_scale = ref_scale
+                raw_scale = kwargs.get("cond_scale") if "cond_scale" in kwargs else (args[2] if len(args) >= 3 else None)
+                cond_scale = bcv._read_effective_cfg(self, cond_scale=raw_scale, multi_max=True)
                 current_state = (int(self.step), self.total_steps, state.sampling_steps, state.sampling_step, x, sigma, cond_scale)
                 if p is not None and p.fallback is None and state.sampling_steps:
                     step_now = int(state.sampling_step)
@@ -352,6 +367,7 @@ def _wrap_vae(fn, role: str, op: str, arg_name: str, *, check_options: bool = Fa
                     if out is not None:
                         return out
                 except Exception as e:
+                    diagnostics.record_vae_event(op, "pytorch", reason=str(e))
                     notify(f"The VAE {role} engines failed ({e}), so this {op} runs on PyTorch.", e)
             return original(self, *args, **kwargs)
 
@@ -518,8 +534,12 @@ def _wrap_calc_cond_uncond_batch(original, *, allow_slg: bool = False):
 
 def _wrap_reforge_calc_cond_batch(original):
     def calc_cond_batch(model, conds, x_in, timestep, model_options):
-        if _bcv.mode != "off" and isinstance(conds, (list, tuple)) and len(conds) == 2:
-            return _bcv.handle_calc_cond(original, model, conds[0], conds[1], x_in, timestep, model_options, list_return=True)
+        if _bcv.mode != "off":
+            if isinstance(conds, (list, tuple)) and len(conds) == 2:
+                return _bcv.handle_calc_cond(original, model, conds[0], conds[1], x_in, timestep, model_options, list_return=True)
+            if _bcv.mode in ("anchor", "cond_only", "corrector") and not _bcv._in_call and (_bcv.expected_model is None or model is _bcv.expected_model):
+                _bcv.aborted = True
+                _bcv.last_dc = _bcv.last_du = None
         return original(model, conds, x_in, timestep, model_options)
 
     return calc_cond_batch
@@ -567,7 +587,7 @@ def _wrap_k_sampler(kind: str):
                 quality=sched.quality,
                 allow_corrector=allow_corr,
                 get_prompt_sig=lambda: (tuple(_prompts), p._sched_lora_strengths),
-                is_pass_live=lambda: _pass is p and p.fallback is None and not p._torch_mode,
+                is_pass_live=lambda: _pass is p and p.fallback is None and not p._torch_mode and p._sched is not None,
                 extra_args=ba.get("extra_args"),
                 callback=ba.get("callback"),
                 disable=ba.get("disable"),

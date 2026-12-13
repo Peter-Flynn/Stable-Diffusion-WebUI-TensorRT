@@ -120,10 +120,13 @@ def promote_pool(trim_to: int = None, flush: bool = False):
                     _pool_ready.clear()
                     _pool_ready_bytes = 0
             else:
-                if synced:
-                    _pool_ready.extend(synced)
-                    _pool_ready_bytes += sum(e[1] for e in synced)
                 cap_limit = _pool_budget if trim_to is None else trim_to
+                for item in synced:
+                    if item[1] > cap_limit:
+                        evict.append(item)
+                    else:
+                        _pool_ready.append(item)
+                        _pool_ready_bytes += item[1]
                 while _pool_ready_bytes > cap_limit and _pool_ready:
                     item = _pool_ready.pop(0)
                     _pool_ready_bytes -= item[1]
@@ -273,7 +276,7 @@ def _free(memory) -> bool:
         entry = _live.pop(address, None)
         if entry is None:
             return False
-        if _pool_depth > 0:
+        if _pool_depth > 0 and entry[1] <= _pool_budget:
             _pool_pending.append(entry)
             _pool_pending_bytes += entry[1]
             over_budget = _pool_ready_bytes + _pool_pending_bytes > _pool_budget

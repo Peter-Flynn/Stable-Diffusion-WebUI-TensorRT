@@ -22,7 +22,6 @@ class DitSpec:
     patch_spatial: int
     context_ndim: int = 3
     allow_context_repeat: bool = False
-    opt_batch_mult: int = 1
     preset_name: str = ""
     preset_portrait: tuple = (832, 1216)
     preset_tokens: tuple = (1, 256, 1024)
@@ -38,6 +37,8 @@ class DitSpec:
     allow_replicate_conv: bool = False
     max_tokens: int = 0
     bcv_corrector: bool = False
+    core_blocks: tuple = ()  # (attr, k1) for single-stream or (double_attr, single_attr) for dual-stream Split-Depth
+    core_tokens: Callable = None
     detect: Callable = None
     input_names: Callable = None
     engine_extra_shapes: Callable = None
@@ -127,9 +128,9 @@ def _max_ref_tokens(profile) -> int:
     return max(4096, (profile.height[2] // 16) * (profile.width[2] // 16))
 
 
-def _linear_in(mod, fallback: int = 0) -> int:
+def _linear_in(mod, fallback: int = 0, attr: str = "in_features") -> int:
     if mod is not None:
-        in_f = getattr(mod, "in_features", None)
+        in_f = getattr(mod, attr, None)
         if common.is_int(in_f, 1):
             return int(in_f)
         w = getattr(mod, "weight", None)
@@ -187,6 +188,11 @@ def _flat_token_bounds(profile, stride: int = 16) -> tuple:
     return (ns[0], ns[1], ns[2] * 2)
 
 
+def _sample_as(feed: dict, device, dtype) -> torch.Tensor:
+    x = feed["sample"]
+    return x.to(device=device, dtype=dtype) if (dtype is not None and (x.dtype != dtype or x.device != device)) else x
+
+
 def _flat_ops(
     *,
     ps: int,
@@ -197,6 +203,7 @@ def _flat_ops(
     with_txt: bool = False,
     default_s_txt: int = 256,
     tiny_s_txt: int = 6,
+    core_tokens: Callable = None,
 ) -> dict:
     def _engine_extra(arch, profile, module, batch) -> dict:
         rh = head_dim_fn(module) // 2
@@ -238,13 +245,14 @@ def _flat_ops(
         return _append_trace(names, tensors, axes, items)
 
     def _unpack(module, arch, out, h, w):
-        return unpack_fn(out, h, w, int(getattr(module, ps_attr, ps) or ps), out_channels(module, arch))
+        return unpack_fn(out, h, w, int(getattr(module, ps_attr, ps) or ps), arch.out_channels or arch.in_channels)
 
     return dict(
         engine_extra_shapes=_engine_extra,
         call_extra_shapes=_call_extra,
         trace_inputs=_trace_inputs,
         unpack_output=_unpack,
+        core_tokens=core_tokens or (lambda s: int(s["encoder_hidden_states"][1]) + int(s["sample"][1])),
     )
 
 
@@ -271,10 +279,7 @@ def _head_dim_anima(module) -> int:
 
 def _anima_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     refs = (extra_conds or {}).get("ref_latents") or ()
-    x = feed["sample"]
-    if dtype is not None and (x.dtype != dtype or x.device != device):
-        x = x.to(device=device, dtype=dtype)
-    feed["sample"], feed["rope"] = dit.anima_pack_and_rope(module, x, refs, device, rope_cache)
+    feed["sample"], feed["rope"] = dit.anima_pack_and_rope(module, _sample_as(feed, device, dtype), refs, device, rope_cache)
 
 
 def _detect_moss(module, config):
@@ -394,11 +399,8 @@ def _make_flux_trace_forward(with_txt: bool):
 def _flux_runtime_feed(with_txt: bool):
     def _feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
         ec = extra_conds or {}
-        x = feed["sample"]
-        if dtype is not None and (x.dtype != dtype or x.device != device):
-            x = x.to(device=device, dtype=dtype)
         img_all, rope_img, rope_txt = dit.flux_pack_and_rope(
-            module, x, ec.get("ref_latents") or (), feed["encoder_hidden_states"].shape[1], device, rope_cache,
+            module, _sample_as(feed, device, dtype), ec.get("ref_latents") or (), feed["encoder_hidden_states"].shape[1], device, rope_cache,
             with_txt=with_txt, ref_method=ec.get("ref_latents_method"),
         )
         feed["sample"], feed["rope_img"] = img_all, rope_img
@@ -533,11 +535,8 @@ def _detect_qwen(module, config):
 
 def _qwen_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     ec = extra_conds or {}
-    x = feed["sample"]
-    if dtype is not None and (x.dtype != dtype or x.device != device):
-        x = x.to(device=device, dtype=dtype)
     feed["sample"], feed["rope_img"], feed["rope_txt"] = dit.qwen_pack_and_rope(
-        module, x, ec.get("ref_latents") or (), feed["encoder_hidden_states"].shape[1], device, rope_cache, ref_method=ec.get("ref_latents_method"),
+        module, _sample_as(feed, device, dtype), ec.get("ref_latents") or (), feed["encoder_hidden_states"].shape[1], device, rope_cache, ref_method=ec.get("ref_latents_method"),
     )
 
 
@@ -615,10 +614,7 @@ def _detect_krea2(module, config):
 
 def _krea2_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
     refs = (extra_conds or {}).get("ref_latents") or ()
-    x = feed["sample"]
-    if dtype is not None and (x.dtype != dtype or x.device != device):
-        x = x.to(device=device, dtype=dtype)
-    feed["sample"], feed["rope_img"] = dit.krea2_pack_and_rope(module, x, refs, device, rope_cache)
+    feed["sample"], feed["rope_img"] = dit.krea2_pack_and_rope(module, _sample_as(feed, device, dtype), refs, device, rope_cache)
 
 
 def _detect_pid(module, config):
@@ -655,14 +651,7 @@ def _pid_pixel_dim(module) -> int:
 
 def _pid_lq_in_ch(module) -> int:
     lp = getattr(getattr(module, "lq_proj", None), "latent_proj", None)
-    if lp is not None and len(lp) > 0:
-        in_c = getattr(lp[0], "in_channels", None)
-        if common.is_int(in_c, 1):
-            return int(in_c)
-        w = getattr(lp[0], "weight", None)
-        if w is not None and len(w.shape) >= 2:
-            return int(w.shape[1])
-    return 16
+    return _linear_in(lp[0], 16, attr="in_channels") if (lp is not None and len(lp) > 0) else 16
 
 
 def _pid_engine_extra(arch, profile, module, batch) -> dict:
@@ -726,16 +715,19 @@ def _pid_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=
     ec = extra_conds or {}
     lq, ds = ec.get("lq_latent"), ec.get("degrade_sigma")
     if lq is not None and ds is not None:
-        if isinstance(ds, torch.Tensor):
-            lq_base, ds_base = dit._cached_tensors(
-                rope_cache, "pid_lq", (lq, ds), (id(module.lq_proj), hs, ws, str(dt), str(device)),
-                lambda: (dit.pid_align_lq(module.lq_proj, lq.to(device=device, dtype=dt), hs, ws).contiguous(), ds.to(device=device, dtype=torch.float32).reshape(-1).contiguous()),
-            )
-        else:
-            lq_base, ds_base = dit._cached_tensors(
-                rope_cache, "pid_lq", (lq,), (id(module.lq_proj), hs, ws, float(ds), str(dt), str(device)),
-                lambda: (dit.pid_align_lq(module.lq_proj, lq.to(device=device, dtype=dt), hs, ws).contiguous(), torch.tensor([float(ds)], device=device, dtype=torch.float32)),
-            )
+        ds_is_t = isinstance(ds, torch.Tensor)
+        lq_base, ds_base = dit._cached_tensors(
+            rope_cache,
+            "pid_lq",
+            (lq, ds) if ds_is_t else (lq,),
+            (id(module.lq_proj), hs, ws, None if ds_is_t else float(ds), str(dt), str(device)),
+            lambda: (
+                dit.pid_align_lq(module.lq_proj, lq.to(device=device, dtype=dt), hs, ws).contiguous(),
+                ds.to(device=device, dtype=torch.float32).reshape(-1).contiguous()
+                if ds_is_t
+                else torch.tensor([float(ds)], device=device, dtype=torch.float32),
+            ),
+        )
         lq_al = dit.match_batch(lq_base, b)
         ds_t = dit.match_batch(ds_base, b)
     else:
@@ -794,11 +786,12 @@ SPECS = {
             calib_shape=(16, 16, 16, 0.25),
             extra_input_ranks={"rope": 5},
             edit_mode="flat_tokens",
+            core_blocks=("blocks", 2),
             detect=_detect_anima,
             trace_forward=dit.anima_traceable_forward,
             runtime_extra_feed=_anima_runtime_feed,
             extract_call=_make_extract_call(5, pos_names=("padding_mask",)),
-            **_flat_ops(ps=2, head_dim_fn=_head_dim_anima, rope_name="rope", unpack_fn=dit.anima_unpack, ps_attr="patch_spatial", default_s_txt=512, tiny_s_txt=8),
+            **_flat_ops(ps=2, head_dim_fn=_head_dim_anima, rope_name="rope", unpack_fn=dit.anima_unpack, ps_attr="patch_spatial", default_s_txt=512, tiny_s_txt=8, core_tokens=lambda s: int(s["sample"][1])),
         ),
         DitSpec(
             kind="moss_image",
@@ -817,6 +810,8 @@ SPECS = {
             extra_input_ranks={"rope_img": 6, "rope_txt": 5, "skip": 1, "ref_kv": 5},
             skip_blocks=("dit", "single_block"),
             edit_mode="ref_kv",
+            core_blocks=("layers", 2),
+            core_tokens=lambda s: int(s["sample"][2]) * int(s["sample"][3]) + int(s["encoder_hidden_states"][1]),
             detect=_detect_moss,
             engine_extra_shapes=_moss_engine_extra,
             call_extra_shapes=_moss_call_extra,
@@ -839,6 +834,7 @@ SPECS = {
             calib_shape=(16, 16, 16, 1.0),
             extra_input_ranks={"y": 2, "guidance": 1, "rope_img": 5},
             edit_mode="flat_tokens",
+            core_blocks=("double_blocks", "single_blocks"),
             detect=_make_detect_flux(2, 4096, check_flux1=True),
             trace_forward=_make_flux_trace_forward(with_txt=False),
             runtime_extra_feed=_flux_runtime_feed(with_txt=False),
@@ -860,6 +856,7 @@ SPECS = {
             calib_shape=(8, 8, 32, 1.0),
             extra_input_ranks={"y": 2, "guidance": 1, "rope_img": 5, "rope_txt": 5},
             edit_mode="flat_tokens",
+            core_blocks=("double_blocks", "single_blocks"),
             detect=_make_detect_flux(1, 7680),
             trace_forward=_make_flux_trace_forward(with_txt=True),
             runtime_extra_feed=_flux_runtime_feed(with_txt=True),
@@ -878,6 +875,8 @@ SPECS = {
             int8_skip_substrings=("img_mlp.2", "txt_mlp.2", "linear2"),
             calib_shape=(16, 16, 16, 1.0),
             extra_input_ranks={"guidance": 1, "rope_img": 6},
+            core_blocks=("double_blocks", "single_blocks"),
+            core_tokens=lambda s: int(s["encoder_hidden_states"][1]) + int(s["rope_img"][1]) * int(s["rope_img"][2]),
             detect=_make_detect_flux(2, 4096, is_chroma=True),
             engine_extra_shapes=_chroma_engine_extra,
             call_extra_shapes=_chroma_call_extra,
@@ -899,6 +898,8 @@ SPECS = {
             sibling_groups=(("feed_forward", ("w1", "w3")),),
             calib_shape=(16, 16, 32, 1.0),
             extra_input_ranks={"rope_cap": 5, "rope_img": 5},
+            core_blocks=("layers", 1),
+            core_tokens=lambda s: int(s["rope_cap"][1]) + int(s["rope_img"][1]),
             detect=_detect_lumina2,
             engine_extra_shapes=_lumina2_engine_extra,
             call_extra_shapes=_lumina2_call_extra,
@@ -923,6 +924,7 @@ SPECS = {
             calib_shape=(16, 16, 16, 1.0),
             extra_input_ranks={"rope_img": 5, "rope_txt": 5},
             edit_mode="flat_tokens",
+            core_blocks=("transformer_blocks", 2),
             detect=_detect_qwen,
             trace_forward=dit.qwen_traceable_forward,
             runtime_extra_feed=_qwen_runtime_feed,
@@ -945,6 +947,8 @@ SPECS = {
             calib_shape=(8, 8, 32, 1.0),
             extra_input_ranks={"rope_img": 6, "rope_txt": 5, "ref_tokens": 3, "prefix_gather": 1, "prefix_mask": 4},
             edit_mode="prefix_gather",
+            core_blocks=("transformer_blocks", 2),
+            core_tokens=lambda s: int(s["rope_txt"][1]) + int(s["sample"][2]) * int(s["sample"][3]),
             detect=_detect_qwen21,
             engine_extra_shapes=_qwen21_engine_extra,
             call_extra_shapes=_qwen21_call_extra,
@@ -969,6 +973,7 @@ SPECS = {
             calib_shape=(16, 16, 16, 1.0),
             extra_input_ranks={"rope_img": 5},
             edit_mode="flat_tokens",
+            core_blocks=("blocks", 2),
             detect=_detect_krea2,
             trace_forward=dit.krea2_traceable_forward,
             runtime_extra_feed=_krea2_runtime_feed,
@@ -1032,57 +1037,30 @@ def edit_dims(spec, h: int, w: int, refs=()) -> dict:
     return {}
 
 
-def out_channels(module, arch) -> int:
-    return arch.out_channels or arch.in_channels
-
-
 def supports_core_split(kind: str, module) -> bool:
-    if module is None or kind == "pid":
+    spec = SPECS.get(kind)
+    if module is None or spec is None or not spec.core_blocks:
         return False
-    if kind in ("anima", "krea2"):
-        blocks = getattr(module, "blocks", None)
-        return bool(blocks) and dit.core_bounds(len(blocks)) is not None
-    if kind == "moss_image":
-        layers = getattr(module, "layers", None)
-        return bool(layers) and dit.core_bounds(len(layers)) is not None
-    if kind == "lumina2":
-        layers = getattr(module, "layers", None)
-        return bool(layers) and dit.core_bounds(len(layers), k1=1) is not None
-    if kind in ("qwen", "qwen21"):
-        blocks = getattr(module, "transformer_blocks", None)
-        return bool(blocks) and dit.core_bounds(len(blocks)) is not None
-    if kind in ("flux", "flux2", "chroma"):
-        d = getattr(module, "double_blocks", None)
-        s = getattr(module, "single_blocks", None)
-        if not (d and s):
-            return False
-        if kind == "chroma":
-            skip_d = set(getattr(module, "skip_mmdit", ()) or ())
-            skip_s = set(getattr(module, "skip_dit", ()) or ())
-            nd = sum(1 for i in range(len(d)) if i not in skip_d)
-            ns = sum(1 for i in range(len(s)) if i not in skip_s)
-        else:
-            nd, ns = len(d), len(s)
-        return nd >= 2 and ns >= 4 and (nd + ns) >= 12
-    return False
+    a, b = spec.core_blocks
+    if isinstance(b, int):
+        blocks = getattr(module, a, None)
+        return bool(blocks) and dit.core_bounds(len(blocks), k1=b) is not None
+    d, s = getattr(module, a, None), getattr(module, b, None)
+    if not (d and s):
+        return False
+    if kind == "chroma":
+        skip_d = set(getattr(module, "skip_mmdit", ()) or ())
+        skip_s = set(getattr(module, "skip_dit", ()) or ())
+        nd = sum(1 for i in range(len(d)) if i not in skip_d)
+        ns = sum(1 for i in range(len(s)) if i not in skip_s)
+    else:
+        nd, ns = len(d), len(s)
+    return dit.can_split_dual(nd, ns)
 
 
 def _core_tokens(kind: str, shapes: dict) -> int:
-    s = shapes["sample"]
-    if kind == "anima":
-        return int(s[1])
-    if kind == "moss_image":
-        return int(s[2]) * int(s[3]) + int(shapes["encoder_hidden_states"][1])
-    if kind in ("flux", "flux2", "qwen", "krea2"):
-        return int(shapes["encoder_hidden_states"][1]) + int(s[1])
-    if kind == "chroma":
-        r = shapes["rope_img"]
-        return int(shapes["encoder_hidden_states"][1]) + int(r[1]) * int(r[2])
-    if kind == "lumina2":
-        return int(shapes["rope_cap"][1]) + int(shapes["rope_img"][1])
-    if kind == "qwen21":
-        return int(shapes["rope_txt"][1]) + int(s[2]) * int(s[3])
-    return 0
+    spec = SPECS.get(kind)
+    return spec.core_tokens(shapes) if (spec is not None and spec.core_tokens is not None) else 0
 
 
 def dit_shallow_shapes(kind: str, unet_shapes: dict, hidden_dim: int) -> dict:

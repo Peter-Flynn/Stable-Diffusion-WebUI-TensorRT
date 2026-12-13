@@ -126,28 +126,36 @@ class EffectiveWeights:
         self._last_act_scale_sig = None
         self._act_scale_frozen_sig = None
 
-    def _index_wrappers(self):
+    @staticmethod
+    def _entry_stamp(entries) -> tuple:
+        return tuple((id(e), e[0] if isinstance(e, (list, tuple)) and e else None) for e in entries)
+
+    def _online_for_key(self, full: str) -> list:
+        ws = self.wrappers.get(full)
+        if not ws:
+            return []
+        wkey = (id(ws), id(ws[0])) if len(ws) == 1 else (id(ws), *(id(w) for w in ws))
+        hit = self._online_by_key.get(full)
+        if hit is not None and hit[0] == wkey:
+            return hit[1]
+        online = [entry for w in ws if compat.is_online_lora_patch(w) for entry in w.patch]
+        self._online_by_key[full] = (wkey, online)
+        return online
+
+    def _all_online_entries(self) -> list:
         plen = len(PREFIX)
-        by_key = {}
         entries = []
         for k, ws in self.wrappers.items():
-            if not k.startswith(PREFIX) or not ws:
-                continue
-            online = [entry for w in ws if compat.is_online_lora_patch(w) for entry in w.patch]
-            if online:
-                by_key[k] = online
-                if k[plen:] in self.params:
-                    entries.extend(online)
-        self._online_by_key = by_key
-        self._online_entries = entries
-        self._wrappers_len = len(self.wrappers)
+            if k.startswith(PREFIX) and ws and k[plen:] in self.params:
+                entries.extend(self._online_for_key(k))
+        return entries
 
     def refresh(self, *, keep_act_scales: bool = False):  # reForge/Neo replaces the module's parameters when it loads or unloads it
         self.params = compat.module_params(self.module)
         self.backup = getattr(self.patcher, "backup", {}) or {}
         self.patches = getattr(self.patcher, "patches", {}) or {}
         self.wrappers = getattr(self.patcher, "weight_wrapper_patches", {}) or {}
-        self._index_wrappers()
+        self._online_by_key = {}
         self._all_patches_sig = None
         self._sig_cache = {}
         if keep_act_scales:
@@ -163,10 +171,7 @@ class EffectiveWeights:
         base_name = quant.base_weight_name(name)
         full = PREFIX + base_name
         baked = self.patches.get(full)
-        wrappers = self.wrappers.get(full)
-        if not wrappers:
-            return baked
-        online = [entry for w in wrappers if compat.is_online_lora_patch(w) for entry in w.patch]
+        online = self._online_for_key(full) if self.wrappers else ()
         if not online:
             return baked
         return (list(baked) if baked else []) + online
@@ -176,22 +181,17 @@ class EffectiveWeights:
         for k, v in self.patches.items():
             if v and k.startswith(PREFIX) and k[plen:] in self.params:
                 return True
-        if self.wrappers:
-            if len(self.wrappers) != self._wrappers_len:
-                self._index_wrappers()
-            if self._online_entries:
-                return True
-        return False
+        if not self.wrappers:
+            return False
+        return any(
+            k.startswith(PREFIX) and ws and k[plen:] in self.params and self._online_for_key(k)
+            for k, ws in self.wrappers.items()
+        )
 
     def all_patches_signature(self):
         if not self.patches and not self.wrappers:
             return ()
-        if self.wrappers:
-            if len(self.wrappers) != self._wrappers_len:
-                self._index_wrappers()
-            stamp = (self._wrappers_len, tuple((id(e), e[0] if isinstance(e, (list, tuple)) and e else None) for e in self._online_entries))
-        else:
-            stamp = None
+        stamp = (len(self.wrappers), self._entry_stamp(self._all_online_entries())) if self.wrappers else None
         cached = self._all_patches_sig
         if cached is not None and cached[0] == stamp:
             return cached[1]
@@ -224,12 +224,11 @@ class EffectiveWeights:
         if parts is not None:
             return staging.FusedBase(self.base(p) for p in parts)
         base_name = quant.base_weight_name(name)
-        backup = self.backup.get(PREFIX + base_name)
-        if backup is None and base_name not in self.params:
-            raise RuntimeError(f"The engine has a weight this model doesn't ({base_name}); rebuild the engine")
         # reForge/Neo keeps the original of a weight it patched in place in `backup`. Keep QuantizedTensor/ParameterGGUF
         # wrappers intact so dequantization sees their metadata; use `.data` on plain Parameters for inference-mode safety.
-        src = getattr(backup, "weight", backup) if backup is not None else self.params[base_name]
+        src = compat.backup_weight(self.backup, PREFIX + base_name, self.params.get(base_name))
+        if src is None:
+            raise RuntimeError(f"The engine has a weight this model doesn't ({base_name}); rebuild the engine")
         if staging.is_quantized_weight(src):
             return src
         return src.data
@@ -247,13 +246,30 @@ class EffectiveWeights:
             return any(self.is_patched(p) for p in parts)
         return bool(self._patches_for(name))
 
+    def _act_scale_signature(self):
+        if self._act_scale_frozen_sig is not None:
+            return self._act_scale_frozen_sig
+        sig = self._base_act_sig if (not self.patches and not self.wrappers) else (self.base_version, "act_scale", self.all_patches_signature())
+        self._last_act_scale_sig = sig
+        return sig
+
+    def signature_fn(self):
+        # Evaluates the shared act_scale signature at most once across a full engine weight scan.
+        act_sig = None
+
+        def _sig(name: str):
+            nonlocal act_sig
+            if quant.is_act_scale_weight(name):
+                if act_sig is None:
+                    act_sig = self._act_scale_signature()
+                return act_sig
+            return self.signature(name)
+
+        return _sig
+
     def signature(self, name: str):
         if quant.is_act_scale_weight(name):
-            if self._act_scale_frozen_sig is not None:
-                return self._act_scale_frozen_sig
-            sig = self._base_act_sig if (not self.patches and not self.wrappers) else (self.base_version, "act_scale", self.all_patches_signature())
-            self._last_act_scale_sig = sig
-            return sig
+            return self._act_scale_signature()
         if not self.patches and not self.wrappers:
             return self._base_sig
         parts = quant.split_fused_weight_name(name)
@@ -266,13 +282,7 @@ class EffectiveWeights:
         full = PREFIX + base_name
         if full not in self.patches and full not in self.wrappers:
             return self._base_sig
-        if full in self.wrappers:
-            if len(self.wrappers) != self._wrappers_len:
-                self._index_wrappers()
-            entries = self._online_by_key.get(full, ())
-            kstamp = tuple((id(e), e[0] if isinstance(e, (list, tuple)) and e else None) for e in entries)
-        else:
-            kstamp = None
+        kstamp = self._entry_stamp(self._online_for_key(full)) if full in self.wrappers else None
         cached = self._sig_cache.get(base_name)
         if cached is not None and cached[0] == kstamp:
             return cached[1]
@@ -516,6 +526,33 @@ class EffectiveWeights:
                 weight = compat.merge_weight(patches, weight, full)
         return weight if weight.dtype == dtype else weight.to(dtype)
 
+    @staticmethod
+    def _fused_fp4_compatible(orig_bases, gscale_dtype) -> bool:
+        if all(
+            getattr(ob, "gguf_cls", None) is not None and staging._gguf_name(ob, ob.gguf_cls) == "NVFP4"
+            for ob in orig_bases
+        ):
+            return True
+        gs_dt = gscale_dtype or torch.bfloat16
+        min_s = staging.min_scale_for(gs_dt)
+        ref = None
+        for ob in orig_bases:
+            qp = staging.qtensor_parts(ob)
+            if qp is None or staging._layout_name(qp[1]) != "TensorCoreNVFP4Layout":
+                return False
+            s = getattr(qp[2], "scale", None)
+            if not isinstance(s, torch.Tensor) or s.device.type != "cpu" or s.numel() != 1:
+                return False
+            v = float(s.detach().float().item())
+            if not math.isfinite(v) or v <= 0.0:
+                return False
+            q = float(torch.tensor(max(v, min_s), dtype=gs_dt).item())
+            if ref is None:
+                ref = q
+            elif q != ref:
+                return False
+        return ref is not None
+
     def quantize_on_gpu(
         self,
         name: str,
@@ -533,23 +570,27 @@ class EffectiveWeights:
             gparts = gpu_base.parts if isinstance(gpu_base, staging.FusedBase) else tuple(staging.move_weight(self.base(p), dev) for p in parts)
             if (
                 gpu_lora is None
-                and quant_kind in (quant.FP8, quant.INT8, quant.MXFP8)
+                and quant_kind in (quant.FP8, quant.INT8, quant.MXFP8, quant.FP4)
                 and not quant.is_transposed_weight(name)
                 and not any(self._patches_for(p) for p in parts)
             ):
-                passed = []
-                for p, gb in zip(parts, gparts):
-                    r = staging.passthrough_quant(
-                        gb, quant_kind, scale_dtype, gscale_dtype=gscale_dtype,
-                        module=self.weight_modules.get(p), orig_base=self.base(p),
-                    )
-                    if r is None:
-                        passed = None
-                        break
-                    passed.append(r)
+                orig_bases = tuple(self.base(p) for p in parts)
+                passed = [] if (quant_kind != quant.FP4 or self._fused_fp4_compatible(orig_bases, gscale_dtype)) else None
+                if passed is not None:
+                    for p, gb, ob in zip(parts, gparts, orig_bases):
+                        r = staging.passthrough_quant(
+                            gb, quant_kind, scale_dtype, gscale_dtype=gscale_dtype,
+                            module=self.weight_modules.get(p), orig_base=ob,
+                        )
+                        if r is None:
+                            passed = None
+                            break
+                        passed.append(r)
                 if passed is not None:
                     self.passthrough_count += 1
-                    return staging.cat_raw([r[0] for r in passed], dim=0), torch.cat([r[1] for r in passed], dim=0)
+                    cat_q = staging.cat_raw([r[0] for r in passed], dim=0)
+                    cat_s = staging.cat_raw([r[1] for r in passed], dim=0)
+                    return (cat_q, cat_s, passed[0][2]) if quant_kind == quant.FP4 else (cat_q, cat_s)
             w_fp32 = self.apply_on_gpu(name, staging.FusedBase(gparts), torch.float32, gpu_lora=gpu_lora, device=device)
             return quant.quantize_for_refit(
                 w_fp32, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, transposed=quant.is_transposed_weight(name), in_place=True,

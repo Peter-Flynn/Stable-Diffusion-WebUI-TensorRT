@@ -104,7 +104,6 @@ def tables(model_sampling, device) -> torch.Tensor:
 
 
 def _lookup(grid, rows, value):
-    # rows at each value, linear in log value between the points of grid (log values, evenly spaced)
     position = ((value.log() - grid[0]) / (grid[1] - grid[0])).clamp(0, GRID - 1.001)
     index = position.floor()
     weight = position - index

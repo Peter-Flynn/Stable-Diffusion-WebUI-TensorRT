@@ -354,7 +354,11 @@ def _weightless_graph(
 
 
 def _loaded_shapes(patcher) -> dict:
-    return {k: list(staging.logical_shape(v)) for k, v in compat.module_params(patcher.model.diffusion_model).items()}
+    backup = getattr(patcher, "backup", None) or {}
+    return {
+        k: list(staging.logical_shape(compat.backup_weight(backup, "diffusion_model." + k, v)))
+        for k, v in compat.module_params(patcher.model.diffusion_model).items()
+    }
 
 
 def _finish_export(model) -> dict:
@@ -373,7 +377,7 @@ def _as_shallow(unet, x, timesteps, context, *rest):
     return fresh.shallow(lambda sample, t: speed.shallow_forward(unet, sample, t, context, y, deep), x, timesteps, tracked)
 
 
-def _dit_trace_device(requested_device):
+def _trace_device(requested_device, label: str = "ONNX"):
     dev = torch.device(requested_device)
     if dev.type != "cuda" or not torch.cuda.is_available():
         return dev
@@ -383,9 +387,49 @@ def _dit_trace_device(requested_device):
         free_vram = 0
     # Shared-slab weightless tracing uses <150 MiB VRAM even for 5B-20B DiTs; only fall back to CPU if GPU is nearly full.
     if free_vram < (512 << 20):
-        logger.debug(f"Tracing DiT ONNX on CPU ({gib(free_vram)} free VRAM).")
+        logger.debug(f"Tracing {label} ONNX on CPU ({gib(free_vram)} free VRAM).")
         return torch.device("cpu")
     return dev
+
+
+def _finalize_onnx_pair(
+    arch: Arch,
+    patcher,
+    exported: dict,
+    full_path: str,
+    full_names: list,
+    full_model,
+    full_quant_prec,
+    shallow_path: str,
+    shallow_names: list,
+    shallow_model,
+    shallow_quant_prec,
+    act_dtype,
+    shallow_label: str,
+) -> tuple:
+    _release_export_memory()
+    loaded = _loaded_shapes(patcher)
+    shallow_shapes = None
+    wb_shallow = []
+    if shallow_model is not None:
+        try:
+            # Prepare shallow BEFORE unet so a shallow failure still strips the extra output from unet.onnx.
+            shallow_shapes = _weightless_graph(
+                shallow_path, shallow_names, (exported, loaded),
+                quantize_precision=shallow_quant_prec, act_dtype=act_dtype, weight_bytes_out=wb_shallow,
+                arch=arch, model=shallow_model, fuse_linears=True,
+            )
+        except Exception as e:
+            logger.warning(f"Couldn't prepare {shallow_label}, building without shallow engine: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+            shallow_shapes = None
+            del full_model.graph.output[1:]
+    wb_full = []
+    full_shapes = _weightless_graph(
+        full_path, full_names, (exported, loaded),
+        quantize_precision=full_quant_prec, act_dtype=act_dtype, weight_bytes_out=wb_full,
+        arch=arch, model=full_model, fuse_linears=True,
+    )
+    return full_shapes, shallow_shapes, (wb_full[0] if wb_full else None), (wb_shallow[0] if wb_shallow else 0)
 
 
 def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -> dict:
@@ -395,7 +439,7 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
     if spec is None:
         raise ValueError(f"Unsupported DiT kind {arch.kind!r}")
     act_dtype = quant.compute_dtype(precision)
-    trace_dev = _dit_trace_device(device)
+    trace_dev = _trace_device(device, "DiT")
     model = _randomize(compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype, shared=True), trace_dev)
     onnx_path = os.path.join(folder, "unet.onnx")
     shallow_path = os.path.join(folder, "shallow.onnx")
@@ -456,37 +500,22 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
 
     exported = _finish_export(model)
     del model, inputs, cd_sample
-    _release_export_memory()
-    loaded = _loaded_shapes(patcher)
-
-    shallow_shapes = None
-    wb_shallow = []
-    if want_shallow and shallow_model is not None:
-        try:
-            # Prepare shallow BEFORE unet so a shallow failure still strips the unused "core_delta" output from unet.onnx.
-            shallow_shapes = _weightless_graph(
-                shallow_path, names + ["core_delta"], (exported, loaded),
-                quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_shallow,
-                arch=arch, model=shallow_model, fuse_linears=True,
-            )
-        except Exception as e:
-            logger.warning(f"Couldn't prepare {arch.name}'s Split-Depth shallow graph, building without shallow engine: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-            shallow_shapes, dit_core_info = None, None
-            del onnx_model.graph.output[1:]
-    del shallow_model
-
-    wb_full = []
-    full_shapes = _weightless_graph(
-        onnx_path, names, (exported, loaded), quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_full, arch=arch, model=onnx_model, fuse_linears=True,
+    full_shapes, shallow_shapes, wb_full, wb_shallow = _finalize_onnx_pair(
+        arch, patcher, exported,
+        onnx_path, names, onnx_model, precision,
+        shallow_path, names + ["core_delta"], shallow_model if want_shallow else None, precision,
+        act_dtype, f"{arch.name}'s Split-Depth shallow graph",
     )
-    del onnx_model
+    del onnx_model, shallow_model
+    if shallow_shapes is None:
+        dit_core_info = None
     return {
         "unet": full_shapes,
         "shallow": shallow_shapes,
         "deep": None,
         "dit_core": dit_core_info,
-        "weight_bytes": wb_full[0],
-        "shallow_weight_bytes": wb_shallow[0] if wb_shallow else 0,
+        "weight_bytes": wb_full,
+        "shallow_weight_bytes": wb_shallow,
         "precision": precision,
     }
 
@@ -499,15 +528,16 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, precision: str = 
         return _export_dit_onnx(arch, patcher, folder, device, prec)
     act_dtype = quant.compute_dtype(prec)
     q_prec = prec if quant.is_quantized_precision(prec) else None
-    unet = _randomize(compat.fresh_unet(unet_config(patcher), device, act_dtype, shared=True), device)
+    trace_dev = _trace_device(device, "UNet")
+    unet = _randomize(compat.fresh_unet(unet_config(patcher), trace_dev, act_dtype, shared=True), trace_dev)
     names = [n for n in INPUTS if n != "y" or arch.adm_channels]
     inputs = [
-        torch.randn(2, arch.in_channels, 32, 40, dtype=act_dtype, device=device),
-        torch.rand(2, device=device) * 999,  # FP32: FP16 can't represent fractional timesteps near 1000
-        torch.randn(2, 77, arch.context_dim, dtype=act_dtype, device=device),
+        torch.randn(2, arch.in_channels, 32, 40, dtype=act_dtype, device=trace_dev),
+        torch.rand(2, device=trace_dev) * 999,  # FP32: FP16 can't represent fractional timesteps near 1000
+        torch.randn(2, 77, arch.context_dim, dtype=act_dtype, device=trace_dev),
     ]
     if arch.adm_channels:
-        inputs.append(torch.randn(2, arch.adm_channels, dtype=act_dtype, device=device))
+        inputs.append(torch.randn(2, arch.adm_channels, dtype=act_dtype, device=trace_dev))
     paths = {"unet": os.path.join(folder, "unet.onnx"), "shallow": os.path.join(folder, "shallow.onnx")}
     axes = {k: v for k, v in DYNAMIC_AXES.items() if k in names or k == "latent"}
     logger.info(f"Exporting the {arch.name} UNet to ONNX ({quant.LABELS.get(prec, prec)}).")
@@ -532,7 +562,7 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, precision: str = 
             base_h, base_w = int(inputs[0].shape[2]), int(inputs[0].shape[3])
             for slot in ctrl_slots:
                 cname, sc, ch = slot["name"], max(1, int(slot["scale"])), int(slot["channels"])
-                ctrl_inputs.append(torch.randn(2, ch, max(1, math.ceil(base_h / sc)), max(1, math.ceil(base_w / sc)), dtype=act_dtype, device=device))
+                ctrl_inputs.append(torch.randn(2, ch, max(1, math.ceil(base_h / sc)), max(1, math.ceil(base_w / sc)), dtype=act_dtype, device=trace_dev))
                 full_axes[cname] = {0: "batch", 2: "height", 3: "width"} if sc == 1 else {0: "batch", 2: f"ctrl_h_{sc}", 3: f"ctrl_w_{sc}"}
             full_names = names + [s["name"] for s in ctrl_slots]
 
@@ -599,33 +629,22 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, precision: str = 
                 del unet.forward
     exported = _finish_export(unet)
     del unet, inputs, deep, ctrl_inputs
-    _release_export_memory()
-    loaded = _loaded_shapes(patcher)
-    shallow_shapes = None
-    if shallow and shallow_model is not None:
-        try:
-            # Prepare shallow BEFORE unet so a shallow failure still strips the unused "deep" output from unet.onnx.
-            shallow_shapes = _weightless_graph(
-                paths["shallow"], names + ["deep", *fresh.INPUTS], (exported, loaded),
-                act_dtype=act_dtype, arch=arch, model=shallow_model, fuse_linears=True,
-            )
-        except Exception as e:
-            logger.warning(f"Couldn't prepare the UNet's Speed Hacks part, so these engines are built without it: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-            info = None
-            del unet_model.graph.output[1:]
-    del shallow_model
-    wb_unet = []
-    unet_shapes = _weightless_graph(
-        paths["unet"], full_names, (exported, loaded),
-        quantize_precision=q_prec, act_dtype=act_dtype, weight_bytes_out=wb_unet, arch=arch, model=unet_model, fuse_linears=True,
+    unet_shapes, shallow_shapes, wb_unet, wb_shallow = _finalize_onnx_pair(
+        arch, patcher, exported,
+        paths["unet"], full_names, unet_model, q_prec,
+        paths["shallow"], names + ["deep", *fresh.INPUTS], shallow_model if shallow else None, None,
+        act_dtype, "the UNet's Speed Hacks part",
     )
-    del unet_model
+    del unet_model, shallow_model
+    if shallow_shapes is None:
+        info = None
     return {
         "unet": unet_shapes,
         "shallow": shallow_shapes,
         "deep": info,
         "ctrl_slots": ctrl_slots,
-        "weight_bytes": wb_unet[0] if wb_unet else None,
+        "weight_bytes": wb_unet,
+        "shallow_weight_bytes": wb_shallow,
         "precision": prec,
     }
 
@@ -931,8 +950,16 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
     with contextlib.suppress(Exception):
         free_vram = common.free(common.device(), trim=False)
     vram_workers = max(1, int(free_vram // (2 << 30))) if free_vram > 0 else 1
+    ram_workers = 4
+    with contextlib.suppress(Exception):
+        from ..engine import refits
+
+        avail, swap, total = refits.memory()
+        if total:
+            headroom = max(0, avail + swap - max(MEMORY_RESERVE, total // 20))
+            ram_workers = max(1, int(headroom // (2 << 30)))
     cpu_workers = max(1, (os.cpu_count() or 2) // 2)
-    n_workers = min(4, cpu_workers, vram_workers, len(items) // 2)
+    n_workers = min(4, cpu_workers, vram_workers, ram_workers, len(items) // 2)
     if n_workers < 2:
         return _run_job(batch_job, os.path.join(folder, "batch.json"), step)
 
@@ -1066,6 +1093,13 @@ def build(
                 progress(0.0, f"Exporting the {arch.name} graph" if arch.is_dit else "Exporting the UNet graphs")
             graphs = export_onnx(arch, patcher, folder, precision=prec)
             shapes = graphs["unet"]
+        unet_opt = optimization_level
+        if env_opt := os.environ.get("TRT_EXTENSION_OPT_LEVEL", "").strip():
+            with contextlib.suppress(ValueError):
+                unet_opt = max(0, min(5, int(env_opt)))
+        if unet_opt is None and not arch.is_dit:
+            unet_opt = 2
+        shallow_opt = min(int(unet_opt), 1) if unet_opt is not None else 1
         with builder_session(store.timing_cache_path()):
             for n, group in enumerate(groups):
                 if CANCEL.is_set():
@@ -1081,9 +1115,6 @@ def build(
                     step = lambda f, t, n=n, title=title, share=share: progress((n + share * f) / total, f"{title}: {t}")
                     shallow_step = lambda f, t, n=n, title=title: progress((n + 1 - SHALLOW_SHARE + SHALLOW_SHARE * f) / total, f"{title}, Speed Hacks part: {t}")
                 unet_shapes = [p.engine_shapes(arch, module, ctrl_slots=graphs.get("ctrl_slots")) for _, p in group]
-                unet_opt = optimization_level
-                if unet_opt is None and not arch.is_dit and not os.environ.get("TRT_EXTENSION_OPT_LEVEL", "").strip():
-                    unet_opt = 2
                 unet_dist = True if not arch.is_dit and len(unet_shapes) <= 1 and not os.environ.get("TRT_EXTENSION_DISTRIBUTIVE", "").strip() else None
                 job = {
                     "onnx": os.path.join(folder, "unet.onnx"),
@@ -1107,7 +1138,6 @@ def build(
                 hacks = shallow_plan = hack_error = None
                 if expect_shallow:
                     if graphs["shallow"] is not None:
-                        shallow_opt = min(int(optimization_level), 1) if optimization_level is not None else 1
                         if arch.is_dit:
                             shallow_profiles = [
                                 dit_specs.dit_shallow_shapes(arch.kind, s, graphs["dit_core"]["hidden_dim"])
@@ -1137,7 +1167,7 @@ def build(
                             hacks = {
                                 "shapes": shallow_job["profiles"],
                                 "weights": shallow_job["weights"],
-                                "weight_bytes": int(graphs.get("shallow_weight_bytes") or fallback_wb) if arch.is_dit else fallback_wb,
+                                "weight_bytes": int(graphs.get("shallow_weight_bytes") or fallback_wb),
                                 "stripped": shallow["stripped"],
                                 **({"dit_core": dit_math.DIT_CORE_SIGNATURE, "core": graphs["dit_core"]} if arch.is_dit else {"deep": graphs["deep"], "fresh": fresh.SIGNATURE}),
                             }

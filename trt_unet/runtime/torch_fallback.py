@@ -56,7 +56,7 @@ def load_torch_unet(patcher, shape):
     cnet_models = guards.controlnet_models(patcher)
     if cnet_models:
         required += guards.controlnet_infer_bytes(patcher)
-    with trt_model.evictable():
+    with common.evictable():
         common.mm().load_models_gpu([patcher, *cnet_models], memory_required=required)
 
 
@@ -428,6 +428,14 @@ class TorchFallbackMixin:
         self.weights.refresh(keep_act_scales=self._lora_transitioned)
         common.mm().soft_empty_cache(force=True)
 
+    def _drop_coexist_torch(self) -> bool:
+        if not self._torch_partial:
+            return False
+        if not self._torch_mode:
+            self._no_coexist = True
+        self._unload_torch_weights()
+        return True
+
     def _rollback_torch_load(self):
         if self._torch_snap is not None:
             self._unload_torch_weights(force=True)
@@ -527,11 +535,8 @@ class TorchFallbackMixin:
         if not self._torch_logged:
             self._torch_logged = True
             logger.info(f"Pausing the {name} for PyTorch while mixed sizes run ({why}); TensorRT will resume once sizes settle.")
-        if self.schedule is not None:
-            self.schedule.deep.clear()
-            self.schedule._missed.clear()
-        if self.dit_speed is not None:
-            self.dit_speed.release()
+        if self._sched is not None:
+            self._sched.release()
         self._feeds.clear()
         self._hold(self.patcher, *self._cnet_models)
         for m in list(trt_model._models.values()):

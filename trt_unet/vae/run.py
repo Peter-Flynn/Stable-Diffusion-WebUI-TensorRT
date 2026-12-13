@@ -4,7 +4,6 @@ import contextlib
 import gc
 import math
 import os
-import sys
 import threading
 import time
 import traceback
@@ -20,19 +19,6 @@ from .records import (
     encoder_unsupported, engine_dtype, is_decoder_weight, is_encoder_weight, is_flux2_vae, precision_label,
     record_for, scaled_bias, unsupported, weight_bytes,
 )
-
-
-class TensorRTVAE:
-    gguf_baked = True
-
-    def parameters(self):
-        return iter(())
-
-
-def _is_oom(error, failed_now: bool) -> bool:
-    from ..engine import runner as engine_mod
-
-    return isinstance(error, torch.cuda.OutOfMemoryError) or failed_now or engine_mod.LOGGER.out_of_memory
 
 
 class _Side:
@@ -90,11 +76,12 @@ class _Side:
                         self._refit(which, e)
                         break
                     except Exception as error:
-                        ran_out = _is_oom(error, gpu.failures() != failures)
+                        ran_out = engine_mod.is_oom(error, failures)
                         if not ran_out or attempt:
                             if model.beside and ran_out:
                                 raise _BesideNoRoom() from None
                             raise
+                        common.clear_traceback(error)
                         model.recovered_failures += gpu.failures() - failures
                         model.free_all()
                         if not e.loaded:
@@ -126,12 +113,12 @@ class _Side:
             except Exception as error:
                 past = e.loaded
                 if not attempt:
-                    error.__traceback__ = None  # drop frame refs holding failed TRT allocations
+                    common.clear_traceback(error)  # drop frame refs holding failed TRT allocations
                 e.unload()
                 gpu.unloaded(model.owner, load.get("grew", 0))
                 self.names.pop(which, None)
                 self.applied.pop(which, None)
-                ran_out = _is_oom(error, bool(load.get("failures")) or gpu.failures() != failures)
+                ran_out = engine_mod.is_oom(error, failures, failed=bool(load.get("failures")))
                 if attempt:
                     if model.beside and ran_out:
                         raise _BesideNoRoom() from None
@@ -162,7 +149,7 @@ class _Side:
             self.names[which] = {n: own[n] for n in e.weight_names if n in own}
         get, names = self.model.weights(2.0 ** -exponent), self.names[which]
         self.applied.pop(which, None)
-        e.refit(list(names), lambda name, device: get(names[name], device, name))
+        e.refit(list(names), lambda name, _dev=None: get(names[name], name))
         self.applied[which] = (key, exponent)
 
     def _kept(self, which, keep) -> bool:
@@ -201,7 +188,7 @@ class VaeModel(common.ManagedModel):
 
         self.record = record
         self.owner = f"VAE engines ({os.path.basename(record.base)})"
-        self.model = TensorRTVAE()
+        self.model = common.DummyModel()
         self.load_device = common.device()
         self.offload_device = torch.device("cpu")
         self.arena = Arena()
@@ -224,12 +211,10 @@ class VaeModel(common.ManagedModel):
         state = self.vae.first_stage_model.state_dict(keep_vars=True)
         is_wan = self.record.is_wan
 
-        def get(name, device, canonical=None):
+        def get(name, canonical=None):
             if is_wan:
-                return wan_vae.extract_weight(state[name], canonical or name, device, scale)
+                return wan_vae.extract_weight(state[name], canonical or name, scale)
             t = state[name].data
-            if device is not None:
-                t = t.to(device)
             return t.float() * scale if scale != 1.0 and scaled_bias(name) else t
 
         return get
@@ -281,9 +266,7 @@ class VaeModel(common.ManagedModel):
     def free_all(self):
         self.decoder.drop(self.using)
         self.encoder.drop(self.using)
-        with common.evictable():
-            common.inference_mode(common.mm().free_memory)(sys.maxsize // 2, self.load_device, keep_loaded=self._keep())
-        common.trim()
+        common.free_all(self.load_device, self._keep())
 
     def need(self, n: int, h: int, w: int, out_gpu: bool = False, whole: bool = True) -> tuple:
         key = (False, n, h, w, out_gpu, whole)
@@ -390,33 +373,26 @@ def model_for(record: Record) -> VaeModel:
     model = _models.get(record.base)
     if model is None or (model.record.meta is not record.meta and model.record.meta != record.meta):
         if model is not None:
-            _unload(model)
+            common.unregister(model)
         model = _models[record.base] = VaeModel(record)
     return model
 
 
-@common.inference_mode
-def _unload(model: VaeModel):
-    mm = common.mm()
-    for i in reversed(range(len(mm.current_loaded_models))):
-        if mm.current_loaded_models[i].model is model:
-            mm.current_loaded_models.pop(i).model_unload()
-    model.detach()
-
-
-def release_all():
+def release_all() -> bool:
     _await_prewarm()
+    had = any(m.active or m.decoder.engines or m.encoder.engines or m.arena.memory is not None for m in _models.values())
     for model in list(_models.values()):
-        _unload(model)
+        common.unregister(model)
     _models.clear()
     strips.release_pinned()
+    return had
 
 
 def loaded_summary() -> list:
     out = []
     for model in list(_models.values()):
-        dec_parts = [str(k) for k, e in model.decoder.engines.items() if e.loaded]
-        enc_parts = [str(k) for k, e in model.encoder.engines.items() if e.loaded]
+        dec_parts = [k[0] if isinstance(k, tuple) else str(k) for k, e in list(model.decoder.engines.items()) if e.loaded]
+        enc_parts = [k[0] if isinstance(k, tuple) else str(k) for k, e in list(model.encoder.engines.items()) if e.loaded]
         vram = int(model.model_size())
         arena_mem = getattr(model.arena, "memory", None)
         arena = int(arena_mem.numel()) if arena_mem is not None else 0
@@ -552,10 +528,10 @@ def _scale_in(t, device, dtype, wscale: float):
     return (t.to(device=device, dtype=torch.float32) * wscale).to(dtype) if wscale != 1.0 else t.to(device=device, dtype=dtype)
 
 
-def _put_batch(buf, out, start: int, n: int, b: int, device):
+def _put_batch(buf, out, start: int, b: int, device):
     if buf is None:
-        buf = torch.empty((b,) + tuple(out.shape[1:]), device=device)
-    buf[start:start + n] = out
+        buf = torch.empty((b,) + tuple(out.shape[1:]), device=device, dtype=out.dtype)
+    buf[start:start + out.shape[0]] = out
     return buf
 
 
@@ -863,7 +839,7 @@ def _dispatch(model: VaeModel, vae, encoding: bool, data, whole: bool, found, re
 
         def need_for(n):
             need, act = model.need(n, h, w, out_gpu)
-            return need + held_out, act
+            return need + (held_out if n < b else 0), act
 
         run_strips = (
             (lambda eng: _run_wan_decode_strips(model, vae, data, out_gpu, eng))
@@ -901,7 +877,7 @@ def _dispatch(model: VaeModel, vae, encoding: bool, data, whole: bool, found, re
             except _BesideNoRoom:
                 beside_oom, n, passed = True, 0, " (the VAE engines didn't fit beside the UNet engine)"
             except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
-                if not _is_oom(e, model.failures() != failures):
+                if not engine_mod.is_oom(e, failed=model.failures() != failures):
                     raise
                 n = 0
                 handle_whole_oom(e, engines)
@@ -916,7 +892,7 @@ def _dispatch(model: VaeModel, vae, encoding: bool, data, whole: bool, found, re
                     with _Peak() as peak:
                         out = _run_whole(model, vae, encoding, data, n)
                 except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
-                    if _is_oom(e, model.failures() != failures):
+                    if engine_mod.is_oom(e, failed=model.failures() != failures):
                         handle_whole_oom(e, engines)
                     else:
                         whole, passed = False, _whole_failed(model, encoding, *fail_hw, f"{verb} {size_str}", e, found is not None)
@@ -945,7 +921,7 @@ def _dispatch(model: VaeModel, vae, encoding: bool, data, whole: bool, found, re
             except _BesideNoRoom:
                 beside_oom, result = True, _NO_ROOM
             except (torch.cuda.OutOfMemoryError, RuntimeError) as e:
-                if not _is_oom(e, model.failures() != failures):
+                if not engine_mod.is_oom(e, failed=model.failures() != failures):
                     raise
                 if not engines:
                     beside_oom, result = True, _NO_ROOM
@@ -1065,8 +1041,7 @@ def prewarm(dtype=None):
             vae = loaded_vae()
             if vae is None or unsupported(vae):
                 return
-            patcher = arch_mod.unet_patcher()
-            arch = arch_mod.detect(patcher) if patcher is not None else None
+            arch = arch_mod.detect()
             if arch is None or getattr(arch, "kind", None) == "pid":
                 return
             rec = record_for(arch.id, vae, ignore_circular=True)
@@ -1207,15 +1182,22 @@ def _attention(model: VaeModel, vae, q, k, v, encoding: bool = False, out_scale:
     return (out.float() * out_scale).to(model.record.dtype) if out_scale != 1.0 else out.to(model.record.dtype)
 
 
-def _finish_output(vae, image, device):
+def _finish_output(vae, image, device, *, out=None):
     out_dev = torch.device(vae.output_device)
-    if out_dev.type != "cuda" and image.is_cuda and image.dtype != torch.float32:
-        need = image.numel() * 16 + (128 << 20)
+    if out_dev.type != "cuda" and image.is_cuda:
+        need = image.numel() * (12 if image.dtype == torch.float32 else 16) + (128 << 20)
         if common.free(device, trim=False) >= need:
             with contextlib.suppress(torch.cuda.OutOfMemoryError):
-                return vae.process_output(image.float()).movedim(1, -1).contiguous().to(out_dev)
-    res = vae.process_output(image.to(device=out_dev, dtype=torch.float32))
-    return res.movedim(1, -1)
+                gpu_out = vae.process_output(image.float()).movedim(1, -1).contiguous()
+                if out is not None:
+                    out.copy_(gpu_out)
+                    return out
+                return gpu_out.to(out_dev)
+    res = vae.process_output(image.to(device=out_dev, dtype=torch.float32)).movedim(1, -1)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
 
 
 def _finish_encode_latent(vae, fsm, raw):
@@ -1243,7 +1225,7 @@ def _run_whole(model: VaeModel, vae, encoding: bool, data, n: int):
         raw = post.infer({"x": mid.pop("x"), "attention": h}, 0, stream)[out_name]
         del h, mid
         ok_fin = torch.isfinite(raw).all()
-        if not encoding and start + n >= b:
+        if start + n >= b:
             model.release()
         if encoding:
             if record.is_wan:
@@ -1260,7 +1242,7 @@ def _run_whole(model: VaeModel, vae, encoding: bool, data, n: int):
             return None
         if start == 0 and n >= b:
             return out
-        buf = _put_batch(buf, out, start, n, b, vae.output_device)
+        buf = _put_batch(buf, out, start, b, vae.output_device)
         del out
     return buf
 
@@ -1334,7 +1316,7 @@ def _run_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engines: bool):
             return None, ""
         if b == 1:
             return out, report
-        pixels = _put_batch(pixels, out, i, 1, b, vae.output_device)
+        pixels = _put_batch(pixels, out, i, b, vae.output_device)
         del out
     return pixels, report
 
@@ -1395,7 +1377,7 @@ def _encode_strips(model: VaeModel, vae, pixels, engines: bool):
             return None, ""
         if b == 1:
             return out, report
-        samples = _put_batch(samples, out, i, 1, b, vae.output_device)
+        samples = _put_batch(samples, out, i, b, vae.output_device)
         del out
     return samples, report
 
@@ -1505,7 +1487,7 @@ def _run_wan_decode_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engi
                 fin = torch.isfinite(raw).all()
                 all_fin = fin if all_fin is None else (all_fin & fin)
                 core = raw[:, :, (a - lo) * s : (b_row - lo) * s, :].clamp_(-1.0, 1.0)
-                pixels[i:i + 1, a * s : b_row * s, :, :] = _finish_output(vae, core, device)
+                _finish_output(vae, core, device, out=pixels[i:i + 1, a * s : b_row * s, :, :])
                 del raw, core
         if all_fin is not None and not _check_finite(all_fin, record, False, src=samples_in[i:i + 1]):
             return None, ""
@@ -1583,11 +1565,12 @@ def _run_wan_encode_strips(model: VaeModel, vae, pixels, engines: bool):
         if not _check_finite(ok_fin, record, True, src=pixels[i:i + 1]):
             del out
             return None, ""
+        report = f"{_counted(peak_held, s_need)}; {len(slices)} strips of up to {strip_h * s}px"
         if b == 1:
-            return out, f"{_counted(peak_held, s_need)}; {len(slices)} strips of up to {strip_h * s}px"
-        samples = _put_batch(samples, out, i, 1, b, vae.output_device)
+            return out, report
+        samples = _put_batch(samples, out, i, b, vae.output_device)
         del out
-    return samples, f"{_counted(peak_held, s_need)}; {len(slices)} strips of up to {strip_h * s}px"
+    return samples, report
 
 
 def _strips_report(plan, held: int, need: int) -> str:

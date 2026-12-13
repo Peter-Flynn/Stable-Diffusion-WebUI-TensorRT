@@ -23,6 +23,9 @@ _MEMORY_HINTS = ("insufficient memory", "memory is insufficient", "could not be 
 _ALLOCATION_FAILED = ("outofmemory (requested size",)
 
 
+_SEND_LOCK = threading.Lock()
+
+
 def log(level: str, message: str):
     _send(LOG, {"level": level, "message": message})
 
@@ -30,6 +33,7 @@ def log(level: str, message: str):
 class Logger(trt.ILogger):
     def __init__(self):
         trt.ILogger.__init__(self)
+        self._lock = threading.Lock()
         self.errors, self._seen = [], set()
         self.memory_warnings, self.memory_example = 0, None
 
@@ -39,15 +43,19 @@ class Logger(trt.ILogger):
             return
         lower = msg.lower()
         skipped = any(h in lower for h in _MEMORY_HINTS) and level == int(trt.ILogger.Severity.WARNING)
-        if skipped or any(h in lower for h in _ALLOCATION_FAILED):
-            self.memory_warnings += 1
-            self.memory_example = self.memory_example or msg
-        elif level <= int(trt.ILogger.Severity.ERROR):
-            self.errors.append(msg)
-            log("DEBUG", f"Builder error: {msg}")
-        elif msg not in self._seen:
-            self._seen.add(msg)
-            log("DEBUG", f"Builder warning: {msg}")
+        emit = None
+        with self._lock:
+            if skipped or any(h in lower for h in _ALLOCATION_FAILED):
+                self.memory_warnings += 1
+                self.memory_example = self.memory_example or msg
+            elif level <= int(trt.ILogger.Severity.ERROR):
+                self.errors.append(msg)
+                emit = f"Builder error: {msg}"
+            elif msg not in self._seen:
+                self._seen.add(msg)
+                emit = f"Builder warning: {msg}"
+        if emit is not None:
+            log("DEBUG", emit)
 
 
 # TensorRT 11 spends ~95% of build time inside subphases of "Building engine from subgraph" (total=1) without advancing
@@ -65,6 +73,7 @@ _TRT11_RANGES = {
 class Progress(trt.IProgressMonitor):
     def __init__(self, callback, max_depth=1):
         trt.IProgressMonitor.__init__(self)
+        self._lock = threading.Lock()
         self.callback, self.max_depth = callback, max_depth
         self.phases, self.top, self.fraction, self.cancel, self._trt11 = {}, None, 0.0, False, False
 
@@ -103,67 +112,75 @@ class Progress(trt.IProgressMonitor):
 
     def phase_start(self, phase_name, parent_phase, num_steps):
         try:
-            if parent_phase is None:
-                for name in list(self.phases):
-                    self._close(name)
-                depth, self.top, self._trt11 = 0, phase_name, False
-            else:
-                self._close(phase_name)
-                depth = self.phases.get(parent_phase, {}).get("depth", self.max_depth) + 1
-                if phase_name in _TRT11_RANGES:
-                    self._trt11 = True
-            bar = tqdm(total=num_steps, desc=phase_name, leave=False, position=depth, dynamic_ncols=True) if depth < self.max_depth else None
-            self.phases[phase_name] = {"bar": bar, "depth": depth, "parent": parent_phase, "total": max(int(num_steps), 1), "n": 0}
-            self._report()
+            with self._lock:
+                if parent_phase is None:
+                    for name in list(self.phases):
+                        self._close(name)
+                    depth, self.top, self._trt11 = 0, phase_name, False
+                else:
+                    self._close(phase_name)
+                    depth = self.phases.get(parent_phase, {}).get("depth", self.max_depth) + 1
+                    if phase_name in _TRT11_RANGES:
+                        self._trt11 = True
+                bar = tqdm(total=num_steps, desc=phase_name, leave=False, position=depth, dynamic_ncols=True) if depth < self.max_depth else None
+                self.phases[phase_name] = {"bar": bar, "depth": depth, "parent": parent_phase, "total": max(int(num_steps), 1), "n": 0}
+                self._report()
         except KeyboardInterrupt:
             self.cancel = True
 
     def step_complete(self, phase_name, step):
         try:
-            phase = self.phases.get(phase_name)
-            if phase is not None:
-                n = max(0, min(int(step), phase["total"]))
-                if phase["bar"] is not None:
-                    phase["bar"].update(n - phase["bar"].n)
-                phase["n"] = n
-                self._report()
-            return not self.cancel
+            with self._lock:
+                phase = self.phases.get(phase_name)
+                if phase is not None:
+                    n = max(0, min(int(step), phase["total"]))
+                    if phase["bar"] is not None:
+                        phase["bar"].update(n - phase["bar"].n)
+                    phase["n"] = n
+                    self._report()
+                return not self.cancel
         except KeyboardInterrupt:
             self.cancel = True
             return False
 
     def phase_finish(self, phase_name):
         try:
-            phase = self.phases.get(phase_name)
-            if phase is not None:
-                if phase["bar"] is not None:
-                    phase["bar"].update(phase["total"] - phase["bar"].n)
-                phase["n"] = phase["total"]
-                if phase_name == self.top or (self._trt11 and phase_name in _TRT11_RANGES):
-                    self._report()
-            self._close(phase_name)
+            with self._lock:
+                phase = self.phases.get(phase_name)
+                if phase is not None:
+                    if phase["bar"] is not None:
+                        phase["bar"].update(phase["total"] - phase["bar"].n)
+                    phase["n"] = phase["total"]
+                    if phase_name == self.top or (self._trt11 and phase_name in _TRT11_RANGES):
+                        self._report()
+                self._close(phase_name)
         except KeyboardInterrupt:
             self.cancel = True
 
     def close(self):
-        for name in list(self.phases):
-            self._close(name)
+        with self._lock:
+            for name in list(self.phases):
+                self._close(name)
 
 
 def _send(prefix, payload):
-    sys.stdout.write(prefix + json.dumps(payload) + "\n")
-    sys.stdout.flush()
+    line = prefix + json.dumps(payload) + "\n"
+    with _SEND_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def _progress_sender(min_interval=0.5):
+    lock = threading.Lock()
     last = {"time": 0.0, "text": None, "fraction": -1.0}
 
     def send(fraction, text):
-        now = time.monotonic()
-        done_now = fraction >= 1.0 and last["fraction"] < 1.0
-        if text == last["text"] and not done_now and now - last["time"] < min_interval:
-            return
-        last.update(time=now, text=text, fraction=float(fraction))
+        with lock:
+            now = time.monotonic()
+            done_now = fraction >= 1.0 and last["fraction"] < 1.0
+            if text == last["text"] and not done_now and now - last["time"] < min_interval:
+                return
+            last.update(time=now, text=text, fraction=float(fraction))
         _send(PROGRESS, {"fraction": float(fraction), "text": str(text)})
 
     return send

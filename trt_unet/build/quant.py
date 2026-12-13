@@ -11,7 +11,7 @@ import types
 import torch
 import torch.nn.functional as F
 
-from .. import common
+from .. import common, compat
 from ..engine import staging
 
 AUTO = "auto"
@@ -50,7 +50,6 @@ _FP8_MIN_POS = 2.0**-9
 AUTO_HEADROOM = int(3.2 * 2**30)
 MIN_QUANT_DIM = 512
 
-# Role-based fallback activation scales (used only when live calibration is unavailable).
 _FP8_SMALL_PATTERNS = (
     "cross_attn.k_proj", "cross_attn.v_proj", "cross_attn.output_proj", "text_embedder.",
     "attn2.to_out.0",
@@ -274,7 +273,6 @@ _SIBLING_ATTN = (
 
 
 def shared_input_siblings(weight_name: str) -> tuple:
-    """Returns checkpoint weight names guaranteed to share the exact same input activation tensor as `weight_name`."""
     base = base_weight_name(weight_name)
     if not base.endswith(".weight"):
         return (base,)
@@ -308,8 +306,7 @@ def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
         if not isinstance(w_param, torch.Tensor):
             continue
         w_name = f"{mod_name}.weight" if mod_name else "weight"
-        b_entry = backup.get("diffusion_model." + w_name)
-        w = getattr(b_entry, "weight", b_entry) if b_entry is not None else w_param
+        w = compat.backup_weight(backup, "diffusion_model." + w_name, w_param)
         shape = staging.logical_shape(w)
         if len(shape) != 2 or shape[0] < MIN_QUANT_DIM or shape[1] < MIN_QUANT_DIM:
             continue
@@ -468,7 +465,6 @@ _REDUCE_OPS_18 = frozenset({
 
 
 def _upgrade_opset17_nodes(graph):
-    """Upgrades opset-17 nodes that changed signature in opset 18+ (Reduce* axes attr -> input, Split num_outputs)."""
     import onnx
     from onnx import helper
 
@@ -852,7 +848,7 @@ def quantize_for_refit(
         blocks, blk_dim = _blocks(w, INT4_BLOCK_SIZE, transposed, "INT4")
         scale = (_amax(blocks, blk_dim) / 7.0).clamp_min(min_scale).to(scale_dtype).contiguous()
         q_i8 = div(blocks, scale.float().unsqueeze(blk_dim)).round_().clamp_(-8.0, 7.0).to(torch.int8)
-        return pack_int4(q_i8.reshape(w.shape) if transposed else q_i8), scale
+        return pack_int4(q_i8), scale
     if kind == FP4:
         blocks, blk_dim = _blocks(w, FP4_BLOCK_SIZE, transposed, "FP4")
         gs_dt = gscale_dtype or torch.bfloat16
@@ -1102,9 +1098,10 @@ def _save_disk_calib(arch_id: str, key: str, amaxes: dict):
             return
         data = {}
         if os.path.isfile(path):
-            old = common.read_json(path)
-            if isinstance(old, dict):
-                data = dict(old)
+            with contextlib.suppress(OSError, ValueError):
+                old = common.read_json(path)
+                if isinstance(old, dict):
+                    data = dict(old)
         data.pop(key, None)
         data[key] = amaxes
         while len(data) > 16:

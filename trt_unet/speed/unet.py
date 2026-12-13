@@ -111,12 +111,15 @@ def window_state(warmup: float, tail: float, min_steps: int, sigmas, levels, ind
     return levels, idle, done
 
 
-def sigma_position(levels: list, sigma, step: int, index: int) -> int:
+def _sigma_float(sigma) -> float:
     if isinstance(sigma, (int, float)):
-        sig = float(sigma)
-    else:
-        t = torch.as_tensor(sigma)
-        sig = float(t) if t.numel() == 1 else float(t.max())
+        return float(sigma)
+    t = torch.as_tensor(sigma)
+    return float(t) if t.numel() == 1 else float(t.max())
+
+
+def sigma_position(levels: list, sigma, step: int, index: int) -> int:
+    sig = _sigma_float(sigma)
     # Sigmas recomputed from log sigma (DPM++ SDE, RES) differ from the schedule's by FP32 rounding.
     return max(bisect.bisect_right(levels, -sig * (1 - 1e-4)) - 1, step + 1 if index else 0)
 
@@ -345,6 +348,10 @@ class Schedule:
                 self._cur_log_sigma = math.log(max(-self._levels[position], 1e-6))
             fallback_per = None
         else:
+            if sigma is not None:
+                sig_val = _sigma_float(sigma)
+                if sig_val > 0:
+                    self._cur_log_sigma = math.log(max(sig_val, 1e-6))
             position, fallback_per = index, max(1, total // steps)
         region = start <= position < end
         # Probe on a step's first call before/at start: multi-call ancestral/churn samplers add no noise on later calls.
@@ -469,7 +476,6 @@ class Schedule:
         return True
 
     def ran_full(self):
-        # A call the schedule gave a deep feature that the runtime ran in full instead
         self.shallow_calls -= 1
         self.full_calls += 1
 

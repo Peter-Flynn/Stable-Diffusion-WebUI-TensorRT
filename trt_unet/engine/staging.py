@@ -83,11 +83,19 @@ def param_tensor_attrs(params, *, plain_only: bool = False):
         return []
     is_dc = dataclasses.is_dataclass(params)
     pdict = getattr(params, "__dict__", None)
-    if not is_dc and not isinstance(pdict, dict):
+    slots = set()
+    for cls in type(params).__mro__:
+        cls_slots = cls.__dict__.get("__slots__")
+        if isinstance(cls_slots, str):
+            cls_slots = (cls_slots,)
+        if cls_slots:
+            slots.update(s for s in cls_slots if s not in ("__dict__", "__weakref__"))
+    if not is_dc and not isinstance(pdict, dict) and not slots:
         return None
     names = {f.name for f in dataclasses.fields(params)} if is_dc else set()
     if isinstance(pdict, dict):
         names.update(pdict.keys())
+    names.update(slots)
     out = []
     for k in sorted(names):
         v = getattr(params, k, None)
@@ -127,7 +135,6 @@ def _with_params(cls, layout, params, updates, qdata):
 
 
 def staging_plan(t):
-    """Unpacks a weight (`Tensor`, `ParameterGGUF`, `QuantizedTensor`, or `FusedBase`) into `(raw_tensors, rebuild_fn)` for async DMA."""
     if isinstance(t, FusedBase):
         all_raw, slices, rebuilders = [], [], []
         for p in t.parts:
@@ -286,15 +293,28 @@ class WeightStager:
         self.slot_used = [False, False]
         self.slot = 0
         self._keep_pinned = []
+        self._want_dma = bool(dma)
+        self._ready = False
         if self.dev.type != "cuda" or (not dma and gpu_size < (256 << 10)):
+            self._ready = True
             return
-        use_gpu = gpu_size >= (256 << 10)
-        pin_nb = min(_PIN_POOL_CAP, max(0, pin_size))
+        self.buf_nb = gpu_size if gpu_size >= (256 << 10) else 0
+        self.pin_nb = min(_PIN_POOL_CAP, max(0, pin_size))
+
+    def _ensure_ready(self):
+        # Allocate lazily on first copy_to_gpu()/stage() so host_items activation calibration runs without competing VRAM/pinned slabs.
+        if self._ready:
+            return
+        self._ready = True
+        use_gpu = self.buf_nb >= (256 << 10)
+        pin_nb = self.pin_nb
+        if not use_gpu and not self._want_dma:
+            return
         acquired_pins = None
         try:
             with torch.cuda.device(self.dev):
                 if use_gpu:
-                    self.gpu_bufs = [torch.empty(gpu_size, dtype=torch.uint8, device=self.dev) for _ in range(2 if self.dual else 1)]
+                    self.gpu_bufs = [torch.empty(self.buf_nb, dtype=torch.uint8, device=self.dev) for _ in range(2 if self.dual else 1)]
                 if pin_nb > 0:
                     acquired_pins = acquire_pins(pin_nb)
                     self._pin_backing = acquired_pins
@@ -308,7 +328,6 @@ class WeightStager:
                     # Order stream-ordered gpu_bufs allocations on compute_stream ahead of copy_stream writes.
                     self.ev_use[0].record(self.compute_stream)
                     self.copy_stream.wait_event(self.ev_use[0])
-            self.buf_nb, self.pin_nb = (gpu_size if use_gpu else 0), pin_nb
         except RuntimeError:
             if acquired_pins is not None:
                 release_pins(acquired_pins)
@@ -323,7 +342,10 @@ class WeightStager:
         return slot
 
     def copy_to_gpu(self, raw: torch.Tensor):
-        if self.copy_stream is None or not self.dual or raw.is_cuda:
+        if not self.dual or raw.is_cuda:
+            return None
+        self._ensure_ready()
+        if self.copy_stream is None:
             return None
         nb = raw.numel() * raw.element_size()
         if nb < (1 << 20):
@@ -356,7 +378,6 @@ class WeightStager:
         return g
 
     def stage(self, base, lora_items=None):
-        """Returns `(slot, gpu_base, gpu_lora)` when `dual_gpu=True`, or `gpu_base` when `dual_gpu=False`."""
         plan = staging_plan(base)
         if plan is None:
             return (None, None, None) if self.dual else move_weight(base, self.dev)
@@ -370,6 +391,7 @@ class WeightStager:
                 scales.append(sc)
         if all(t.is_cuda and t.device == self.dev for t in tensors):
             return (None, base, lora_items) if self.dual else base
+        self._ensure_ready()
         packed = plan_pack(tensors, self.dev) if self.gpu_bufs is not None else None
         if packed is None or packed[1] > self.buf_nb or (packed[2] > 0 and (self.pins is None or packed[2] > self.pin_nb)):
             to_dev = lambda t: t if (t.is_cuda and t.device == self.dev) else t.to(self.dev)
@@ -484,7 +506,8 @@ def _dequant_fp8_tensor(qdata: torch.Tensor, scale) -> torch.Tensor:
         and qdata.shape[1] % s.shape[1] == 0
     ):
         bh, bw = qdata.shape[0] // s.shape[0], qdata.shape[1] // s.shape[1]
-        return (out.reshape(s.shape[0], bh, s.shape[1], bw) * s[:, None, :, None]).reshape(qdata.shape).contiguous()
+        out.reshape(s.shape[0], bh, s.shape[1], bw).mul_(s[:, None, :, None])
+        return out
     raise ValueError(f"Unsupported FP8 scale shape {tuple(s.shape)} for weight {tuple(qdata.shape)}")
 
 
@@ -547,7 +570,7 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
         if qp is not None:
             qdata, layout, params = qp
             layout_s = _layout_name(layout)
-            if layout_s in ("TensorCoreFP8E4M3Layout", "TensorCoreFP8Layout", "TensorCoreFP8E5M2Layout") and not getattr(params, "transposed", False):
+            if layout_s in (*_FP8_E4M3_LAYOUTS, "TensorCoreFP8E5M2Layout") and not getattr(params, "transposed", False):
                 dev = torch.device(device) if device is not None else qdata.device
                 q = qdata if qdata.device == dev else qdata.to(dev)
                 orig = tuple(getattr(params, "orig_shape", ()) or ())
@@ -625,10 +648,9 @@ def sanitize_float_scale(s_f: torch.Tensor, dtype: torch.dtype) -> tuple:
     return safe, bad, neg
 
 
+_FP8_E4M3_LAYOUTS = ("TensorCoreFP8E4M3Layout", "TensorCoreFP8Layout")
 _LAYOUT_FORMATS = {
     "TensorCoreNVFP4Layout": ("fp4", "NVFP4"),
-    "TensorCoreFP8E4M3Layout": ("fp8", "FP8"),
-    "TensorCoreFP8Layout": ("fp8", "FP8"),
     "TensorCoreFP8E5M2Layout": ("fp8_e5m2", "FP8 E5M2"),
     "TensorCoreMXFP8Layout": ("mxfp8", "MXFP8"),
     "TensorCoreConvRotW4A4Layout": ("convrot_w4a4", "ConvRot W4A4"),
@@ -636,7 +658,6 @@ _LAYOUT_FORMATS = {
 
 
 def layer_quant_format(weight, module=None) -> tuple:
-    """Returns `(code, display_label)` for quantized Linear weights, or `(None, None)` for standard floats."""
     gguf_cls = getattr(weight, "gguf_cls", None)
     if gguf_cls is not None:
         qname = _gguf_name(weight, gguf_cls, "GGUF")
@@ -656,7 +677,7 @@ def layer_quant_format(weight, module=None) -> tuple:
     qdata, layout = getattr(weight, "_qdata", None), getattr(weight, "_layout_cls", None)
     if isinstance(qdata, torch.Tensor) and layout is not None:
         layout_s = _layout_name(layout)
-        if layout_s in ("TensorCoreFP8E4M3Layout", "TensorCoreFP8Layout"):
+        if layout_s in _FP8_E4M3_LAYOUTS:
             params = getattr(weight, "_params", None)
             scale = getattr(params, "scale", None)
             shape = tuple(getattr(params, "orig_shape", ()) or qdata.shape)
@@ -694,21 +715,27 @@ def _passthrough_per_channel(qdata: torch.Tensor, scale, kind: str, scale_dtype:
         shape_ok = rows
     else:
         return None
+    cpu_src = (
+        scale_check
+        if (isinstance(scale_check, torch.Tensor) and scale_check.device.type == "cpu")
+        else (scale if scale.device.type == "cpu" else None)
+    )
+    chk_cpu = cpu_src.detach().float() if cpu_src is not None else None
     if scale_dtype == torch.float16:
         # Prefer the CPU-resident checkpoint scale when available to avoid per-layer GPU->CPU sync stalls.
-        src = scale_check if (isinstance(scale_check, torch.Tensor) and scale_check.device.type == "cpu") else scale
-        chk = src.detach().float()
+        chk = chk_cpu if chk_cpu is not None else scale.detach().float()
         nonzero_fin = torch.isfinite(chk) & (chk != 0)
         if bool((nonzero_fin & ((chk.abs() < 1e-4) | (chk.abs() > 65504.0))).any()):
             return None
     s_f = scale.to(device=dev, dtype=torch.float32).reshape(shape_ok)
     if shape_ok == 1:
         s_f = s_f.expand(rows)
+    if chk_cpu is not None and bool((torch.isfinite(chk_cpu) & (chk_cpu > 0)).all()):
+        return qdata.clone(memory_format=torch.contiguous_format), s_f.clamp_min(min_scale_for(scale_dtype)).to(scale_dtype).contiguous()
     safe_s, bad, neg = sanitize_float_scale(s_f, scale_dtype)
     if kind == "fp8":
-        q_u8 = qdata.contiguous().view(torch.uint8)
+        q_u8 = torch.bitwise_xor(qdata.contiguous().view(torch.uint8), neg.to(torch.uint8).unsqueeze(1) << 7)
         q_u8 = torch.where(bad.unsqueeze(1), q_u8.new_zeros(()), q_u8)
-        q_u8 = torch.where(neg.unsqueeze(1), torch.bitwise_xor(q_u8, 0x80), q_u8)
         return q_u8.view(_FP8_E4M3).contiguous(), safe_s
     if kind == "int8":
         q_i8 = qdata.contiguous()
@@ -764,7 +791,7 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
             w_sf = quant.unswizzle_nvfp4_scales(block_scale.to(device=qdata.device).contiguous().view(torch.uint8), rows, cols // quant.MXFP8_BLOCK_SIZE)
             return None if w_sf is None else quant.sanitize_mxfp8_block_scales(qdata[:rows, :cols], w_sf, rows, cols)
         orig_scale = getattr(getattr(orig_base, "_params", None), "scale", None) if orig_base is not None else None
-        if kind == quant.FP8 and layout_s in ("TensorCoreFP8E4M3Layout", "TensorCoreFP8Layout"):
+        if kind == quant.FP8 and layout_s in _FP8_E4M3_LAYOUTS:
             if qdata.dtype != _FP8_E4M3 or qdata.shape[1] < cols:
                 return None
             return _passthrough_per_channel(qdata[:rows, :cols], getattr(params, "scale", None), quant.FP8, scale_dtype, scale_check=orig_scale)

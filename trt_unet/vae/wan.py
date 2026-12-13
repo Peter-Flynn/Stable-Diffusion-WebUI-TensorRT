@@ -607,14 +607,12 @@ def scaled_bias(canonical_name: str) -> bool:
     return canonical_name.endswith(".bias") and canonical_name not in _UNSCALED_BIASES and not canonical_name.endswith(".to_qkv.bias")
 
 
-def extract_weight(tensor: torch.Tensor, canonical_name: str, device=None, scale: float = 1.0) -> torch.Tensor:
+def extract_weight(tensor: torch.Tensor, canonical_name: str, scale: float = 1.0) -> torch.Tensor:
     t = tensor.data
     if t.ndim == 5:
         t = t[:, :, -1, :, :].contiguous()
     elif canonical_name.endswith(".gamma") and t.ndim == 4:
         t = t.squeeze(-1).contiguous()
-    if device is not None:
-        t = t.to(device)
     return t.float() * scale if scale != 1.0 and scaled_bias(canonical_name) else t
 
 

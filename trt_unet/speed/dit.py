@@ -191,7 +191,7 @@ class _CfgCache:
     def update_pair(
         self, skey, step_index: int, progress: float, cond_scale: float, adaptive_cos: float, readback, weight_err_fn,
         *, same_latent: bool = False, eq_cache: dict = None, predictor=None, sigma_slice=None, tail_probe_start: float = None,
-        store_delta: bool = True, is_flow: bool = False, u_now: float = None,
+        store_delta: bool = True, is_flow: bool = False, u_now: float = None, need_guide: bool = True,
     ) -> bool:
         fc, fu = self.fresh_cond.get(skey), self.last_uncond.get(skey)
         if fc is None or fu is None or fc[0] != step_index or fc[2] != "full" or fu[0] != step_index or fu[2] != "full":
@@ -232,7 +232,7 @@ class _CfgCache:
                 dd_cos = F.cosine_similarity(dd.flatten(1), prev_dd.flatten(1), dim=1).max()
                 readback.send(("tail_dd", skey, self.tail_gen(skey)), dd_rel, dd_cos)
             self.prev_dd[skey] = dd.detach()
-        if cond_scale > 1.01:
+        if need_guide and cond_scale > 1.01:
             scaled = cond_scale * delta
             guided = u_out - scaled
             cdim = tuple(range(1, c_out.ndim - 2))
@@ -266,7 +266,6 @@ class DiTSchedule:
         self._apply_policy()
 
         self.index = self.sigmas = self._levels = self._undecided = None
-        self._max_sigma_cache = None  # (sigmas_ref, max_sigma)
         self.region = self.idle = self.done = False
         self._progress = 0.0
         self._progress_offset = 0.0
@@ -530,10 +529,11 @@ class DiTSchedule:
                 if st.last_full_index == origin:
                     st.reset()
                     self._cfg.clear_skey(skey)
-                elif st.hist_indices and st.hist_indices[0] <= origin:
+                elif (st.hist_indices and st.hist_indices[0] <= origin) or (st.cd_indices and st.cd_indices[0] <= origin):
                     # Prune history entries computed under the pre-move prompt while keeping newer steps intact.
                     keep_from = next((i for i, hi in enumerate(st.hist_indices) if hi > origin), len(st.hist_indices))
-                    if keep_from >= len(st.hist_indices):
+                    ck = next((i for i, hi in enumerate(st.cd_indices) if hi > origin), len(st.cd_indices))
+                    if keep_from >= len(st.hist_indices) and ck >= len(st.cd_indices):
                         st.reset()
                     else:
                         del st.us[:keep_from], st.ys[:keep_from], st.hist_indices[:keep_from]
@@ -541,7 +541,6 @@ class DiTSchedule:
                         del st.vde_us[:vk], st.vde_alphas[:vk], st.vde_betas[:vk], st.vde_indices[:vk]
                         if not st.vde_us:
                             st.vde_dir = None
-                        ck = next((i for i, hi in enumerate(st.cd_indices) if hi > origin), len(st.cd_indices))
                         del st.cd_lams[:ck], st.cd_vals[:ck], st.cd_indices[:ck]
                         if not st.cd_vals:
                             st.core_consec = 0
@@ -614,20 +613,13 @@ class DiTSchedule:
     def _is_upward_jump(self, u_now: float, st: _BranchState = None) -> bool:
         if self._prev_u is not None and u_now > self._prev_u + 1e-7:
             return True
-        return st is not None and bool(st.us) and u_now > st.us[-1] + 1e-7
+        if st is None:
+            return False
+        prev = st.us[-1] if st.us else st.last_full_u
+        return prev is not None and u_now > prev + 1e-7
 
     def _flow_sigma_blocked(self, u_now: float) -> bool:
-        if self.quality < 0.85 or getattr(self.predictor, "prediction_type", "const") != "const":
-            return False
-        if self.sigmas:
-            if self._max_sigma_cache is None or self._max_sigma_cache[0] is not self.sigmas:
-                self._max_sigma_cache = (self.sigmas, max(float(s) for s in self.sigmas))
-            max_sig = self._max_sigma_cache[1]
-        elif self._levels:
-            max_sig = -float(self._levels[0])
-        else:
-            max_sig = float(getattr(self.predictor, "sigma_max", 1.0) or 1.0)
-        if max_sig > 1.05:
+        if self.quality < 0.85 or not self._is_flow:
             return False
         # Regime-I speciation guard for shifted Flow schedules: protect sigma >= 0.90 at q >= 0.90.
         ceil = 0.895 if self.quality >= 0.90 else 0.95 - 0.055 * ((self.quality - 0.85) / 0.05)
@@ -735,6 +727,52 @@ class DiTSchedule:
             self._readback.send(("move", bkey, st.last_full_index), dist)
         return True
 
+    def _phase_lock_groups(
+        self,
+        raw_groups: list,
+        step_cache: dict,
+        *,
+        blocked: bool,
+        batched_1to1: bool,
+        batched_drop: bool,
+        drop_uncond: bool,
+        n_groups: int,
+        chunk: int,
+        check_fn,
+        sibling_check_fn,
+        unbatched_u_override=None,
+    ) -> list:
+        flags = []
+        for slc, bkey, is_u in raw_groups:
+            if blocked or (batched_drop and is_u):
+                ok = False
+            elif batched_1to1 and not batched_drop and flags and not flags[0]:
+                ok = False
+            elif not batched_1to1 and step_cache.get(self._group_key(bkey)) is False:
+                ok = False
+            elif unbatched_u_override is not None and is_u and unbatched_u_override(bkey):
+                ok = True
+            else:
+                ok = check_fn(slc, bkey)
+            flags.append(ok)
+        # Phase-lock across split calls (unbatched MOSS, multi-cond A AND B, Perp-Neg).
+        if not batched_1to1 and not blocked:
+            group_keys = {g[1] for g in raw_groups}
+            for gi, (slc, bkey, _) in enumerate(raw_groups):
+                gkey = self._group_key(bkey)
+                if gkey not in step_cache:
+                    if n_groups == 1 and bkey[0] == 0 and drop_uncond:
+                        step_cache[gkey] = flags[gi]
+                    else:
+                        same_g_ok = all(ok for g, ok in zip(raw_groups, flags) if self._group_key(g[1]) == gkey)
+                        step_cache[gkey] = same_g_ok and all(
+                            k[2] == chunk and sibling_check_fn(k, slc)
+                            for k, _ in self._active_branches(gkey=gkey, exclude=group_keys)
+                        )
+                if not step_cache[gkey]:
+                    flags[gi] = False
+        return flags
+
     def plan_call(
         self,
         x: torch.Tensor,
@@ -805,8 +843,9 @@ class DiTSchedule:
         skey = (occs[0], chunk, spatial, cond_key) if occ_match else None
         if skip_blocks and skey is not None:
             self._step_slg.add(skey)
+        need_latent_eq = self.consec_cap > 0 or self.tail_uncond_drop > 0.0 or self.fc_max_consec > 0 or self.adaptive_cos > 0.0
         unbatched_fc = None
-        if n_groups == 1 and raw_groups[0][2] and skey is not None:
+        if need_latent_eq and n_groups == 1 and raw_groups[0][2] and skey is not None:
             fc_chk = self._cfg.fresh_cond.get(skey)
             if fc_chk is not None and fc_chk[0] == self.index:
                 if _same_latent(x[0:chunk], fc_chk[3], self._step_eq):
@@ -815,7 +854,8 @@ class DiTSchedule:
                     self._disable_cfg(no_skip=True)
 
         batched_1to1 = (
-            occ_match
+            need_latent_eq
+            and occ_match
             and n_groups == 2
             and not self._asymmetric_cfg
             and not (self.done and self.quality >= 0.90)
@@ -834,50 +874,23 @@ class DiTSchedule:
 
         # When batched_1to1 holds, both halves share the identical latent so one Wiener rfft2 serves both groups.
         canon_x = x[raw_groups[0][0]] if batched_1to1 else None
-        skip_blocked = self.done or prefer_unbatched_tail or prompt_changed
-        batched_cfg = batched_1to1 and (tail_drop or fc_ok)
-        groups = []
-        for slc, bkey, is_u in raw_groups:
-            if skip_blocked or (batched_cfg and is_u):
-                can_skip = False
-            elif batched_1to1 and not batched_cfg and groups and not groups[0][3]:
-                can_skip = False
-            elif not batched_1to1 and self._step_skip.get(self._group_key(bkey)) is False:
-                can_skip = False
-            elif (
-                not batched_1to1
-                and n_groups == 1
-                and is_u
-                and skey is not None
-                and (tail_drop or fc_ok)
-                and self._step_skip.get(self._group_key(bkey))
-                and unbatched_fc is not None
-            ):
-                can_skip = True
-            else:
-                x_slc = canon_x if canon_x is not None else x[slc]
-                can_skip = self._branch_can_skip(bkey, u_now, x_slice=x_slc)
-            groups.append((slc, bkey, is_u, can_skip))
+        skip_blocked = self.done or prefer_unbatched_tail or prompt_changed or self.consec_cap <= 0
+        drop_any = tail_drop or fc_ok
+        skip_flags = self._phase_lock_groups(
+            raw_groups, self._step_skip,
+            blocked=skip_blocked, batched_1to1=batched_1to1, batched_drop=batched_1to1 and drop_any,
+            drop_uncond=drop_any, n_groups=n_groups, chunk=chunk,
+            check_fn=lambda slc, bkey: self._branch_can_skip(bkey, u_now, x_slice=canon_x if canon_x is not None else x[slc]),
+            sibling_check_fn=lambda k, slc: self._branch_can_skip(k, u_now, x_slice=x[slc]),
+            unbatched_u_override=(
+                lambda bkey: not batched_1to1 and n_groups == 1 and skey is not None and drop_any
+                and bool(self._step_skip.get(self._group_key(bkey))) and unbatched_fc is not None
+            ),
+        )
+        groups = [(slc, bkey, is_u, ok) for (slc, bkey, is_u), ok in zip(raw_groups, skip_flags)]
 
-        # Phase-lock full-skip per group key across split calls (unbatched MOSS, multi-cond A AND B, Perp-Neg).
-        if not batched_1to1 and not self.done and not prefer_unbatched_tail:
-            group_keys = {g[1] for g in groups}
-            for gi, (slc, bkey, is_u, can_skip) in enumerate(groups):
-                gkey = self._group_key(bkey)
-                if gkey not in self._step_skip:
-                    if n_groups == 1 and bkey[0] == 0 and (tail_drop or fc_ok):
-                        self._step_skip[gkey] = can_skip
-                    else:
-                        same_g_ok = all(g[3] for g in groups if self._group_key(g[1]) == gkey)
-                        self._step_skip[gkey] = same_g_ok and all(
-                            k[2] == chunk and self._branch_can_skip(k, u_now, x_slice=x[slc])
-                            for k, _ in self._active_branches(gkey=gkey, exclude=group_keys)
-                        )
-                if not self._step_skip[gkey]:
-                    groups[gi] = (slc, bkey, is_u, False)
-
-        if not self.done and not prefer_unbatched_tail:
-            if all(g[3] for g in groups) or (batched_1to1 and (tail_drop or fc_ok) and any(g[1][0] == 0 and g[3] for g in groups)):
+        if not skip_blocked:
+            if all(skip_flags) or (batched_1to1 and drop_any and any(g[1][0] == 0 and g[3] for g in groups)):
                 return {"mode": "skip_all", "groups": groups, "u": u_now, "skey": skey, "tail_drop": tail_drop, "fc_ok": fc_ok, "batched_1to1": batched_1to1, "same_latent": same_latent}
 
         if unbatched_fc is not None and (
@@ -889,42 +902,25 @@ class DiTSchedule:
         if self.has_shallow and self.core_max_consec > 0 and not self.done and not prefer_unbatched_tail and groups:
             batched_tail = batched_1to1 and tail_drop
             core_blocked = prompt_changed or upward_jump
-            core_ok = []
-            for slc, bkey, is_u, _ in groups:
-                if core_blocked or (batched_tail and is_u):
-                    ok = False
-                elif batched_1to1 and not batched_tail and core_ok and not core_ok[0]:
-                    ok = False
-                elif not batched_1to1 and self._step_core_shallow.get(self._group_key(bkey)) is False:
-                    ok = False
-                else:
-                    ok = self._branch_can_core_shallow(bkey, u_now)
-                core_ok.append(ok)
-            if not batched_1to1:
-                group_keys = {g[1] for g in groups}
-                for gi, (slc, bkey, is_u, _) in enumerate(groups):
-                    gkey = self._group_key(bkey)
-                    if gkey not in self._step_core_shallow:
-                        if n_groups == 1 and bkey[0] == 0 and tail_drop:
-                            self._step_core_shallow[gkey] = core_ok[gi]
-                        else:
-                            same_g_ok = all(ok for g, ok in zip(groups, core_ok) if self._group_key(g[1]) == gkey)
-                            self._step_core_shallow[gkey] = same_g_ok and all(
-                                k[2] == chunk and self._branch_can_core_shallow(k, u_now)
-                                for k, _ in self._active_branches(gkey=gkey, exclude=group_keys)
-                            )
-                    if not self._step_core_shallow[gkey]:
-                        core_ok[gi] = False
+            core_ok = self._phase_lock_groups(
+                raw_groups, self._step_core_shallow,
+                blocked=core_blocked, batched_1to1=batched_1to1, batched_drop=batched_tail,
+                drop_uncond=tail_drop, n_groups=n_groups, chunk=chunk,
+                check_fn=lambda _slc, bkey: self._branch_can_core_shallow(bkey, u_now),
+                sibling_check_fn=lambda k, _slc: self._branch_can_core_shallow(k, u_now),
+            )
             if batched_tail and any(g[1][0] == 0 and ok for g, ok in zip(groups, core_ok)):
+                all_core = all(self._branch_can_core_shallow(bkey, u_now) for _, bkey, _, _ in groups)
                 return {
                     "mode": "batched_shallow_cfg",
                     "cfg_kind": "batched_cfg_drop",
+                    "shallow_fallback": all_core,
                     "groups": groups, "u": u_now, "skey": skey, "batched_1to1": True, "same_latent": True,
                 }
             if not batched_tail and all(core_ok):
                 return {"mode": "shallow", "groups": groups, "u": u_now, "skey": skey, "batched_1to1": batched_1to1, "same_latent": same_latent}
 
-        if batched_1to1 and (tail_drop or fc_ok):
+        if batched_1to1 and drop_any:
             return {"mode": "batched_cfg_drop" if tail_drop else "batched_fastercache", "groups": groups, "u": u_now, "skey": skey, "batched_1to1": True, "same_latent": True}
 
         return {"mode": "full", "groups": groups, "u": u_now, "skey": skey, "batched_1to1": batched_1to1, "same_latent": same_latent}
@@ -934,23 +930,27 @@ class DiTSchedule:
         if not target_groups or expected_tokens <= 0:
             return None
         lam_now = bcv.lam_coord(plan["u"], is_flow=self._is_flow)
+        exp_tok = int(expected_tokens)
         parts = []
         for entry in target_groups:
             st = self.branches.get(entry[1])
             if st is None or not st.cd_vals:
                 return None
-            if len(st.cd_vals) >= 2:
+            last = st.cd_vals[-1]
+            if last.ndim != 3 or int(last.shape[1]) != exp_tok:
+                return None
+            cd = last
+            if len(st.cd_vals) >= 2 and last.shape == st.cd_vals[-2].shape:
                 dl = st.cd_lams[-1] - st.cd_lams[-2]
                 if abs(dl) > 1e-6:
                     s = max(0.0, min(1.0, (lam_now - st.cd_lams[-1]) / dl))
-                    cd = st.cd_vals[-1].float() + s * (st.cd_vals[-1].float() - st.cd_vals[-2].float())
-                else:
-                    cd = st.cd_vals[-1]
-            else:
-                cd = st.cd_vals[-1]
-            if cd.ndim != 3 or int(cd.shape[1]) != int(expected_tokens):
-                return None
-            parts.append(cd.to(dtype))
+                    if s > 1e-6:
+                        cd = last.float().mul(1.0 + s).sub_(st.cd_vals[-2].float(), alpha=s)
+            if cd.dtype != dtype:
+                if dtype == torch.float16:
+                    cd = torch.where(cd.abs() > 65504.0, torch.sign(cd) * 65504.0, cd)
+                cd = cd.to(dtype)
+            parts.append(cd)
         return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)).contiguous()
 
     def note_shallow_group(self, bkey: tuple, x_slice: torch.Tensor = None, out_slice: torch.Tensor = None):
@@ -971,9 +971,8 @@ class DiTSchedule:
         dd_l = self._cfg.dd_lams.get(skey)
         if dd_v and dd_l and sigma_slice is not None and u_now is not None:
             dd_hat = bcv.bcv_causal(dd_l, dd_v, bcv.lam_coord(u_now, is_flow=self._is_flow))
-            _, vs = _x0_scales(self.predictor, sigma_slice, cond_out.float())
+            _, vs = _x0_scales(self.predictor, sigma_slice, cond_out)
             return (cond_out.float() + dd_hat / vs.clamp_min(1e-6)).to(x_dtype)
-        # Fallback when clean-x0 delta history is unavailable: u_hat = c_t + (u_a - c_a).
         return (cond_out.float() + self._cfg.delta[skey]).to(x_dtype)
 
     def forecast_step(self, plan: dict, x: torch.Tensor, sigma: torch.Tensor) -> torch.Tensor:
@@ -1045,7 +1044,8 @@ class DiTSchedule:
     ):
         if self.index is None or self._branch_volatile(bkey) or (self.done and not self.tail_cfg_active()):
             return
-        self._step_core_shallow[self._group_key(bkey)] = False
+        gkey = self._group_key(bkey)
+        self._step_skip[gkey] = self._step_core_shallow[gkey] = False
         tag, skey = bkey[0], _skey_of(bkey)
         if tag == 0:
             self._cfg.fresh_cond[skey] = (self.index, out_slice.detach(), "full", x_slice.detach())
@@ -1064,37 +1064,41 @@ class DiTSchedule:
             st.clear_history()
             self._cfg.clear_skey(skey)
 
+        need_skip = self.consec_cap > 0
+        need_guide = need_skip or self.fc_max_consec > 0
         if tag in (0, 1) and skey not in self._volatile_skeys and not self._asymmetric_cfg:
             is_batched = same_latent if batched is None else batched
             tail_probe = max(0.50, 1.0 - self.tail_uncond_drop - 0.15) if (not is_batched and self.quality >= 0.90 and self.tail_uncond_drop > 0.0) else None
-            if not self._cfg.update_pair(
+            store_delta = self.fc_max_consec > 0
+            if (store_delta or self.adaptive_cos > 0.0 or tail_probe is not None or need_guide) and not self._cfg.update_pair(
                 skey, self.index, self._sched_progress(), self._cond_scale, self.adaptive_cos, self._readback, self._weighted_rel_err,
                 same_latent=same_latent, eq_cache=self._step_eq, predictor=self.predictor, sigma_slice=sigma_slice, tail_probe_start=tail_probe,
-                store_delta=self.fc_max_consec > 0, is_flow=self._is_flow, u_now=u_now,
+                store_delta=store_delta, is_flow=self._is_flow, u_now=u_now, need_guide=need_guide,
             ):
                 self._disable_cfg(no_skip=True)
                 return
 
-        target = to_x0(self.predictor, sigma_slice, out_slice, x_slice)
-        if len(st.ys) >= 2 and st.last_full_u is not None and (st.last_full_u - u_now) > 1e-7:
-            du, age, idx_now = st.last_full_u - u_now, st.consec_skips + 1, self.index
-            if self.method in ("auto", "freqca"):
-                pred_primary = freqca_forecast(st.us, st.ys, u_now, order=self.order)
-                self._readback.send(("err", bkey, du, st.gen, False, (idx_now, age)), self._weighted_rel_err(pred_primary, target, skey))
-            if self.method in ("auto", "vde") and len(st.vde_us) >= 2 and st.vde_dir is not None:
-                v_vde = vde_predict(st.vde_us, st.vde_alphas, st.vde_betas, st.vde_dir, x_slice, u_now)
-                rel_vde = self._weighted_rel_err(to_x0(self.predictor, sigma_slice, v_vde, x_slice), target, skey)
-                self._readback.send(("err", bkey, du, st.gen, True, (idx_now, age) if self.method == "vde" else None), rel_vde)
+        if need_skip:
+            target = to_x0(self.predictor, sigma_slice, out_slice, x_slice)
+            if len(st.ys) >= 2 and st.last_full_u is not None and (st.last_full_u - u_now) > 1e-7:
+                du, age, idx_now = st.last_full_u - u_now, st.consec_skips + 1, self.index
+                if self.method in ("auto", "freqca"):
+                    pred_primary = freqca_forecast(st.us, st.ys, u_now, order=self.order)
+                    self._readback.send(("err", bkey, du, st.gen, False, (idx_now, age)), self._weighted_rel_err(pred_primary, target, skey))
+                if self.method in ("auto", "vde") and len(st.vde_us) >= 2 and st.vde_dir is not None:
+                    v_vde = vde_predict(st.vde_us, st.vde_alphas, st.vde_betas, st.vde_dir, x_slice, u_now)
+                    rel_vde = self._weighted_rel_err(to_x0(self.predictor, sigma_slice, v_vde, x_slice), target, skey)
+                    self._readback.send(("err", bkey, du, st.gen, True, (idx_now, age) if self.method == "vde" else None), rel_vde)
 
-        _push_hist(st.us, (st.ys, st.hist_indices), u_now, (target, self.index), HISTORY_LEN)
-        if self.method in ("auto", "vde"):
-            alpha, beta, u_dir = vde_decompose(x_slice, out_slice)
-            _push_hist(st.vde_us, (st.vde_alphas, st.vde_betas, st.vde_indices), u_now, (alpha, beta, self.index), 2)
-            st.vde_dir = u_dir
-        if self.wiener_thresh < math.inf and len(st.ys) >= 2:
-            w_src = wiener_x_ref if wiener_x_ref is not None else x_slice
-            spec, _, norm = self._wiener_spec(w_src, u_now, need_norm=True)
-            st.wiener_x, st.wiener_shape, st.wiener_norm = spec, tuple(x_slice.shape), norm
+            _push_hist(st.us, (st.ys, st.hist_indices), u_now, (target, self.index), HISTORY_LEN)
+            if self.method in ("auto", "vde"):
+                alpha, beta, u_dir = vde_decompose(x_slice, out_slice)
+                _push_hist(st.vde_us, (st.vde_alphas, st.vde_betas, st.vde_indices), u_now, (alpha, beta, self.index), 2)
+                st.vde_dir = u_dir
+            if self.wiener_thresh < math.inf and len(st.ys) >= 2:
+                w_src = wiener_x_ref if wiener_x_ref is not None else x_slice
+                spec, _, norm = self._wiener_spec(w_src, u_now, need_norm=True)
+                st.wiener_x, st.wiener_shape, st.wiener_norm = spec, tuple(x_slice.shape), norm
         if core_delta is not None:
             lam_now = bcv.lam_coord(u_now, is_flow=self._is_flow)
             _push_hist(st.cd_lams, (st.cd_vals, st.cd_indices), lam_now, (core_delta.detach(), self.index), 2)

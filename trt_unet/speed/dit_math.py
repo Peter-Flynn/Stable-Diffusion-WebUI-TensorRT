@@ -111,7 +111,6 @@ def sigma_from_timesteps(predictor, timesteps: torch.Tensor) -> torch.Tensor:
 
 
 def vde_decompose(x: torch.Tensor, v: torch.Tensor) -> tuple:
-    """Orthogonal velocity decomposition v = alpha * x + beta * ||x|| * u_dir (VDE)."""
     xf, vf = x.float(), v.float()
     dims = tuple(range(1, xf.ndim))
     x_norm = torch.linalg.vector_norm(xf, dim=dims, keepdim=True).clamp_min(1e-6)
@@ -134,7 +133,6 @@ def vde_predict(vde_us: list, vde_alphas: list, vde_betas: list, vde_dir: torch.
 
 
 def forecast_weights(us: list, target_u: float, *, order: int = 2, hermite_sigma: float = HERMITE_SIGMA) -> list:
-    """Scaled physicist Hermite basis (HiCache) weights `[w_0, ..., w_{K-1}]` (sum == 1) on non-uniform sigma grids."""
     k = len(us)
     if k == 0:
         raise ValueError("empty history")
@@ -145,7 +143,6 @@ def forecast_weights(us: list, target_u: float, *, order: int = 2, hermite_sigma
     if abs(du_prev) < 1e-8 or abs(du) < 1e-12:
         return [0.0] * (k - 1) + [1.0]
 
-    # Cap extrapolation step ratio so abrupt schedule jumps cannot amplify noise.
     s = du / du_prev
     if abs(s) > 4.0:
         s = math.copysign(4.0, s)
@@ -174,21 +171,24 @@ def eval_linear_combination(tensors: list, weights: list) -> torch.Tensor:
     return acc
 
 
+def spectral_combine(lf_part: torch.Tensor, hf_part: torch.Tensor, cutoff: float = FREQCA_CUTOFF) -> torch.Tensor:
+    lf, hf = lf_part.float(), hf_part.float()
+    h, w_dim = lf.shape[-2], lf.shape[-1]
+    if h < 4 or w_dim < 4:
+        return hf
+    m_lf = _lf_mask(h, w_dim, cutoff, lf.device)
+    # By FFT linearity: m*F(lf) + (1-m)*F(hf) == F(hf) + m*F(lf - hf) (2 FFTs instead of 3).
+    return hf + torch.fft.irfft2(m_lf * torch.fft.rfft2(lf - hf), s=(h, w_dim))
+
+
 def freqca_forecast(us: list, ys: list, target_u: float, *, order: int = 2, cutoff: float = FREQCA_CUTOFF) -> torch.Tensor:
-    """FreqCa: reuses low spatial frequencies of x0 and forecasts high frequencies with Hermite."""
     y_last = ys[-1].float()
     if len(ys) < 2:
         return y_last
     ws = forecast_weights(us, target_u, order=order)
     if ws[-1] == 1.0 and all(w == 0.0 for w in ws[:-1]):
         return y_last
-    y_fc = eval_linear_combination(ys, ws)
-    h, w_dim = y_last.shape[-2], y_last.shape[-1]
-    if h < 4 or w_dim < 4:
-        return y_fc
-    m_lf = _lf_mask(h, w_dim, cutoff, y_last.device)
-    # By FFT linearity: m*F(y_last) + (1-m)*F(y_fc) == F(y_fc) + m*F(y_last - y_fc) (2 FFTs instead of 3).
-    return y_fc + torch.fft.irfft2(m_lf * torch.fft.rfft2(y_last - y_fc), s=(h, w_dim))
+    return spectral_combine(y_last, eval_linear_combination(ys, ws), cutoff=cutoff)
 
 
 def _lerp(a: float, b: float, t: float) -> float:
