@@ -687,6 +687,7 @@ class BcvController:
                 sc, sn = sig_vals[i], sig_vals[i + 1]
                 dc = dc2 = den2 = None
                 if not (is_pass_live() and not self.aborted):
+                    self.aborted = True
                     _clear_bridge(drop_history=True)
                     self.mode = "off"
                     pass_obj.bcv_owns = False

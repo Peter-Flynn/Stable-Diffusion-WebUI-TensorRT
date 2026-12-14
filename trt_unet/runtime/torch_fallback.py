@@ -214,7 +214,7 @@ class TorchFallbackMixin:
                     d = p.data
                     nb = d.numel() * d.element_size()
                     mod_direct.append((p, d, nb, align256(nb)))
-            # Patched modules without cast_weights/parameters_manual_cast are skipped by partially_unload(); leave to WebUI.
+            # Patched modules without ldm_patched_cast_weights/comfy_cast_weights/parameters_manual_cast are skipped by partially_unload(); leave to WebUI.
             if mod_patched and not compat.has_cast_weights(mod):
                 continue
             mod_lora = []
@@ -653,7 +653,7 @@ class TorchFallbackMixin:
 def needs_async_offload_fix(ldm_ops, mm) -> bool:
     # With --async-offload (NUM_STREAMS > 1), reForge's cast_bias_weight lacks record_stream(current_stream) on
     # offload-stream temporaries, letting --cuda-malloc overwrite weights still read by current_stream.
-    if getattr(mm, "NUM_STREAMS", 1) <= 1:
+    if getattr(mm, "NUM_STREAMS", 1) <= 1 or callable(getattr(ldm_ops, "uncast_bias_weight", None)):
         return False
     cbw = getattr(ldm_ops, "cast_bias_weight", None)
     if not callable(cbw):

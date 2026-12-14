@@ -1199,7 +1199,8 @@ def build(
                             }
                         else:
                             hack_error = str(shallow.get("error"))
-                            logger.warning(f"Couldn't build the {what}'s Speed Hacks part, so it runs without Speed Hacks: {hack_error}")
+                            what_hacks = "Split-Depth Speed Hacks part, so it runs without Split-Depth shallow acceleration" if arch.is_dit else "Speed Hacks part, so it runs without Speed Hacks"
+                            logger.warning(f"Couldn't build the {what}'s {what_hacks}: {hack_error}")
                     else:
                         hack_error = "the shallow graph couldn't be exported"
                     if hack_error:

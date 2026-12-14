@@ -172,7 +172,7 @@ def _config(vae, encoding: bool = False) -> dict:
         cfg.update(
             patch_size=ps,
             scale=(2 ** (len(ch_mult) - 1)) * ps,
-            **{t_attr: [bool(x) for x in getattr(sub, t_attr, getattr(fsm, t_attr, ()))]},
+            **{t_attr: [bool(x) for x in (getattr(sub, t_attr, getattr(fsm, t_attr, ())) or ())]},
         )
     if encoding:
         in_ch = int(sub.conv1.in_channels if is_3d else sub.conv_in.in_channels) // (ps * ps)

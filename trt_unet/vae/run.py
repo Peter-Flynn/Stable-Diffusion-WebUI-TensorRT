@@ -12,7 +12,7 @@ import torch
 
 from . import strips, wan as wan_vae
 from .. import common, compat, store
-from ..engine import gpu
+from ..engine import gpu, refits
 from ..common import logger, notify
 from .records import (
     ENCODE_POST, ENCODE_PRE, ENCODER, EXPONENT, EXPONENT_MAX, EXPONENT_STEP, POST, PRE, Record, digest,
@@ -238,12 +238,10 @@ class VaeModel(common.ManagedModel):
             gpu.forget(self.owner)
         return self.model
 
-    def use(self, side: _Side, parts=(), strips: bool = False, load: bool = True) -> bool:
+    def use(self, side: _Side, parts=(), strips: bool = False, load: bool = True):
         self.using = set(parts) | ({side.strips_key} if strips else set())
-        before = (side.loads, side.refits)
         for part in parts if load else ():
             side.engine(part)
-        return (side.loads, side.refits) != before
 
     def _keep(self) -> list:
         lms = common.mm().current_loaded_models
@@ -423,14 +421,17 @@ def _fit(model: VaeModel, top: int, need_for, engines: bool, load) -> tuple:
         return next((n for n in range(top, 0, -1) if room_for(n) <= beside), 0) or (1 if room_for(1) <= can else 0), can
 
     for loaded in (False, True):
+        before = (model.decoder.loads, model.decoder.refits, model.encoder.loads, model.encoder.refits)
         n, can = best_batch()
         if n < top and common.pooled():
             common.trim()
             n, can = best_batch()
         if not n:
             return 0, *need_for(1), can
-        if not loaded and not load():
-            break
+        if not loaded:
+            load()
+            if (model.decoder.loads, model.decoder.refits, model.encoder.loads, model.encoder.refits) == before:
+                break
     while True:
         need, act = need_for(n)
         model.beside = not engines or n > 1
@@ -1307,8 +1308,6 @@ def _pinned_row_slots(b: int, c: int, h: int, w: int, dtype: torch.dtype, *, vra
 def _finish_output_pipelined(vae, image, device, out_dev, out):
     # Double-buffered pinned D2H + 2-thread CPU copy overlaps GPU process_output/PCIe DMA with Linux page-fault+memcpy
     # while bounding GPU temp VRAM to one ~16 MiB chunk (~5.6x faster at 2048x2944: 56 ms -> 10 ms).
-    from ..engine import refits
-
     b, c, h, w = image.shape
     total_bytes = b * h * w * c * 4
     mult = 12 if image.dtype == torch.float32 else 16
@@ -1761,7 +1760,7 @@ def _run_wan_decode_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engi
         if pixels is None:
             pixels = torch.empty((b, h * s, w * s, out_ch), device=vae.output_device, dtype=torch.float32)
             if pixels.numel() * 4 >= (8 << 20):
-                _hint_hugepage(pixels)
+                refits.hint_hugepage(pixels)
         all_fin = None
         with _Peak() as peak:
             for a, b_row, lo, hi in slices:

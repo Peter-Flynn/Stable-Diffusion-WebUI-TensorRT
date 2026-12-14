@@ -689,9 +689,8 @@ def install_hooks():
             logger.debug(f"Couldn't hook Forge Neo's calc_cond_uncond_batch for COND-first split ordering: {e}")
     else:
         try:
-            from ldm_patched.modules import ops as ldm_ops
-
-            if (ldm_ops, "cast_bias_weight") not in _installed and torch_fallback.needs_async_offload_fix(ldm_ops, common.mm()):
+            ldm_ops = _import_optional("comfy.ops") or _import_optional("ldm_patched.modules.ops")
+            if ldm_ops is not None and (ldm_ops, "cast_bias_weight") not in _installed and torch_fallback.needs_async_offload_fix(ldm_ops, common.mm()):
                 _hook(ldm_ops, "cast_bias_weight", torch_fallback.wrap_cast_bias_weight, rebind=True)
                 logger.debug("Applied record_stream workaround for reForge's --async-offload cast_bias_weight.")
         except Exception as e:

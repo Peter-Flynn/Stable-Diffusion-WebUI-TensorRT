@@ -669,6 +669,10 @@ SNAPSHOT_ATTRS = (
     "ldm_patched_cast_weights",
     "prev_ldm_patched_cast_weights",
     "ldm_patched_patched_weights",
+    "comfy_cast_weights",
+    "prev_comfy_cast_weights",
+    "comfy_patched_weights",
+    "comfy_force_cast_weights",
     "parameters_manual_cast",
     "prev_parameters_manual_cast",
     "forge_patched_weights",
@@ -677,15 +681,25 @@ SNAPSHOT_ATTRS = (
 
 
 def has_cast_weights(mod) -> bool:
-    return hasattr(mod, "ldm_patched_cast_weights") or hasattr(mod, "parameters_manual_cast")
+    return (
+        hasattr(mod, "ldm_patched_cast_weights")
+        or hasattr(mod, "comfy_cast_weights")
+        or hasattr(mod, "parameters_manual_cast")
+    )
 
 
 def is_patched_weights(mod) -> bool:
-    return bool(getattr(mod, "ldm_patched_patched_weights", False) or getattr(mod, "forge_patched_weights", False))
+    return bool(
+        getattr(mod, "ldm_patched_patched_weights", False)
+        or getattr(mod, "comfy_patched_weights", False)
+        or getattr(mod, "forge_patched_weights", False)
+    )
 
 
 def mark_patched_weights(mod):
     if hasattr(mod, "parameters_manual_cast") or is_neo():
         mod.forge_patched_weights = True
+    elif hasattr(mod, "comfy_cast_weights"):
+        mod.comfy_patched_weights = True
     else:
         mod.ldm_patched_patched_weights = True

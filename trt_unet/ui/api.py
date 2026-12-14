@@ -18,7 +18,8 @@ from ..profiles import Profile, default_profiles
 BUILDING = threading.Event()
 BUILD_LOCK = threading.Lock()
 _BUILD_STATE_LOCK = threading.Lock()
-_pending_build = False
+_PENDING_TTL = 15.0
+_pending_until = 0.0
 _ui_epoch = 0
 _quant_warn_cache = (None, None)
 _build_state = {
@@ -41,25 +42,51 @@ def bump_ui_epoch():
     _quant_warn_cache = (None, None)
 
 
+def _pending_active() -> bool:
+    global _pending_until
+    with _BUILD_STATE_LOCK:
+        until = _pending_until
+    if until <= 0.0:
+        return False
+    now = time.monotonic()
+    if now < until:
+        return True
+    # Pending click expired: probe queue_lock outside _BUILD_STATE_LOCK to distinguish a dropped Gradio .then()
+    # from a UI build still legitimately queued behind a long generation.
+    queue_busy = False
+    try:
+        from modules.call_queue import queue_lock
+
+        if queue_lock.acquire(blocking=False):
+            queue_lock.release()
+        else:
+            queue_busy = True
+    except Exception:
+        pass
+    with _BUILD_STATE_LOCK:
+        if _pending_until == until:
+            _pending_until = (time.monotonic() + _PENDING_TTL) if queue_busy else 0.0
+        return _pending_until > time.monotonic()
+
+
 def _acquire_build(*, stage: str, vae_only: bool, force: bool, clear_cancel: bool, allow_pending: bool) -> tuple:
-    global _pending_build
+    global _pending_until
     from ..build import export
 
     if (not allow_pending and is_busy()) or not BUILD_LOCK.acquire(blocking=False):
         if allow_pending:
             with _BUILD_STATE_LOCK:
-                _pending_build = False
+                _pending_until = 0.0
         return False, build_state_snapshot()
     busy_now = False
     with _BUILD_STATE_LOCK:
-        if BUILDING.is_set() or (not allow_pending and _pending_build):
+        if BUILDING.is_set() or (not allow_pending and _pending_until > time.monotonic()):
             busy_now = True
-            snap = dict(_build_state)
         else:
             if clear_cancel:
                 export.CANCEL.clear()
             BUILDING.set()
-            _pending_build = False
+            _pending_until = 0.0
             cancelling = export.CANCEL.is_set()
             _build_state.update(
                 building=True,
@@ -72,25 +99,32 @@ def _acquire_build(*, stage: str, vae_only: bool, force: bool, clear_cancel: boo
                 force=bool(force),
             )
             snap = dict(_build_state)
+            snap["pending"] = False
     if busy_now:
         BUILD_LOCK.release()
-        return False, snap
+        return False, build_state_snapshot()
     return True, snap
 
 
 def _finish_build_state(export_mod=None, **updates):
-    global _pending_build
+    global _pending_until
     with _BUILD_STATE_LOCK:
         if export_mod is not None:
             export_mod.CANCEL.clear()
         BUILDING.clear()
-        _pending_build = False
+        _pending_until = 0.0
         _build_state.update(building=False, cancelling=False, finished_at=time.time(), **updates)
 
 
 def build_state_snapshot() -> dict:
+    pending = _pending_active() and not BUILDING.is_set()
     with _BUILD_STATE_LOCK:
-        return dict(_build_state)
+        snap = dict(_build_state)
+        is_pending = pending and not BUILDING.is_set()
+        snap["pending"] = is_pending
+        if is_pending and not snap["building"]:
+            snap["stage"] = "starting"
+        return snap
 
 
 def plural(count: int, word: str) -> str:
@@ -121,22 +155,21 @@ def precision_visible(arch) -> bool:
 
 
 def mark_pending_build() -> bool:
-    global _pending_build
+    global _pending_until
     from ..build import export
 
+    if is_busy():
+        return False
     with _BUILD_STATE_LOCK:
-        if BUILDING.is_set() or BUILD_LOCK.locked():
+        if BUILDING.is_set() or BUILD_LOCK.locked() or _pending_until > time.monotonic():
             return False
         export.CANCEL.clear()
-        _pending_build = True
+        _pending_until = time.monotonic() + _PENDING_TTL
         return True
 
 
 def is_busy() -> bool:
-    if BUILDING.is_set():
-        return True
-    with _BUILD_STATE_LOCK:
-        return _pending_build
+    return BUILDING.is_set() or _pending_active()
 
 
 @contextlib.contextmanager
@@ -502,7 +535,10 @@ def outcome(arch, todo: int, deleted: int, result, mode, *, vae_only: bool = Fal
                 message += " (TensorRT couldn't leave the weights out of some of them, so their files are as large as the model.)"
             if result.get("hack_errors"):
                 retry = "Building again retries once." if any(r.retry_speed_hacks for r in result["records"]) else "That failed before too; to try again, delete the engines and build again."
-                message += f"\n\nSpeed Hacks couldn't be built (`{result['hack_errors'][-1]}`), so these engines run without them. {retry} TensorRT's own output is logged with `--loglevel DEBUG`."
+                if arch.is_dit:
+                    message += f"\n\nSplit-Depth Speed Hacks couldn't be built (`{result['hack_errors'][-1]}`), so these engines run without Split-Depth shallow acceleration. {retry} TensorRT's own output is logged with `--loglevel DEBUG`."
+                else:
+                    message += f"\n\nSpeed Hacks couldn't be built (`{result['hack_errors'][-1]}`), so these engines run without them. {retry} TensorRT's own output is logged with `--loglevel DEBUG`."
     else:
         done = "The engines are unchanged." if (merged or vae_only) else f"{plural(built, 'engine')} of {todo} built; the other engines are unchanged."
         if result.get("error") == "cancelled":
@@ -558,7 +594,7 @@ def outcome(arch, todo: int, deleted: int, result, mode, *, vae_only: bool = Fal
 def run_build_locked(
     draft,
     draft_arch,
-    optimization_level: int,
+    optimization_level,
     *,
     force_rebuild: bool = False,
     vae_only: bool = False,
@@ -573,6 +609,7 @@ def run_build_locked(
 
         from ..build import export
 
+        opt_level = int(optimization_level)
         cancelling = export.CANCEL.is_set()
         with _BUILD_STATE_LOCK:
             _build_state.update(cancelling=cancelling, stage="cancelling" if cancelling else "waiting for queue")
@@ -630,7 +667,7 @@ def run_build_locked(
                             if todo or vpart:
                                 release_engines()
                                 result = export.build(
-                                    arch, patcher, [(i, profile_list[i]) for i in todo], int(optimization_level),
+                                    arch, patcher, [(i, profile_list[i]) for i in todo], opt_level,
                                     _on_progress, mode, profiles=profile_list, precision=prec,
                                     force=bool(force_rebuild), vae_only=bool(vae_only),
                                 )
@@ -679,12 +716,11 @@ def run_build_locked(
 
 
 def run_ui_build(draft, draft_arch, optimization_level, *, force_rebuild: bool, vae_only: bool, progress_cb=None):
-    opt_level = int(optimization_level)
     acquired, _ = _acquire_build(stage="waiting for queue", vae_only=vae_only, force=force_rebuild, clear_cancel=False, allow_pending=True)
     if not acquired:
         return "### A build is already running\nWait for it to finish or cancel it.", draft
     msg, out_draft, _ = run_build_locked(
-        draft, draft_arch, opt_level, force_rebuild=force_rebuild, vae_only=vae_only, progress_cb=progress_cb, check_arch=True,
+        draft, draft_arch, optimization_level, force_rebuild=force_rebuild, vae_only=vae_only, progress_cb=progress_cb, check_arch=True,
     )
     return msg, out_draft
 
@@ -743,17 +779,17 @@ def start_api_build(data: dict) -> tuple:
 
 
 def cancel_build():
-    global _pending_build
+    global _pending_until
     from ..build import export
 
     with _BUILD_STATE_LOCK:
-        if not (BUILDING.is_set() or _pending_build):
+        if not (BUILDING.is_set() or _pending_until > 0.0):
             return
         export.CANCEL.set()
         if BUILDING.is_set():
             _build_state.update(cancelling=True, stage="cancelling")
         else:
-            _pending_build = False
+            _pending_until = 0.0
     common.logger.info("Cancelling the build.")
 
 

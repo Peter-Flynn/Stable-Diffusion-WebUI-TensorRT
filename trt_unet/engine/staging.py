@@ -523,8 +523,10 @@ def dequantize_weight(t, converter=None, module=None, device=None, out_dtype: to
 
         moved = False
         if device is not None and isinstance(getattr(t, "data", None), torch.Tensor) and t.data.device != torch.device(device) and callable(getattr(t, "copy_with_data", None)):
-            t = t.copy_with_data(t.data.to(device))
-            moved = True
+            dst = t.data.to(device)
+            if dst is not t.data:
+                t = t.copy_with_data(dst)
+                moved = True
         if not getattr(t, "baked", True):
             if not moved and callable(getattr(t, "copy_with_data", None)):
                 t = t.copy_with_data(t.data.clone())

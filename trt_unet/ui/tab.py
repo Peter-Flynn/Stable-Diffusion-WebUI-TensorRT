@@ -285,11 +285,17 @@ def _status(
             lines.append(f"**`SD Unet` is `{setting}`, so generations don't use these engines.** Set it to `Automatic` or `Speed Hacks` in Settings, Stable Diffusion.")
     if (vae_engines := _vae_status(arch, vae=vae, vae_records=vae_records)):
         lines.append(vae_engines)
-    failed = [r for r in records if not r.supports_speed_hacks]
+    failed = [r for r in records if not r.supports_speed_hacks or (r.speed_hacks is None and "speed_hacks_error" in r.meta)]
     if failed:
         retry = "building again retries once" if any(r.retry_speed_hacks for r in failed) else "to try again, delete them and build again"
         reason = failed[0].meta.get("speed_hacks_error") or "not built"
-        lines.append(f"Speed Hacks couldn't be built for {api.plural(len(failed), 'engine')} (`{reason}`), so they run without them; {retry}.")
+        if arch.is_dit:
+            lines.append(
+                f"Split-Depth Speed Hacks couldn't be built for {api.plural(len(failed), 'engine')} (`{reason}`), "
+                f"so they run without Split-Depth shallow acceleration; {retry}."
+            )
+        else:
+            lines.append(f"Speed Hacks couldn't be built for {api.plural(len(failed), 'engine')} (`{reason}`), so they run without them; {retry}.")
     if (last_line := _last_run_line()):
         lines.append(last_line)
     return "\n\n".join(lines)
