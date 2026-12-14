@@ -291,10 +291,12 @@ def _status(
         lines.append(f"**Engine:** merged, {api.plural(held, 'profile')}, built {created}; it takes at least {common.gib(records[0].weight_bytes)} of VRAM.")
     else:
         lines.append(f"**Engines:** {api.plural(held, 'profile')}, last built {created}; the one in use takes about {common.gib(records[0].weight_bytes)} of VRAM.")
-    setting = getattr(shared.opts, "sd_unet", "Automatic")
-    if setting in ("Automatic", "Speed Hacks"):
-        extra = " `Speed Hacks` runs them faster." if setting == "Automatic" else ""
-        suffix = ", with Speed Hacks" if setting == "Speed Hacks" else ""
+    from ..runtime import diagnostics
+
+    setting = diagnostics.setting()
+    if setting in (diagnostics.AUTOMATIC, diagnostics.SPEED_HACKS):
+        extra = " `Speed Hacks` runs them faster." if setting == diagnostics.AUTOMATIC else ""
+        suffix = ", with Speed Hacks" if setting == diagnostics.SPEED_HACKS else ""
         lines.append(f"`SD Unet` is `{setting}`, so every {arch.name} checkpoint runs on them{suffix}.{extra}")
     else:
         lines.append(f"**`SD Unet` is `{setting}`, so generations don't use these engines.** Set it to `Automatic` or `Speed Hacks` in Settings, Stable Diffusion.")

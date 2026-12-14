@@ -40,11 +40,6 @@ def bump_ui_epoch():
     _quant_warn_cache = (None, None)
 
 
-def set_build_state(**kwargs):
-    with _BUILD_STATE_LOCK:
-        _build_state.update(kwargs)
-
-
 def _begin_build_state(*, stage: str, vae_only: bool, force: bool, check_cancel=None) -> bool:
     with _BUILD_STATE_LOCK:
         cancelling = bool(check_cancel is not None and check_cancel.is_set())
@@ -266,29 +261,36 @@ def pending_neo_checkpoint():
 def requant_tip(ckpt_info, label: str, supported: tuple, *, markdown: bool = False) -> str:
     src = ckpt_info.dominant_label or "a non-TRT quantized format"
     q = (lambda s: f"`{s}`") if markdown else (lambda s: s)
-    for fmt, lbl, hw_kind, vram_note in ((quant.FP4, "NVFP4", "4-bit", ""), (quant.MXFP8, "MXFP8", "MXFP8", " when VRAM allows")):
-        if ckpt_info.is_native_passthrough(fmt) or ckpt_info.dominant == fmt:
+    native_specs = (
+        (quant.FP4, "NVFP4", "4-bit", "an RTX 50-series (Blackwell) GPU", False),
+        (quant.MXFP8, "MXFP8", "MXFP8", "an RTX 50-series (Blackwell) GPU", True),
+        (quant.FP8, "FP8", "FP8", "an RTX 40-series (Ada) or newer GPU", True),
+        (quant.INT8, "INT8", "INT8", None, True),
+    )
+    for fmt, lbl, hw_kind, req_gpu, needs_vram in native_specs:
+        if ckpt_info.is_native_passthrough(fmt) or (fmt != quant.INT8 and ckpt_info.dominant == fmt):
             if fmt in supported:
-                lead = f"Your checkpoint uses {q(src)}, which supports lossless native {q(lbl)} pass-through on this GPU{vram_note}"
+                lead = f"Your checkpoint uses {q(src)}, which supports lossless native {q(lbl)} pass-through on this GPU"
                 if markdown:
-                    tail = "if VRAM allows, or run on PyTorch (`SD Unet: None`)." if vram_note else f"instead of building {q(label)} engines."
+                    tail = "if VRAM allows, or run on PyTorch (`SD Unet: None`)." if needs_vram else f"instead of building {q(label)} engines."
                     return f"{lead} — switch **Engine precision** to `Auto` or {q(lbl)} in **Advanced** {tail}"
                 action = (
                     f"Open the TensorRT tab to build {lbl} engines if VRAM allows, or set SD Unet to None in Settings to run it on PyTorch."
-                    if vram_note
+                    if needs_vram
                     else f"Open the TensorRT tab, select Auto (or {lbl} in Advanced), and build {lbl} engines."
                 )
                 return f"{lead}, but TensorRT is currently running {label} engines and re-quantizing its weights. {action}"
-            lead = f"Your checkpoint uses {q(src)}, which requires an RTX 50-series (Blackwell) GPU for native {hw_kind} TensorRT pass-through"
-            if markdown:
+            if req_gpu is not None:
+                lead = f"Your checkpoint uses {q(src)}, which requires {req_gpu} for native {hw_kind} TensorRT pass-through"
+                if markdown:
+                    return (
+                        f"{lead}. Building {q(label)} engines will re-quantize its weights and degrade quality — "
+                        "consider running on PyTorch (`SD Unet: None`) or a higher-precision engine if VRAM allows."
+                    )
                 return (
-                    f"{lead}. Building {q(label)} engines will re-quantize its weights and degrade quality — "
-                    "consider running on PyTorch (`SD Unet: None`) or a higher-precision engine if VRAM allows."
+                    f"{lead}, so {label} is re-quantizing its weights and degrading quality. "
+                    "Set SD Unet to None in Settings to run on PyTorch, or build a higher-precision engine if VRAM allows."
                 )
-            return (
-                f"{lead}, so {label} is re-quantizing its weights and degrading quality. "
-                "Set SD Unet to None in Settings to run on PyTorch, or build a higher-precision engine if VRAM allows."
-            )
     lead = f"Your checkpoint uses {q(src)}, which TensorRT cannot execute natively in 4-bit"
     if markdown:
         return (
@@ -611,6 +613,7 @@ def run_build_locked(
                     mode = store.mode()
                     raw_validated = [(Profile.from_dict(d) if isinstance(d, dict) else d).validated_for(arch) for d in draft]
                     profile_list = list({store.profile_key(p): p for p in raw_validated}.values())
+                    draft = [p.to_dict() for p in profile_list]
                     todo, extra = ([], 0) if vae_only else plan(profile_list, records, mode, precision=prec, force=bool(force_rebuild))
                     prune_other = 0 if vae_only else other_precision_count(arch, prec)
                     vpart = vae_part(profile_list, arch, force=bool(force_rebuild))

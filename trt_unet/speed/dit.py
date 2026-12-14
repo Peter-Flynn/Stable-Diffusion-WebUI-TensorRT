@@ -1101,7 +1101,10 @@ class DiTSchedule:
                 st.wiener_x, st.wiener_shape, st.wiener_norm = spec, tuple(x_slice.shape), norm
         if core_delta is not None:
             lam_now = bcv.lam_coord(u_now, is_flow=self._is_flow)
-            _push_hist(st.cd_lams, (st.cd_vals, st.cd_indices), lam_now, (core_delta.detach(), self.index), 2)
+            cd = core_delta.detach()
+            if cd.untyped_storage().nbytes() > cd.numel() * cd.element_size():
+                cd = cd.clone()
+            _push_hist(st.cd_lams, (st.cd_vals, st.cd_indices), lam_now, (cd, self.index), 2)
             st.core_consec = 0
 
         st.prompt, st.prompt_norm, st.prompt_ver = context_slice.detach(), None, tensor_version(context_slice)

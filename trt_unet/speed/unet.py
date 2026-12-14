@@ -452,23 +452,22 @@ class Schedule:
         kept = self.deep.get(where)
         if kept is None:
             return False
-        moved = None
-        if len(prompt) != len(kept[2]):
+        def _drop() -> bool:
             self.deep.pop(where, None)
             self._missed.pop(where, None)
             return False
+
+        moved = None
+        if len(prompt) != len(kept[2]):
+            return _drop()
         for t, reference in zip(prompt, kept[2]):
             r = reference[0]
             if (t is None) != (r is None):
-                self.deep.pop(where, None)
-                self._missed.pop(where, None)
-                return False
+                return _drop()
             if t is not None and r is not None:
                 status, dist, reference[1] = prompt_diff(t, r, reference[1], reference[2])
                 if status == "changed":
-                    self.deep.pop(where, None)
-                    self._missed.pop(where, None)
-                    return False
+                    return _drop()
                 if status == "check":
                     moved = dist if moved is None else torch.maximum(moved, dist)
         if moved is not None:

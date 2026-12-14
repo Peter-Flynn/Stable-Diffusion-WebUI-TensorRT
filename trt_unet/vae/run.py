@@ -4,6 +4,7 @@ import contextlib
 import gc
 import math
 import os
+import sys
 import threading
 import time
 import traceback
@@ -238,10 +239,12 @@ class VaeModel(common.ManagedModel):
             gpu.forget(self.owner)
         return self.model
 
-    def use(self, side: _Side, parts=(), strips: bool = False, load: bool = True):
+    def use(self, side: _Side, parts=(), strips: bool = False, load: bool = True) -> bool:
         self.using = set(parts) | ({side.strips_key} if strips else set())
+        before = (side.loads, side.refits)
         for part in parts if load else ():
             side.engine(part)
+        return (side.loads, side.refits) != before
 
     def _keep(self) -> list:
         lms = common.mm().current_loaded_models
@@ -427,9 +430,10 @@ def _fit(model: VaeModel, top: int, need_for, engines: bool, load) -> tuple:
             n, can = best_batch()
         if not n:
             return 0, *need_for(1), can
-        if not loaded:
-            load()
+        if not loaded and not load():
+            break
     need, act = need_for(n)
+    model.beside = not engines or n > 1
     free = model.make_room(room_for(n))
     if free < room_for(n):
         logger.debug(f"Freeing {common.gib(room_for(n))} of VRAM left only {common.gib(free)}: the models loaded held more than reForge counts.")
@@ -961,7 +965,7 @@ def _whole_failed(model: VaeModel, encoding: bool, h: int, w: int, what: str, er
 
 
 _LOG2E = 1.4426950408889634
-_triton_softmax = None  # None: untested, False: unavailable/failed, (triton, k1, k2): ready
+_triton_softmax = None  # None: untested, False: unavailable/failed, (triton, k1, online_sm, acc_upd): ready
 _triton_lock = threading.Lock()
 _warming = None
 _warmed_dtypes = set()
@@ -1080,7 +1084,7 @@ def prewarm(dtype=None):
             arch = arch_mod.detect()
             if arch is None or getattr(arch, "kind", None) == "pid":
                 return
-            rec = record_for(arch.id, vae, ignore_circular=True)
+            rec = record_for(arch.id, vae)
             if rec is None:
                 return
             dtype = rec.dtype
@@ -1164,12 +1168,17 @@ def _bmm_attention(q, k, v):
                 scores_buf = s = None
                 return None
 
-    def _disable_triton(e):
-        global _triton_softmax
-        with _triton_lock:
-            _triton_softmax = False
-        logger.debug(f"Triton VAE attention softmax unavailable ({e}); falling back to PyTorch.")
-        raise _TritonFailed() from None
+    def _triton_call(kernel, grid, *args, **kw):
+        try:
+            kernel[grid](*args, **kw)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except Exception as e:
+            global _triton_softmax
+            with _triton_lock:
+                _triton_softmax = False
+            logger.debug(f"Triton VAE attention softmax unavailable ({e}); falling back to PyTorch.")
+            raise _TritonFailed() from None
 
     q_prescaled = False
     _await_prewarm()
@@ -1189,12 +1198,7 @@ def _bmm_attention(q, k, v):
             one_pass_nw = 8 if one_pass_bn >= 4096 else 4
 
             def triton_1pass(s, dst):
-                try:
-                    k1[(s.shape[1], b)](s, s.stride(0), s.stride(1), n, k_scale_log2, BLOCK_N=one_pass_bn, num_warps=one_pass_nw)
-                except torch.cuda.OutOfMemoryError:
-                    raise
-                except Exception as e:
-                    _disable_triton(e)
+                _triton_call(k1, (s.shape[1], b), s, s.stride(0), s.stride(1), n, k_scale_log2, BLOCK_N=one_pass_bn, num_warps=one_pass_nw)
                 torch.bmm(v_mat, s.transpose(1, 2), out=dst)
 
             with common.on_device(q.device):
@@ -1233,31 +1237,23 @@ def _bmm_attention(q, k, v):
                                 torch.bmm(qi, k_mat[:, :, k0:k1_end], out=s)
                                 is_first = bi_k == 0
                                 is_last = bi_k == n_kblocks - 1
-                                try:
-                                    online_sm[(rows, b)](
-                                        s, s.stride(0), s.stride(1),
-                                        m_buf, l_buf, alpha_buf, beta_buf, m_buf.stride(0),
-                                        cols, k_scale_log2,
-                                        IS_FIRST=is_first, BLOCK_N=kc, num_warps=8,
-                                    )
-                                except torch.cuda.OutOfMemoryError:
-                                    raise
-                                except Exception as e:
-                                    _disable_triton(e)
+                                _triton_call(
+                                    online_sm, (rows, b),
+                                    s, s.stride(0), s.stride(1),
+                                    m_buf, l_buf, alpha_buf, beta_buf, m_buf.stride(0),
+                                    cols, k_scale_log2,
+                                    IS_FIRST=is_first, BLOCK_N=kc, num_warps=8,
+                                )
                                 torch.bmm(v_mat[:, :, k0:k1_end], s.transpose(1, 2), out=tmp)
-                                try:
-                                    acc_upd[grid_acc](
-                                        acc, tmp, alpha_buf, beta_buf,
-                                        acc.stride(0), acc.stride(1), acc.stride(2), alpha_buf.stride(0),
-                                        rows,
-                                        IS_FIRST=is_first, IS_LAST=is_last, L=l_buf, Out=oi,
-                                        osb=oi.stride(0), osc=oi.stride(1), osr=oi.stride(2),
-                                        BLOCK_R=256, num_warps=4,
-                                    )
-                                except torch.cuda.OutOfMemoryError:
-                                    raise
-                                except Exception as e:
-                                    _disable_triton(e)
+                                _triton_call(
+                                    acc_upd, grid_acc,
+                                    acc, tmp, alpha_buf, beta_buf,
+                                    acc.stride(0), acc.stride(1), acc.stride(2), alpha_buf.stride(0),
+                                    rows,
+                                    IS_FIRST=is_first, IS_LAST=is_last, L=l_buf, Out=oi,
+                                    osb=oi.stride(0), osc=oi.stride(1), osr=oi.stride(2),
+                                    BLOCK_R=256, num_warps=4,
+                                )
                         res = out.reshape(b, c, h, w)
                         break
                     except torch.cuda.OutOfMemoryError as e:
@@ -1295,7 +1291,7 @@ _FINISH_CHUNK_BYTES = 16 << 20
 
 
 def _hint_hugepage(t: torch.Tensor):
-    if not os.name == "posix" or not t.is_cpu:
+    if sys.platform != "linux" or not t.is_cpu:
         return
     with contextlib.suppress(Exception):
         from ..engine import refits
@@ -1309,22 +1305,32 @@ def _hint_hugepage(t: torch.Tensor):
             refits._libc().madvise(start, end - start, refits._MADV_HUGEPAGE)
 
 
-def _finish_output_pipelined(vae, image, device, out_dev, out):
-    # Double-buffered pinned D2H + 2-thread CPU copy overlaps GPU process_output/PCIe DMA with Linux page-fault+memcpy
-    # while bounding GPU temp VRAM to one ~16 MiB chunk (~5.6x faster at 2048x2944: 56 ms -> 10 ms).
-    b, c, h, w = image.shape
-    row_bytes = b * w * c * 4
-    total_bytes = h * row_bytes
+def _pinned_row_slots(b: int, c: int, h: int, w: int, dtype: torch.dtype, *, vram_need=None, device=None):
+    row_bytes = b * w * c * dtype.itemsize
     chunk_rows = min(h, max(1, _FINISH_CHUNK_BYTES // max(1, row_bytes)))
-    chunk_elems = b * chunk_rows * w * c
-    need = chunk_elems * (12 if image.dtype == torch.float32 else 16) + (64 << 20)
-    if common.free(device, at_least=need) < need:
-        return None
-    slot_bytes = chunk_elems * 4
+    if vram_need is not None:
+        need = vram_need(b * chunk_rows * w * c)
+        if common.free(device, at_least=need) < need:
+            return None
+    slot_bytes = chunk_rows * row_bytes
     n_slots = 2 if chunk_rows < h else 1
     slab = strips._host_slab(n_slots * slot_bytes)
     if strips._pinned.get("kind") == "pageable":
         return None
+    slots = [slab[i * slot_bytes : (i + 1) * slot_bytes].view(dtype) for i in range(n_slots)]
+    return chunk_rows, n_slots, slots
+
+
+def _finish_output_pipelined(vae, image, device, out_dev, out):
+    # Double-buffered pinned D2H + 2-thread CPU copy overlaps GPU process_output/PCIe DMA with Linux page-fault+memcpy
+    # while bounding GPU temp VRAM to one ~16 MiB chunk (~5.6x faster at 2048x2944: 56 ms -> 10 ms).
+    b, c, h, w = image.shape
+    total_bytes = b * h * w * c * 4
+    mult = 12 if image.dtype == torch.float32 else 16
+    plan = _pinned_row_slots(b, c, h, w, torch.float32, vram_need=lambda elems: elems * mult + (64 << 20), device=device)
+    if plan is None:
+        return None
+    chunk_rows, n_slots, slots = plan
     if out is not None:
         if tuple(out.shape) != (b, h, w, c) or out.dtype != torch.float32:
             return None
@@ -1333,7 +1339,6 @@ def _finish_output_pipelined(vae, image, device, out_dev, out):
         dst = torch.empty((b, h, w, c), device=out_dev, dtype=torch.float32)
         if total_bytes >= (8 << 20):
             _hint_hugepage(dst)
-    slots = [slab[i * slot_bytes : (i + 1) * slot_bytes].view(torch.float32) for i in range(n_slots)]
     chunks = [(r0, min(r0 + chunk_rows, h)) for r0 in range(0, h, chunk_rows)]
     compute_stream = torch.cuda.current_stream(device)
     copy_stream = _copy_stream(device)
@@ -1441,19 +1446,18 @@ def _encode_in_pipelined(vae, chunk, device, dtype, wscale: float):
     bhwc = chunk.movedim(1, -1)
     if not bhwc.is_contiguous():
         return None
-    elem_bytes = chunk.element_size()
-    row_bytes = b * w * c * elem_bytes
-    chunk_rows = min(h, max(1, _FINISH_CHUNK_BYTES // max(1, row_bytes)))
-    slot_bytes = b * chunk_rows * w * c * elem_bytes
-    n_slots = 2 if chunk_rows < h else 1
-    slab = strips._host_slab(n_slots * slot_bytes)
-    if strips._pinned.get("kind") == "pageable":
+    plan = _pinned_row_slots(b, c, h, w, chunk.dtype)
+    if plan is None:
         return None
-    slots = [slab[i * slot_bytes : (i + 1) * slot_bytes].view(chunk.dtype) for i in range(n_slots)]
+    chunk_rows, n_slots, slots = plan
     dst = torch.empty((b, c, h, w), device=device, dtype=dtype)
     copy_stream = _copy_stream(device)
     compute_stream = torch.cuda.current_stream(device)
     g_bufs = [torch.empty((b, chunk_rows, w, c), device=device, dtype=chunk.dtype) for _ in range(n_slots)]
+    # g_bufs are allocated on compute_stream (may alias recently freed blocks still in flight there).
+    copy_stream.wait_stream(compute_stream)
+    for g in g_bufs:
+        g.record_stream(copy_stream)
     ev_h2d = [None, None]
     ev_used = [None, None]
     try:
@@ -1824,8 +1828,7 @@ def _run_wan_encode_strips(model: VaeModel, vae, pixels, engines: bool):
     strip_room = common.padded(s_need)
     # x_full/q_full/k_full/v_full (held_mid bytes) are already allocated before _ensure_room runs after ENCODE_PRE strips.
     after_extra = common.padded(max(0, after_total - held_mid))
-    samples = None
-    peak_held = 0
+    samples, report = None, ""
     for i in range(b):
         if not _ensure_room(model, i, strip_room, release=True):
             return _NO_ROOM
@@ -1846,7 +1849,7 @@ def _run_wan_encode_strips(model: VaeModel, vae, pixels, engines: bool):
                 v_full[:, :, a:b_row, :] = mid["v"][:, :, sl, :]
                 del mid
         if i == 0:
-            peak_held = peak.held + s_act
+            report = f"{_counted(peak.held + s_act, s_need)}; {len(slices)} strips of up to {strip_h * s}px"
         model.release()
         pre_fin = torch.isfinite(x_full).all() & torch.isfinite(q_full).all() & torch.isfinite(k_full).all() & torch.isfinite(v_full).all()
         if not _check_finite(pre_fin, record, True, where="pre engine", src=pixels[i:i + 1]):
@@ -1863,7 +1866,6 @@ def _run_wan_encode_strips(model: VaeModel, vae, pixels, engines: bool):
         if not _check_finite(ok_fin, record, True, src=pixels[i:i + 1]):
             del out
             return None, ""
-        report = f"{_counted(peak_held, s_need)}; {len(slices)} strips of up to {strip_h * s}px"
         if b == 1:
             return out, report
         samples = _put_batch(samples, out, i, b, vae.output_device)

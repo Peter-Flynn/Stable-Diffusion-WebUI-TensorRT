@@ -57,6 +57,9 @@ class FeedBuilder:
         self.arch = arch
         self.module = module
         self.dit_spec = dit_spec
+        self._patch_spatial = (
+            (arch.multiple // arch.downscale) if (dit_spec is not None and arch.downscale > 0) else (dit_spec.patch_spatial if dit_spec is not None else 1)
+        )
         self.takes_y = bool(arch.adm_channels)
         self.takes_guidance = bool(getattr(arch, "has_guidance", False))
         self.skip_count = first_record.skip_count if (dit_spec is not None and dit_spec.skip_blocks) else 0
@@ -93,7 +96,7 @@ class FeedBuilder:
         if spec is not None:
             if spec.context_ndim == 3 and context.ndim > 3:
                 context = context.reshape(context.shape[0], -1, context.shape[-1])
-            ps = (self.arch.multiple // self.arch.downscale) if self.arch.downscale > 0 else spec.patch_spatial
+            ps = self._patch_spatial
             if ps > 1:
                 orig_h, orig_w = x.shape[-2], x.shape[-1]
                 pad_h, pad_w = (-orig_h) % ps, (-orig_w) % ps
@@ -127,6 +130,7 @@ class FeedBuilder:
                     ):
                         rkv = cand
         if rkv is not None:
+            self._moss_ref_kv_cache = None
             if rkv.device != dev or rkv.dtype != dtype or not rkv.is_contiguous():
                 # Cache converted host dyn.moss_ref_kv (~2 GiB at 1024px) across steps instead of recopying every step.
                 dc = self._moss_dyn_kv_cache
@@ -139,6 +143,7 @@ class FeedBuilder:
                     self._moss_dyn_kv_cache = (rkv, cver, dev, dtype, conv)
                     rkv = conv
         else:
+            self._moss_dyn_kv_cache = None
             ref_sig = tuple((tuple(r.shape), r.data_ptr(), common.tensor_version(r)) for r in refs)
             cached = self._moss_ref_kv_cache
             # Retain `refs` alongside `ref_sig` so freed inference tensors cannot ABA-reuse the same data_ptr.
@@ -298,7 +303,7 @@ class FeedBuilder:
             self.populate_control(feed, (extra_conds or {}).get("control"), model, b, padded, h, w, profile)
         if skip_blocks and self.skip_count > 0:
             dev = model.load_device
-            mkey = (skip_blocks, str(dev))
+            mkey = (skip_blocks, dev)
             mask = self._skip_masks.get(mkey)
             if mask is None:
                 if len(self._skip_masks) >= 16:

@@ -1,8 +1,7 @@
-# Working VRAM of a UNet call, measured from the architecture alone: reForge's UNet is built on the meta device
-# (shapes, no memory), run once, and the bytes of all tensors alive at once are tracked. The peak per pixel per image
-# is the same at every size, batch and prompt length, so one figure per architecture (per_pixel) serves for all. It
-# peaks in the first up-path transformer's feed-forward at the highest-resolution attention level: FP16 SDXL 157.5
-# bytes/pixel, SD 1.5 260. Attention counts as one op with no score matrix, as TensorRT fuses it.
+# Working VRAM of a UNet or DiT call, measured from the architecture alone on the meta device (shapes, no memory)
+# by tracking peak bytes of all tensors alive at once. The peak per pixel per image is constant across size, batch,
+# and prompt length, so one figure per architecture (per_pixel) serves for all (FP16 SDXL: 157.5 B/px, SD 1.5: 260).
+# Attention counts as one op with no score matrix, as TensorRT fuses it.
 import math
 import os
 import threading
@@ -76,7 +75,7 @@ def _attention(q, k, v, heads, *args, **kwargs):  # stand-in: just the output's 
 
 
 def _fused_act(x: torch.Tensor, *args, **kwargs):
-    out_dtype = kwargs.get("out_dtype")
+    out_dtype = kwargs.get("out_dtype") or kwargs.get("compute_dtype")
     if out_dtype is None:
         out_dtype = next((a for a in args if isinstance(a, torch.dtype)), x.dtype)
     return torch.empty(x.shape, dtype=out_dtype, device=x.device)
@@ -143,15 +142,12 @@ def _default_prec(arch) -> str:
     return (quant.BF16 if gpu_sm() >= (8, 0) else quant.FP16) if getattr(arch, "is_dit", False) else quant.FP16
 
 
-def _disk_key(arch, dt=None):
+def _disk_key(arch, dt):
     try:
         from .. import compat, store
-        from ..build import quant
         from ..dit import specs as dit_specs
 
         is_dit = bool(getattr(arch, "is_dit", False))
-        if dt is None:
-            dt = quant.compute_dtype(_default_prec(arch), arch=arch)
         host = "neo" if compat.is_neo() else "reforge"
         if is_dit:
             spec = dit_specs.spec_for(arch.kind)

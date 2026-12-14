@@ -145,13 +145,16 @@ class _Memory:
         if not whole:
             yield None
             return
-        full = self._view()
-        data = full[: self.nbytes]
+        full = data = None
         try:
+            full = self._view()
+            data = full[: self.nbytes]
             yield data
         finally:
             released = True
             for mv in (data, full):
+                if mv is None:
+                    continue
                 try:
                     mv.release()
                 except BufferError:

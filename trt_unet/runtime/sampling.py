@@ -216,15 +216,16 @@ def make_room_for_activations(model: TrtModel, patcher, x, unet_batch: int = Non
     need = common.padded(max(takes, counted) + extra)
     cnet_models = guards.controlnet_models(patcher) if not arch.is_dit else []
     keep = trt_model.loaded_entries(model, patcher, *cnet_models)
-    free = trt_model.make_room_evicting(need, model.load_device, keep)
-    if free < need and model.shallow_loaded:
-        _drop_shallow_for_vram(model, p)
+    with p._hold_only(model, patcher, *cnet_models) if p is not None else contextlib.nullcontext():
         free = trt_model.make_room_evicting(need, model.load_device, keep)
-        if free >= need:
-            logger.info(
-                f"Unloaded the Speed Hacks shallow engine for the {model.name} at {sizes(x, arch)} to fit activations "
-                f"({common.gib(need)} needed, {common.gib(free)} available)."
-            )
+        if free < need and model.shallow_loaded:
+            _drop_shallow_for_vram(model, p)
+            free = trt_model.make_room_evicting(need, model.load_device, keep)
+            if free >= need:
+                logger.info(
+                    f"Unloaded the Speed Hacks shallow engine for the {model.name} at {sizes(x, arch)} to fit activations "
+                    f"({common.gib(need)} needed, {common.gib(free)} available)."
+                )
     if free < need:
         model.took[took_key(model, x, unet_batch=unet_batch, has_control=has_ctrl)] = takes  # so fits rejects these sizes before loading next time
         raise RuntimeError(f"running it at {sizes(x, arch)} needs {common.gib(need)} of VRAM besides the engine, and only {common.gib(free)} could be freed")
@@ -317,9 +318,17 @@ def run_torch_side_call(p: "Pass", call, x, cond_or_uncond):
         return _done(call())
     except torch.cuda.OutOfMemoryError as e:
         common.clear_traceback(e)
-        if p._drop_coexist_torch():
+        if not p._torch_mode and p._drop_coexist_torch():
             try:
+                if p._cur_eval_shapes:
+                    shape = p._cur_eval_shapes[-1]
+                else:
+                    sb, _, sh, sw = p.arch.spatial(x.shape)
+                    shape = (sb, sh, sw, 0)
+                p._enter_torch_mode("PyTorch side call ran out of VRAM", shape)
                 return _done(call())
+            except Fallback:
+                return None
             except torch.cuda.OutOfMemoryError as e2:
                 common.clear_traceback(e2)
         with contextlib.suppress(Fallback):
@@ -536,7 +545,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
         fresh = self._weights_fresh
         self._weights_fresh = False
         if run_sync:
-            model.sync(keep_act_scales=self._lora_transitioned, refresh_params=not fresh)
+            with self._hold_only(model, self.patcher, *self._cnet_models):
+                model.sync(keep_act_scales=self._lora_transitioned, refresh_params=not fresh)
         if had_shallow and not model.shallow_loaded:
             self._no_shallow.add(model.record.key)
         uuid = getattr(self.patcher, "patches_uuid", None)
@@ -570,6 +580,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
             if not was_loaded:
                 self._synced.pop(record.key, None)
             self._hold()
+            if discard is not None and discard is not model and discard.loaded:
+                trt_model.unload(discard, keep=False)
             for other in list(trt_model._models.values()):
                 if other is not model and other.opened and not other.loaded:
                     trt_model.unload(other, keep=False)
@@ -582,40 +594,32 @@ class Pass(torch_fallback.TorchFallbackMixin):
             cur_need = lambda: max(0, base_need - trt_model.arena_bytes(model)) if can_reuse_arena else base_need
             need = cur_need()
             need_room = need > 0 and (not was_loaded or common.free(model.load_device, at_least=need) < need)
-            # Suppress RAM serialization for a replaced engine across both the eviction loop and any host free_all retry.
-            if discard is not None:
-                discard.keep = False
+            if need_room and others:
+                while others:
+                    need = cur_need()
+                    if need <= 0 or common.obtainable(model.load_device, keep=[model, self.patcher, *self._cnet_models], engines=False, at_least=need) >= need:
+                        break
+                    victim = others.pop(0)
+                    trt_model.unload(victim, keep=victim.keep)
+            need = cur_need()
+            if was_loaded and need_room and need > 0 and common.free(model.load_device, at_least=need) < need:
+                common.make_room(need, model.load_device, trt_model.loaded_entries(model, self.patcher, *self._cnet_models, engines=True))
+            model.weights = self.weights
+            model.want_shallow = want_shallow
+            model._keep_act_scales = self._lora_transitioned
+            sync_before = getattr(model, "_sync_seq", 0)
             try:
-                if need_room and others:
-                    while others:
-                        need = cur_need()
-                        if need <= 0 or common.obtainable(model.load_device, keep=[model, self.patcher, *self._cnet_models], engines=False, at_least=need) >= need:
-                            break
-                        victim = others.pop(0)
-                        trt_model.unload(victim, keep=victim.keep)
-                need = cur_need()
-                if was_loaded and need_room and need > 0 and common.free(model.load_device, at_least=need) < need:
-                    common.make_room(need, model.load_device, trt_model.loaded_entries(model, self.patcher, *self._cnet_models, engines=True))
-                model.weights = self.weights
-                model.want_shallow = want_shallow
-                model._keep_act_scales = self._lora_transitioned
-                sync_before = getattr(model, "_sync_seq", 0)
-                try:
-                    with torch.inference_mode(), trt_model.keeping(self.patcher, *self._cnet_models):
-                        common.register(model)
-                finally:
-                    model._keep_act_scales = False
+                with torch.inference_mode(), trt_model.keeping(self.patcher, *self._cnet_models):
+                    common.register(model)
             finally:
-                if discard is not None:
-                    discard.keep = True
+                model._keep_act_scales = False
             if not was_loaded and want_shallow and not model.shallow_loaded:
                 self._no_shallow.add(record.key)
             freshly_synced = getattr(model, "_sync_seq", 0) != sync_before
             if was_loaded and not trt_model.is_most_recent(record.key):
                 refits.used(record.key)
             self.model = model
-            held = [m for m in dict.fromkeys(trt_model._models.get(r.key) for r, _ in self.slots) if m is not None and m.loaded]
-            self._hold(*(held or (model,)), self.patcher, *self._cnet_models)
+            self._refresh_hold()
         trt_model.mark_used(self.arch_id, record.key)
         if freshly_synced:
             self._sync_model(model, run_sync=False)
@@ -629,7 +633,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         if self._wants_shallow(model) and not model.shallow_loaded:
             model.want_shallow = True
             try:
-                with torch.inference_mode():
+                with torch.inference_mode(), self._hold_only(model, self.patcher, *self._cnet_models):
                     model.load_shallow(keep_act_scales=self._lora_transitioned)
             except Exception as e:
                 self._no_shallow.add(record.key)
@@ -652,6 +656,20 @@ class Pass(torch_fallback.TorchFallbackMixin):
 
     def _hold(self, *models):
         self._keep = trt_model.hold_entry(self._keep, *models)
+
+    def _refresh_hold(self):
+        if self.model is None:
+            return
+        held = [m for m in dict.fromkeys(trt_model._models.get(r.key) for r, _ in self.slots) if m is not None and m.loaded]
+        self._hold(*(held or (self.model,)), self.patcher, *self._cnet_models)
+
+    @contextlib.contextmanager
+    def _hold_only(self, *models):
+        self._hold(*models)
+        try:
+            yield
+        finally:
+            self._refresh_hold()
 
     def _watch_apply_model(self, model):
         # fresh.Tracker takes x and sigma from apply_model: in FP32, and as the UNet gets them. For DiTs, captures
@@ -791,7 +809,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
         model.memory_required = memory_required
 
     def end(self):
-        if self._calls_trt > 0:
+        proc = diagnostics.current_proc()
+        if self._calls_trt > 0 and not (proc is not None and getattr(proc, "is_hr_pass", False)):
             trt_model.set_locked(self.arch_id, self._lock)
         self._unload_torch_weights()
         self._restore()
@@ -937,18 +956,14 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     profile, padded, repeats = stay
                 elif (
                     record.key not in self._evicts_anchor
-                    and self._covers_anchor(record)
+                    and (self._covers_anchor(record) or b * h * w > self._anchor[4])
                     and self._fits_alone(target, want_shallow, (padded, h, w))
                 ):
                     upgraded = True
                     self._evicts_anchor.add(prev_model.record.key)
                     self._anchor = None
-                elif b * h * w <= self._anchor[4] or record.key in self._evicts_anchor:
-                    self._call_torch(f"{w * ds}x{h * ds} would evict it", cur_shape)
                 else:
-                    upgraded = True
-                    self._evicts_anchor.add(prev_model.record.key)
-                    self._anchor = None
+                    self._call_torch(f"{w * ds}x{h * ds} would evict it", cur_shape)
             if stay is None:
                 need_load = not target.loaded or (want_shallow and not target.shallow_loaded)
                 active_before = {
@@ -1275,10 +1290,12 @@ class Pass(torch_fallback.TorchFallbackMixin):
         if cur_shape not in self._cur_eval_shapes:
             self._cur_eval_shapes.append(cur_shape)
         record, profile, padded, repeats = self._select_and_load(x, b, h, w, ctx_len, cur_shape, edit_kw, refs, resumed_choice)
-        if self._lock is None and len({(sh, sw) for _, sh, sw, _ in self._cur_eval_shapes}) >= 2:
+        if len(self._cur_eval_shapes) >= 2 and len({(sh, sw) for _, sh, sw, _ in self._cur_eval_shapes}) >= 2:
             loaded_keys = {r.key for r, _ in self.slots if (m := trt_model._models.get(r.key)) is not None and m.loaded}
             if len(loaded_keys) == 1 and (joint := self._joint_record(self._cur_eval_shapes)) is not None and joint.key in loaded_keys:
                 self._lock = joint.key
+            elif self._lock is not None and (len(loaded_keys) != 1 or self._lock not in loaded_keys):
+                self._lock = None
 
         if self.arch.kind == "moss_image" and refs:
             try:
@@ -1356,7 +1373,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
             ]
             # Evict non-engine models (CLIP/VAE) and stale engines first while keeping active engines of this pass resident.
             if active_other:
-                freed = common.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models, *active_other), soft=True)
+                with self._hold_only(self.model, self.patcher, *self._cnet_models, *active_other):
+                    freed = common.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models, *active_other), soft=True)
                 if unloaded_torch or freed or common.free(dev) > before_free:
                     try:
                         return self._infer(feed, profile, stream, hack, retry=False, capture_core=capture_core, dit_shallow=dit_shallow)
@@ -1364,7 +1382,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
                         common.clear_traceback(e1)
                         self.model.engine.release_activations()
             active_before = {m.record.key: m for m in active_other if m.loaded}
-            common.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models), soft=True)
+            with self._hold_only(self.model, self.patcher, *self._cnet_models):
+                common.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models), soft=True)
             evicted = [k for k, m in active_before.items() if not m.loaded]
             if evicted and self._anchor is not None and (self._eval_id - self._last_anchor_eval) <= 2:
                 self._note_evictions(evicted, self.model.record, vol)

@@ -1,6 +1,5 @@
-# Builds one engine in a subprocess, so all the VRAM the builder used returns to the driver when it exits. Talks to
-# export.run_builder over stdout (PROGRESS, LOG and RESULT lines) and draws a progress bar on stderr. Must not import
-# torch.
+# Builds engines in a subprocess (one-shot or persistent --worker mode) so builder VRAM returns to the driver on exit.
+# Talks to export.py over stdout (PROGRESS, LOG, RESULT lines) and draws a progress bar on stderr. Must not import torch.
 import contextlib
 import functools
 import json
@@ -37,6 +36,27 @@ class Logger(trt.ILogger):
         self.errors, self._seen = [], set()
         self.memory_warnings, self.memory_example = 0, None
 
+    def reset(self, *, clear_seen: bool = False, clear_warnings: bool = False):
+        with self._lock:
+            self.errors.clear()
+            self.memory_example = None
+            if clear_seen:
+                self._seen.clear()
+            if clear_warnings:
+                self.memory_warnings = 0
+
+    def last_error(self):
+        with self._lock:
+            return self.errors[-1] if self.errors else self.memory_example
+
+    def errors_text(self) -> str:
+        with self._lock:
+            return " ".join(self.errors)
+
+    def mem_warnings(self) -> int:
+        with self._lock:
+            return self.memory_warnings
+
     def log(self, severity, msg):
         level = int(severity)
         if level > int(trt.ILogger.Severity.WARNING):
@@ -71,10 +91,10 @@ _TRT11_RANGES = {
 
 
 class Progress(trt.IProgressMonitor):
-    def __init__(self, callback, max_depth=1):
+    def __init__(self, callback, max_depth=1, quiet: bool = False):
         trt.IProgressMonitor.__init__(self)
         self._lock = threading.Lock()
-        self.callback, self.max_depth = callback, max_depth
+        self.callback, self.max_depth, self.quiet = callback, max_depth, quiet
         self.phases, self.top, self.fraction, self.cancel, self._trt11 = {}, None, 0.0, False, False
 
     def _close(self, name):
@@ -122,7 +142,7 @@ class Progress(trt.IProgressMonitor):
                     depth = self.phases.get(parent_phase, {}).get("depth", self.max_depth) + 1
                     if phase_name in _TRT11_RANGES:
                         self._trt11 = True
-                bar = tqdm(total=num_steps, desc=phase_name, leave=False, position=depth, dynamic_ncols=True) if depth < self.max_depth else None
+                bar = tqdm(total=num_steps, desc=phase_name, leave=False, position=depth, dynamic_ncols=True) if (not self.quiet and depth < self.max_depth) else None
                 self.phases[phase_name] = {"bar": bar, "depth": depth, "parent": parent_phase, "total": max(int(num_steps), 1), "n": 0}
                 self._report()
         except KeyboardInterrupt:
@@ -323,7 +343,7 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
     finally:
         progress.close()
     if plan is None:
-        said = logger.errors[-1] if logger.errors else logger.memory_example
+        said = logger.last_error()
         raise NoEngine("TensorRT returned no engine" + (f": {said}" if said else ""))
     with open(job["plan"], "wb") as f:
         f.write(memoryview(plan))
@@ -333,7 +353,7 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
 def _fail(e: Exception, logger, strip: bool) -> dict:
     if not isinstance(e, RuntimeError):
         log("DEBUG", f"The build failed:\n{traceback.format_exc().rstrip()}")
-    retry = strip and isinstance(e, NoEngine) and any(w in " ".join(logger.errors).lower() for w in ("refit", "strip", "weight"))
+    retry = strip and isinstance(e, NoEngine) and any(w in logger.errors_text().lower() for w in ("refit", "strip", "weight"))
     return {"ok": False, "error": str(e) or type(e).__name__, "retry_without_strip": retry}
 
 
@@ -342,21 +362,21 @@ def _run_with_builder(builder, cache, job, logger, send_progress) -> tuple:
     items = job["jobs"] if is_batch else [job]
     default_strip = job.get("strip", True)
     default_opt = job.get("optimization_level")
+    quiet = bool(job.get("quiet_progress"))
     results, n, timed = [], max(1, len(items)), False
     for i, sub in enumerate(items):
         sub_strip = default_strip if sub.get("strip") is None else sub["strip"]
         sub_opt = default_opt if sub.get("optimization_level") is None else sub["optimization_level"]
         sub_job = {**sub, "optimization_level": sub_opt}
         log("DEBUG", f"Building {os.path.basename(sub['plan'])} with TensorRT {trt.__version__}.")
-        logger.errors.clear()
-        logger.memory_example = None
+        logger.reset()
         if is_batch:
             label = sub.get("label") or os.path.basename(sub["plan"])
             cb = lambda f, t, i=i, label=label: send_progress((i + f) / n, f"{label}: {t}")
         else:
             cb = send_progress
         try:
-            _build_one(builder, cache, sub_job, logger, Progress(cb), strip=sub_strip)
+            _build_one(builder, cache, sub_job, logger, Progress(cb, quiet=quiet), strip=sub_strip)
             timed = True
             if is_batch:
                 results.append({"key": sub["key"], "ok": True, "stripped": sub_strip})
@@ -464,16 +484,13 @@ def worker_main(cache_path: str = None):
         if req_cache != cache_path:
             cache_path = req_cache
             cache = _load_timing_cache(builder, cache_path, logger)
-        logger.errors.clear()
-        logger._seen.clear()
-        logger.memory_warnings = 0
-        logger.memory_example = None
+        logger.reset(clear_seen=True, clear_warnings=True)
         did_time = False
         try:
             result, did_time = _run_with_builder(builder, cache, job, logger, _progress_sender())
         except Exception as e:
             result = _fail(e, logger, bool(job.get("strip", True)))
-        result["memory_warnings"] = logger.memory_warnings
+        result["memory_warnings"] = logger.mem_warnings()
         if did_time and job.get("save_timing_cache", True):
             _save_timing_cache(cache, cache_path)
         _send(RESULT, result)
@@ -490,7 +507,7 @@ def main(job_path):
         result = build_jobs(job, logger, _progress_sender())
     except Exception as e:
         result = _fail(e, logger, bool(job.get("strip", True)) if isinstance(job, dict) else False)
-    result["memory_warnings"] = logger.memory_warnings
+    result["memory_warnings"] = logger.mem_warnings()
     _send(RESULT, result)
     return 0 if result["ok"] else 1
 

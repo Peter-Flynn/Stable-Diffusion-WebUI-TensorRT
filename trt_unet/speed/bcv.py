@@ -101,7 +101,7 @@ def _sssi_rings(h: int, w: int, n_rings: int, device) -> tuple:
     if n_bins <= _PROJ_MAX_BINS:
         proj = torch.zeros(n_rings, n_bins, device=device, dtype=torch.float32)
         proj.scatter_(0, idx_flat.unsqueeze(0), pw_2d.unsqueeze(0))
-        return idx, idx_flat, pw_2d, proj.t().contiguous(), dof
+        return idx, None, None, proj.t().contiguous(), dof
     return idx, idx_flat, pw_2d, None, dof
 
 
@@ -681,6 +681,7 @@ class BcvController:
                     dd_v.clear()
                     b_state = None
                     self.mode = "off"
+                    pass_obj.bcv_owns = False
                     den = model(x, sigmas[i] * s_in, **extra_args)
                     _emit_cb(i, den)
                     z_i = _draw_noise(i, sc, sn)

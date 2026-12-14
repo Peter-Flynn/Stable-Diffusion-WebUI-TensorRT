@@ -17,8 +17,8 @@ from .. import common
 from ..build import quant
 from ..common import gib, logger
 
-# The refitter prepares host weights on one CPU thread by default, and scans every weight for NaN/Inf. The weights are
-# PyTorch's own FP16 tensors and each pass checks the engine's first output for NaN/Inf, so the scan is skipped.
+# The refitter prepares host weights on one CPU thread by default and scans every weight for NaN/Inf. Weights come from
+# PyTorch tensors and each pass checks the engine's first output for NaN/Inf, so the scan is skipped.
 REFITTER_SETTINGS = {"max_threads": os.cpu_count() or 1, "weights_validation": False}
 _unsettable = set()
 # TRT_EXTENSION_PROFILE=1: per-layer GPU times from TensorRT's profiler, logged after each sampling pass, decode and
@@ -191,8 +191,9 @@ def own_allocator(failures_before: int, owner, error) -> bool:
     return True
 
 
+# Engines free through PyTorch's allocator, which must happen before interpreter shutdown tears it down.
 @atexit.register
-def _unload_all():  # engines free through PyTorch's allocator, which must happen before interpreter shutdown tears it down
+def _unload_all():
     for engine in list(Engine.instances):
         try:
             engine.unload()
@@ -229,7 +230,7 @@ class Arena:
     instances = weakref.WeakSet()
 
     def __init__(self):
-        self.memory, self.version, self.alloc_stream = None, 0, None
+        self.memory, self.version = None, 0
         Arena.instances.add(self)
 
     def get(self, size: int):
@@ -243,7 +244,6 @@ class Arena:
                     raise
                 common.trim()  # PyTorch's freed blocks may be unusable for this size until returned to the driver
                 self.memory = torch.empty(max(size, 1), dtype=torch.uint8, device=dev)
-            self.alloc_stream = int(torch.cuda.current_stream(dev).cuda_stream) if dev.type == "cuda" else None
             self.version += 1
         return self.memory
 
@@ -253,7 +253,6 @@ class Arena:
                 if e.arena is self:
                     e._drop_graph()
             self.memory = None
-            self.alloc_stream = None
             self.version += 1
 
 
@@ -269,6 +268,10 @@ def _plan_stat(path: str):
 
 
 _GRAPH_ALIGN = 256
+
+
+def _align_graph(nbytes: int) -> int:
+    return (nbytes + _GRAPH_ALIGN - 1) & ~(_GRAPH_ALIGN - 1)
 
 
 class _GraphEntry:
@@ -305,7 +308,6 @@ class Engine:
         self._graphs_arena_version = None
         self._graph_io_slab = None
         self._graph_zero_slab = None
-        self._graph_alloc_stream = None
         self._graph_seen = set()
         self._graph_failed = set()
         self._bound_ptrs = {}
@@ -324,7 +326,6 @@ class Engine:
         self._graphs_arena_version = None
         self._graph_io_slab = None
         self._graph_zero_slab = None
-        self._graph_alloc_stream = None
         self._bound_ptrs.clear()
 
     @property
@@ -363,7 +364,8 @@ class Engine:
         self._active_key = None
         self._ctx_warm_key = None
 
-    def twin(self):  # another execution context on the same engine and weights, so callers alternating shapes don't thrash one
+    # Another execution context on the same engine and weights so callers alternating shapes avoid thrashing one context.
+    def twin(self):
         other = Engine(self.plan_path, self.arena, self.owner, use_cuda_graph=self.use_cuda_graph)
         other._is_twin = True
         other.engine, other.weight_names = self.engine, self.weight_names
@@ -457,6 +459,10 @@ class Engine:
                 gpu.grew(self.owner, more)
                 if what and more >= 16 * 2**20:
                     logger.debug(f"{os.path.basename(self.plan_path)} took {gib(more)} more VRAM {what}.")
+            elif more < 0 and self.extra:
+                freed = min(self.extra, -more)
+                self.extra -= freed
+                gpu.unloaded(self.owner, freed)
 
     def _context(self):
         if self.context is None:
@@ -526,9 +532,8 @@ class Engine:
             raise RuntimeError("TensorRT could not serialize the engine" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
         return serialized
 
-    # Under --cuda-malloc, TensorRT's ~Refitter() scales super-linearly with weights per Refitter instance while each
-    # chunk pays fixed sync overhead in a stream-0-poisoned context. Even with pooled cudaMalloc in gpu.refit_pool(),
-    # 600 beats 800 on both SDXL FP16 (1,470 weights, 3 chunks of 490) and SDXL FP8 (2,733 weights, 5 chunks).
+    # Under --cuda-malloc, ~Refitter() scales super-linearly with weights per instance while each chunk pays fixed
+    # sync overhead; 600 balances both on SDXL FP16 (1,470 weights, 3 chunks) and FP8 (2,733 weights, 5 chunks).
     ASYNC_REFIT_CHUNK = 600
 
     def refit(self, names, tensor_for) -> float:
@@ -579,34 +584,21 @@ class Engine:
             return given
         return torch.empty(shape, dtype=dtype, device=dev)
 
-    def _record_streams(self, streams, tensors, seen: set = None, skip_sid: int = None):
+    def _record_streams(self, streams, tensors):
         for s_obj in streams:
-            sid = int(s_obj.cuda_stream)
-            if seen is not None:
-                if sid in seen:
-                    continue
-                seen.add(sid)
-            if skip_sid is not None and sid == skip_sid:
-                continue
             for t in tensors:
                 if t is not None and t.is_cuda:
                     t.record_stream(s_obj)
 
     def _record_graph_streams(self, streams, seen: set):
-        io_tensors = (self._graph_io_slab, self._graph_zero_slab, self._zero_buf)
-        arena_mem = self.arena.memory
-        io_sid, arena_sid = self._graph_alloc_stream, self.arena.alloc_stream
+        fresh = []
         for s_obj in streams:
             sid = int(s_obj.cuda_stream)
-            if sid in seen:
-                continue
-            seen.add(sid)
-            if sid != io_sid:
-                for t in io_tensors:
-                    if t is not None and t.is_cuda:
-                        t.record_stream(s_obj)
-            if arena_mem is not None and arena_mem.is_cuda and sid != arena_sid:
-                arena_mem.record_stream(s_obj)
+            if sid not in seen:
+                seen.add(sid)
+                fresh.append(s_obj)
+        if fresh:
+            self._record_streams(fresh, (self._graph_io_slab, self._graph_zero_slab, self._zero_buf, self.arena.memory))
 
     def _copy_graph_outputs(self, entry: _GraphEntry, dev, into):
         outputs = {}
@@ -646,18 +638,17 @@ class Engine:
             if name not in out_shapes:
                 out_shapes[name] = tuple(ctx.get_tensor_shape(name))
         static_zeros = frozenset(name for name, _ in self._inputs if getattr(feed[name], "_trt_static_zero", False))
-        align = _GRAPH_ALIGN
         z_max = max((math.prod(shapes[n]) * dt.itemsize for n, dt in self._inputs if n in static_zeros), default=0)
         io_need = 0
         for name, dt in self._inputs:
             if name not in static_zeros:
                 nb = math.prod(shapes[name]) * dt.itemsize
                 if nb:
-                    io_need += (nb + align - 1) & ~(align - 1)
+                    io_need += _align_graph(nb)
         for name, dt in self._outputs:
             nb = math.prod(out_shapes[name]) * dt.itemsize
             if nb:
-                io_need += (nb + align - 1) & ~(align - 1)
+                io_need += _align_graph(nb)
         if self._graphs and self._graphs_arena_version != self.arena.version:
             self._drop_graph()
         old_io = self._graph_io_slab.numel() if self._graph_io_slab is not None else 0
@@ -696,11 +687,19 @@ class Engine:
                 self._graphs.clear()
                 if grow_io:
                     self._graph_io_slab = None
-                    self._graph_io_slab = torch.empty((new_io,), dtype=torch.uint8, device=dev)
                 if grow_z:
                     self._graph_zero_slab = None
-                    self._graph_zero_slab = torch.zeros((new_z,), dtype=torch.uint8, device=dev)
-                self._graph_alloc_stream = int(caller_s.cuda_stream)
+                for trimmed in (False, True):
+                    try:
+                        if grow_io and self._graph_io_slab is None:
+                            self._graph_io_slab = torch.empty((new_io,), dtype=torch.uint8, device=dev)
+                        if grow_z and self._graph_zero_slab is None:
+                            self._graph_zero_slab = torch.zeros((new_z,), dtype=torch.uint8, device=dev)
+                        break
+                    except torch.cuda.OutOfMemoryError:
+                        if trimmed or not common.pooled():
+                            raise
+                        common.trim()
             io_slab = self._graph_io_slab
             zslab = self._graph_zero_slab
             sin, sout, off = {}, {}, 0
@@ -712,14 +711,14 @@ class Engine:
                     sin[name] = zslab[:nbytes].view(dtype).view(shapes[name])
                 else:
                     sin[name] = io_slab[off : off + nbytes].view(dtype).view(shapes[name])
-                    off += (nbytes + align - 1) & ~(align - 1)
+                    off += _align_graph(nbytes)
             for name, dtype in self._outputs:
                 nbytes = math.prod(out_shapes[name]) * dtype.itemsize
                 if not nbytes:
                     sout[name] = torch.empty(out_shapes[name], dtype=dtype, device=dev)
                 else:
                     sout[name] = io_slab[off : off + nbytes].view(dtype).view(out_shapes[name])
-                    off += (nbytes + align - 1) & ~(align - 1)
+                    off += _align_graph(nbytes)
             for name, _ in self._inputs:
                 if sin[name].numel() and name not in static_zeros:
                     sin[name].copy_(feed[name])
@@ -770,8 +769,9 @@ class Engine:
             logger.debug(f"CUDA graph capture skipped for {os.path.basename(self.plan_path)} ({e}); using eager execution.")
             return None
 
-    def _infer_prepared(self, feed: dict, shapes: dict, skey, profile: int, stream: int, into, dev) -> dict:
-        can_graph = self._can_graph(shapes, skey, stream, dev)
+    def _infer_prepared(self, feed: dict, shapes: dict, skey, profile: int, stream: int, into, dev, *, can_graph: bool = None) -> dict:
+        if can_graph is None:
+            can_graph = self._can_graph(shapes, skey, stream, dev)
         if can_graph and self._graphs and self._graphs_arena_version == self.arena.version and self.arena.memory is not None:
             entry = self._graphs.get(skey)
             if entry is not None:
@@ -829,8 +829,7 @@ class Engine:
                 bound[name] = ptr
         if not stream and dev.type == "cuda":
             side = _exec_entry(dev)[0]
-            arena_mem = self.arena.memory if self.arena.alloc_stream != int(side.cuda_stream) else None
-            self._record_streams((side,), (*(feed[n] for n, _ in self._inputs), *outputs.values(), self._zero_buf, arena_mem))
+            self._record_streams((side,), (*(feed[n] for n, _ in self._inputs), *outputs.values(), self._zero_buf, self.arena.memory))
         LOGGER.clear()
         with _non_default_stream(dev, stream) as run_stream, (
             contextlib.nullcontext() if self.ran else self._taking("as it first ran")
@@ -869,10 +868,11 @@ class Engine:
                 shapes[name] = tuple(t.shape)
             shapes_key = tuple((name, shapes[name]) for name, _ in self._inputs)
             skey = (profile, shapes_key, tuple(zmask)) if zmask else (profile, shapes_key)
+            can_graph = self._can_graph(shapes, skey, stream, dev)
 
             # Captured multi-shape graphs run directly on this Engine; only use the lazy twin IExecutionContext for
             # alternating shapes that cannot use CUDA graphs (e.g. MOSS ref_kv, PROFILE=1, CUDA_GRAPH=0).
-            if not self._is_twin and self.context is not None and self.ran and not self._can_graph(shapes, skey, stream, dev):
+            if not self._is_twin and self.context is not None and self.ran and not can_graph:
                 if skey == self._active_key:
                     self._calls_on_key += 1
                 else:
@@ -880,7 +880,7 @@ class Engine:
                     if self._alt is not None and (self._alt._active_key == skey or alternating):
                         failures = gpu.failures()
                         try:
-                            return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
+                            return self._alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev, can_graph=False)
                         except Exception as e:
                             if not is_oom(e, failures):
                                 raise
@@ -893,7 +893,7 @@ class Engine:
                         if has_room:
                             alt = self.twin()
                             try:
-                                out = alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
+                                out = alt._infer_prepared(feed, shapes, skey, profile, stream, into, dev, can_graph=False)
                                 self._alt = alt
                                 return out
                             except Exception:
@@ -901,7 +901,7 @@ class Engine:
                     self._last_evicted_key = self._active_key
                     self._calls_on_key = 1
 
-            return self._infer_prepared(feed, shapes, skey, profile, stream, into, dev)
+            return self._infer_prepared(feed, shapes, skey, profile, stream, into, dev, can_graph=can_graph)
 
     def release_activations(self):
         if self._alt is not None:
@@ -926,7 +926,7 @@ class _RefitSession:
         self.has_quant_api = self.can_pipe and has_methods("quantize_on_gpu")
         self.weight_set = set(engine.weight_names)
         if self.can_pipe and len(names) < len(engine.weight_names):
-            want_bases = {quant.base_weight_name(n) for n in names if quant.is_any_scale_weight(n)}
+            want_bases = {quant.base_weight_name(n) for n in names if quant.is_weight_scale_weight(n)}
             if want_bases:
                 seen = set(names)
                 has_fn = getattr(self.source, "has", None)
@@ -941,7 +941,7 @@ class _RefitSession:
         self.quant_bases = {quant.weight_name_of_scale(n) for n in engine.weight_names if quant.is_weight_scale_weight(n)}
         self.done = set()
         self.refitter = None
-        self.bound = []
+        self.bound = set()
         self.keep, self.gpu_batch = [], []
         self.gpu_bytes = self.device_bytes = 0
         self.has_device = False
@@ -1033,7 +1033,7 @@ class _RefitSession:
         self.keep.append(t)
         if not self.refitter.set_named_weights(name, trt.Weights(proto.dtype, t.data_ptr(), count), loc):
             raise RuntimeError(f"TensorRT rejected weight {name}")
-        self.bound.append(name)
+        self.bound.add(name)
         if loc == trt.TensorLocation.DEVICE:
             if count_budget:
                 self.device_bytes += t.numel() * t.element_size()
@@ -1091,12 +1091,7 @@ class _RefitSession:
         if quant.is_fmha_scale_weight(name):
             return quant.FP8
         w_name = quant.base_weight_name(name)
-        if w_name not in self.weight_set:
-            t_name = quant.transposed_weight_name(w_name)
-            if t_name not in self.weight_set:
-                return quant.FP8
-            w_name = t_name
-        return _quant_kind(self.refitter.get_weights_prototype(w_name).dtype) or quant.FP8
+        return (_quant_kind(self.refitter.get_weights_prototype(w_name).dtype) if w_name in self.weight_set else None) or quant.FP8
 
     def _proto_info(self, name, override=None):
         if override is not None and override[0] == name and override[1] is not None:
@@ -1186,7 +1181,7 @@ class _RefitSession:
         if self.can_pipe and not self.source.needs_gpu(name, dt):
             b = self.source.base(name)
             if type(b) is torch.Tensor and b.is_cuda and b.device == self.dev and b.dtype == dt and b.is_contiguous():
-                # Already resident on this GPU in target dtype/layout: zero extra VRAM, so bind directly without spilling to CPU.
+                # Resident on this GPU in target dtype/layout: zero extra VRAM, so count_budget=False.
                 self._bind(name, proto, b, trt.TensorLocation.DEVICE, count_budget=False)
                 return
         raw = self.source.tensor(name, None, dt) if self.can_pipe else self.tensor_for(name, None)
@@ -1195,7 +1190,7 @@ class _RefitSession:
         self._bind_tensor(name, proto, raw)
 
     def _run_chunk(self, pos: int, max_weights: int) -> int:
-        self.keep, self.gpu_batch, self.bound = [], [], []
+        self.keep, self.gpu_batch, self.bound = [], [], set()
         self.gpu_bytes = self.device_bytes = 0
         self.has_device = False
         self.seen_in_chunk = set()
@@ -1205,9 +1200,11 @@ class _RefitSession:
             LOGGER.clear()
             host_items, dma_items, gpu_items = [], [], []
             est_device, dma_budget = 0, self.dma_budget
-            if self.use_dma and pos > 0:
+            if self.use_device and pos > 0:
                 with contextlib.suppress(Exception):
-                    dma_budget = min(dma_budget, max(0, (common.free(self.dev, trim=False) - (768 << 20)) // 2))
+                    free_b = max(0, common.free(self.dev, trim=False))
+                    self.device_budget = min(self.device_budget, max(0, (free_b - (512 << 20)) // 2))
+                    dma_budget = min(dma_budget, self.device_budget, max(0, (free_b - (768 << 20)) // 2))
 
             def _take_device(nb: int) -> bool:
                 nonlocal est_device
@@ -1344,7 +1341,6 @@ class _RefitSession:
                     self._put(name, missing_set=missing_set)
                     self.seen_in_chunk.add(name)
                 self._flush()
-            self.done.update(self.seen_in_chunk)
             use_async = (
                 ASYNC_REFIT
                 and self.dev.type == "cuda"
@@ -1372,20 +1368,22 @@ class _RefitSession:
                 finally:
                     self.refitter.release_refit_resources()
         finally:
-            if ok and self.refitter is self.engine._refitter:
-                try:
-                    if not all(self.refitter.unset_named_weights(name) for name in self.bound):
-                        self.engine._refitter = None
-                except Exception:
+            keep_refitter = False
+            try:
+                if ok and self.refitter is self.engine._refitter:
+                    keep_refitter = all(self.refitter.unset_named_weights(name) for name in self.bound)
+            except Exception:
+                keep_refitter = False
+            finally:
+                if not keep_refitter:
                     self.engine._refitter = None
-            else:
-                self.engine._refitter = None
-            self.refitter = None  # py::keep_alive pins self.engine if left in an exception traceback
-            self.bound.clear()
-            self.gpu_batch.clear()
-            self.keep.clear()  # an exception's traceback holds this frame, and with it GBs of weights
+                self.refitter = None  # py::keep_alive pins self.engine if left in an exception traceback
+                self.bound.clear()
+                self.gpu_batch.clear()
+                self.keep.clear()  # an exception's traceback holds this frame, and with it GBs of weights
         if not ok:
             raise RefitFailed("Refitting the engine failed" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
+        self.done.update(self.seen_in_chunk)
         return pos
 
     @staticmethod

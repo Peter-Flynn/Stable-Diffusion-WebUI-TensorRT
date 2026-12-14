@@ -29,11 +29,14 @@ def _is_ggml_tensor(t) -> bool:
     return type(t).__name__ == "GGMLTensor" and hasattr(t, "tensor_type") and hasattr(t, "tensor_shape")
 
 
+_UNQUANTIZED_GGUF = ("F32", "F16", "BF16")
+
+
 def _is_unknown_gguf(t) -> bool:
     if not hasattr(t, "gguf_cls") or t.gguf_cls is not None:
         return False
     qname = getattr(getattr(t, "tensor_type", None), "name", None)
-    return qname is not None and qname not in ("F32", "F16", "BF16")
+    return qname is not None and qname not in _UNQUANTIZED_GGUF
 
 
 def is_quantized_weight(t) -> bool:
@@ -667,7 +670,7 @@ def layer_quant_format(weight, module=None) -> tuple:
         qname = _gguf_name(weight, gguf_cls, "GGUF")
         if qname == "NVFP4":
             return "fp4", "GGUF NVFP4"
-        return (None, None) if qname == "BF16" else (f"gguf:{qname}", f"GGUF {qname}")
+        return (None, None) if qname in _UNQUANTIZED_GGUF else (f"gguf:{qname}", f"GGUF {qname}")
     if _is_unknown_gguf(weight):
         qname = getattr(getattr(weight, "tensor_type", None), "name", "GGUF")
         return f"gguf:{qname}", f"GGUF {qname}"
@@ -812,7 +815,7 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
         return None
 
     raw = gpu_base.data if isinstance(gpu_base, torch.nn.Parameter) else gpu_base
-    if kind == quant.FP8 and isinstance(raw, torch.Tensor) and raw.dtype == _FP8_E4M3 and raw.ndim in (2, 4):
+    if kind == quant.FP8 and type(raw) is torch.Tensor and raw.dtype == _FP8_E4M3 and raw.ndim in (2, 4):
         if _is_custom_fp8(module):
             return None
         return _passthrough_per_channel(raw, getattr(module, "scale_weight", None) if module is not None else None, quant.FP8, scale_dtype)
@@ -823,8 +826,8 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
 _INPUT_SCALE_RATIO = {("fp8", "fp8"): 1.0, ("fp4", "fp4"): 1.0, ("fp4", "fp8"): 6.0, ("fp8", "fp4"): 1.0 / 6.0}
 
 
+# Returns (raw_val_or_cuda_scalar, ratio) so callers can batch CUDA D2H syncs.
 def native_input_scale(module, weight, target_kind: str):
-    """Returns `(raw_val_or_cuda_scalar, ratio)` if compatible with `target_kind` so callers can batch CUDA D2H syncs."""
     if module is None:
         return None
     sc = getattr(module, "input_scale", None)
@@ -839,7 +842,7 @@ def native_input_scale(module, weight, target_kind: str):
         if sc.device.type == "meta" or sc.numel() != 1:
             return None
         raw = sc.detach().float().reshape(()) if sc.is_cuda else float(sc.detach().float().item())
-    elif isinstance(sc, (int, float)):
+    elif isinstance(sc, (int, float)) and not isinstance(sc, bool):
         raw = float(sc)
     else:
         return None

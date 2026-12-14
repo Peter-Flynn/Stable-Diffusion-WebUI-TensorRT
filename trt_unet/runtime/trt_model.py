@@ -486,6 +486,8 @@ class TrtModel(common.ManagedModel):
             return False
 
     def load_shallow(self, *, keep_act_scales: bool = False):
+        from ..engine import runner as engine_mod
+
         if not self.loaded or self.shallow is None or self.shallow.loaded:
             return
         kept = self._kept()
@@ -498,7 +500,8 @@ class TrtModel(common.ManagedModel):
                 self._load("shallow", self.shallow, kept)
                 self.sync(quiet=True, drop_shallow=False, keep_act_scales=keep_act_scales)
         except BaseException as e:
-            self._drop_shallow(grew=load.get("grew", 0), mark_failed=not (isinstance(e, Exception) and is_oom(e, failures)))
+            ran_out = isinstance(e, Exception) and (is_oom(e, failures) or isinstance(e, engine_mod.RefitFailed))
+            self._drop_shallow(grew=load.get("grew", 0), mark_failed=isinstance(e, Exception) and not ran_out)
             raise
         logger.info(f"Loaded the Speed Hacks part of the {self.name} in {time.time() - start:.1f}s; the engine holds {common.gib(gpu.held(self.owner))} of VRAM with it.")
 
@@ -579,7 +582,7 @@ class TrtModel(common.ManagedModel):
                         raise
                     notify(f"Couldn't refit the Speed Hacks part of the {self.name}, so it runs without Speed Hacks: {e}")
                     common.clear_traceback(e)
-                    self._drop_shallow(account=True, mark_failed=not oom)
+                    self._drop_shallow(account=True, mark_failed=not ran_out)
                     dropped = True
                     break
             if dropped:

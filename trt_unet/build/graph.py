@@ -167,7 +167,9 @@ def _eval_fast(node, values):
         if np.issubdtype(a.dtype, np.integer):
             if np.any(b == 0):
                 raise ZeroDivisionError("integer division by zero")
-            if np.issubdtype(a.dtype, np.signedinteger) and (np.any(a == np.iinfo(a.dtype).min) or np.any(b == np.iinfo(b.dtype).min)):
+            if np.issubdtype(a.dtype, np.unsignedinteger):
+                return [np.asarray(np.floor_divide(a, b), dtype=a.dtype)]
+            if np.any(a == np.iinfo(a.dtype).min) or np.any(b == np.iinfo(b.dtype).min):
                 return None
             q = np.floor_divide(np.abs(a), np.abs(b))
             return [np.asarray(np.where((a < 0) ^ (b < 0), -q, q).astype(a.dtype))]
@@ -421,9 +423,10 @@ def _fold(model, graph) -> bool:
             kept_rev.append(node)
             needed.update(i for i in node.input if i)
     kept_new = [n for n in new_nodes if n.output[0] in needed]
-    del graph.node[:]
-    graph.node.extend(kept_new)
-    graph.node.extend(reversed(kept_rev))
+    if changed or kept_new or len(kept_rev) != len(nodes):
+        del graph.node[:]
+        graph.node.extend(kept_new)
+        graph.node.extend(reversed(kept_rev))
     return changed
 
 
@@ -445,13 +448,15 @@ def _keep_dynamic(parts, data_dims, dims):
     return np.array(shape, dtype=np.int64)
 
 
-def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = None, arch=None) -> int:
-    """Fuses sibling Linears (`MatMul(X, Transpose(W))` or `Gemm(X, W)`) sharing input `X` into one GEMM + `Split`.
+_LinearCand = collections.namedtuple(
+    "_LinearCand",
+    ("op_kind", "anchor_idx", "x_name", "w_name", "w_elem", "out_f", "in_f", "tr_idx", "mm_out", "add_idx", "b_name", "out_name"),
+)
 
-    Eliminates redundant activation reads and GEMM launches across QKV, KV, Gate+Up, and adaLN siblings for BOTH
-    UNets (SDXL: -210 GEMMs) and DiTs (Anima: -140 GEMMs, MOSS, Flux, Lumina2, Qwen, Krea2). Virtual fused weights
-    use `quant.fused_weight_name(parts)` and are concatenated on GPU during `EffectiveWeights` refit.
-    """
+
+# Fuses sibling MatMul/Gemm linears sharing an input within one module into a single GEMM + Split; virtual fused
+# weights use quant.fused_weight_name(parts) and are concatenated on GPU during EffectiveWeights refit.
+def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = None, arch=None) -> int:
     if os.environ.get("TRT_EXTENSION_FUSE_LINEARS", "1").lower() in ("0", "false", "no"):
         return 0
 
@@ -506,7 +511,6 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
             return ".".join(parts[:-3])
         return ".".join(parts[:-2])
 
-    # Candidate tuple: (op_kind, anchor_idx, x_name, w_name, w_elem, out_f, in_f, tr_idx, mm_out, add_idx, b_name, out_name)
     groups = collections.OrderedDict()
     for idx, node in enumerate(graph.node):
         op = node.op_type
@@ -540,7 +544,7 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
                         add_idx, b_name, out_name = a_idx, other, a_node.output[0]
             key = ("MatMul", _parent_scope(w_name), x_name, w_elem, in_f, _q_key(w_name, [out_f, in_f]))
             groups.setdefault(key, []).append(
-                ("MatMul", idx, x_name, w_name, w_elem, out_f, in_f, tr_idx, mm_out, add_idx, b_name, out_name)
+                _LinearCand("MatMul", idx, x_name, w_name, w_elem, out_f, in_f, tr_idx, mm_out, add_idx, b_name, out_name)
             )
         elif op == "Gemm" and len(node.input) in (2, 3):
             if (
@@ -563,7 +567,7 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
                 b_name = node.input[2]
             key = ("Gemm", _parent_scope(w_name), x_name, w_elem, in_f, _q_key(w_name, [out_f, in_f]), b_name is not None)
             groups.setdefault(key, []).append(
-                ("Gemm", idx, x_name, w_name, w_elem, out_f, in_f, None, node.output[0], None, b_name, node.output[0])
+                _LinearCand("Gemm", idx, x_name, w_name, w_elem, out_f, in_f, None, node.output[0], None, b_name, node.output[0])
             )
 
     remove_indices = set()
@@ -576,74 +580,70 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
     for cands in groups.values():
         if len(cands) < 2:
             continue
-        w_names = [c[3] for c in cands]
+        w_names = [c.w_name for c in cands]
         if len(set(w_names)) != len(w_names):
             continue
-        op_kind = cands[0][0]
-        x_name, w_elem, in_f = cands[0][2], cands[0][4], cands[0][6]
-        fuse_bias = all(c[10] is not None for c in cands)
+        head = cands[0]
+        fuse_bias = all(c.b_name is not None for c in cands)
         w_fused = quant.fused_weight_name(w_names)
         if w_fused in inputs_map or w_fused in weights:
             continue
         b_fused = None
         if fuse_bias:
-            b_names = [c[10] for c in cands]
+            b_names = [c.b_name for c in cands]
             if len(set(b_names)) != len(b_names):
                 continue
             b_fused = quant.fused_weight_name(b_names)
             if b_fused in inputs_map or b_fused in weights:
                 continue
-        out_sizes = [c[5] for c in cands]
+        out_sizes = [c.out_f for c in cands]
         sum_out = sum(out_sizes)
         gid = fused_groups
         fused_groups += 1
 
         split_name = f"__trt_fused_split_{gid}"
         add_inits.append(helper.make_tensor(split_name, TensorProto.INT64, [len(out_sizes)], out_sizes))
-        add_inputs.append(helper.make_tensor_value_info(w_fused, w_elem, [sum_out, in_f]))
-        weights[w_fused] = [sum_out, in_f]
+        add_inputs.append(helper.make_tensor_value_info(w_fused, head.w_elem, [sum_out, head.in_f]))
+        weights[w_fused] = [sum_out, head.in_f]
         for wn in w_names:
             remove_inputs.add(wn)
             weights.pop(wn, None)
 
         if fuse_bias:
-            add_inputs.append(helper.make_tensor_value_info(b_fused, w_elem, [sum_out]))
+            add_inputs.append(helper.make_tensor_value_info(b_fused, head.w_elem, [sum_out]))
             weights[b_fused] = [sum_out]
             for bn in b_names:
                 remove_inputs.add(bn)
                 weights.pop(bn, None)
 
-        first_idx = min(c[1] for c in cands)
+        first_idx = min(c.anchor_idx for c in cands)
         new_nodes = []
-        if op_kind == "MatMul":
+        if head.op_kind == "MatMul":
             wt_fused = f"__trt_fused_wt_{gid}"
             mm_fused = f"__trt_fused_mm_{gid}"
             new_nodes.append(helper.make_node("Transpose", [w_fused], [wt_fused], perm=[1, 0]))
-            new_nodes.append(helper.make_node("MatMul", [x_name, wt_fused], [mm_fused]))
+            new_nodes.append(helper.make_node("MatMul", [head.x_name, wt_fused], [mm_fused]))
             if fuse_bias:
                 add_fused = f"__trt_fused_add_{gid}"
                 new_nodes.append(helper.make_node("Add", [mm_fused, b_fused], [add_fused]))
                 split_in = add_fused
-                split_outs = [c[11] for c in cands]
+                split_outs = [c.out_name for c in cands]
                 for c in cands:
-                    remove_indices.add(c[7])  # Transpose
-                    remove_indices.add(c[1])  # MatMul
-                    remove_indices.add(c[9])  # Add
+                    remove_indices.update((c.tr_idx, c.anchor_idx, c.add_idx))
             else:
                 split_in = mm_fused
-                split_outs = [c[8] for c in cands]  # mm_out (preserves any mixed individual bias Add!)
+                split_outs = [c.mm_out for c in cands]  # preserves any mixed individual bias Add
                 for c in cands:
-                    remove_indices.add(c[7])  # Transpose
-                    remove_indices.add(c[1])  # MatMul
+                    remove_indices.update((c.tr_idx, c.anchor_idx))
             new_nodes.append(helper.make_node("Split", [split_in, split_name], split_outs, axis=-1))
         else:
             gemm_fused = f"__trt_fused_gemm_{gid}"
-            g_in = [x_name, w_fused, b_fused] if fuse_bias else [x_name, w_fused]
+            g_in = [head.x_name, w_fused, b_fused] if fuse_bias else [head.x_name, w_fused]
             new_nodes.append(helper.make_node("Gemm", g_in, [gemm_fused], alpha=1.0, beta=1.0, transB=1))
-            split_outs = [c[11] for c in cands]
+            split_outs = [c.out_name for c in cands]
             new_nodes.append(helper.make_node("Split", [gemm_fused, split_name], split_outs, axis=-1))
             for c in cands:
-                remove_indices.add(c[1])
+                remove_indices.add(c.anchor_idx)
         insert_at.setdefault(first_idx, []).extend(new_nodes)
 
     if not fused_groups:

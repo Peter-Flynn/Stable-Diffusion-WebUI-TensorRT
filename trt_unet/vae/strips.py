@@ -122,14 +122,13 @@ ATTENTION_NORM = "encoder.mid.attn_1.norm"
 
 
 def choices(fsm, padding: dict, encoding: bool = False) -> list:
-    pad = lambda name: padding.get(name, "zeros")  # noqa: E731
     out = []
     for prefix, blk, _, link in _blocks(fsm, encoding):
-        pads = {pad(prefix + "conv1"), pad(prefix + "conv2")}
+        pads = {padding.get(prefix + "conv1", "zeros"), padding.get(prefix + "conv2", "zeros")}
         has_conv_sc = getattr(blk, "use_conv_shortcut", False) and int(blk.in_channels) != int(blk.out_channels)
         chained = len(pads) == 1 and pads <= set(CHAINED) and not has_conv_sc
         ways = [STORE] + ([RECOMPUTE] if chained else [])
-        if not encoding and chained and link is not None and pad(link + "conv") in pads:
+        if not encoding and chained and link is not None and padding.get(link + "conv", "zeros") in pads:
             ways.append(FUSED)
         out.append(tuple(ways))
     return out
@@ -137,14 +136,13 @@ def choices(fsm, padding: dict, encoding: bool = False) -> list:
 
 def stages(fsm, padding: dict, modes: dict = None, encoding: bool = False) -> list:
     modes = modes or {}
-    pad = lambda name: padding.get(name, "zeros")  # noqa: E731
     found = []
 
     def add(op, cin, cout, convs, scale, src, block, res=None, res_channels=0, norms=(), keep=True, padded=None):
         weights = {}
         for local, module in convs.items():
             weights[f"{local}.weight"], weights[f"{local}.bias"] = f"{module}.weight", f"{module}.bias"
-        mode = padded or pad(convs.get("conv") or convs.get("conv1") or convs["up"])
+        mode = padded or padding.get(convs.get("conv") or convs.get("conv1") or convs["up"], "zeros")
         found.append(Stage(Kind(op, cin, cout, res_channels, 0, mode), weights, scale, src, res, tuple(norms), mode, keep, block))
         return len(found) - 1
 
@@ -528,14 +526,17 @@ def _layout(events: list, sizes: dict) -> tuple:
     return offsets, size, at
 
 
-_pinned = {"tensor": None, "kind": None, "used": False, "device": None}
+_pinned = {"tensor": None, "kind": None, "used": False, "device": None, "high_water": 0}
 
 
 def _host_slab(nbytes: int):
-    # Pinned via cudaHostRegister (avoids PyTorch's power-of-2 pinned allocator rounding); trimmed after 1 idle generation.
+    # Pinned via cudaHostRegister (avoids PyTorch's power-of-2 pinned allocator rounding); trimmed after 1 idle generation
+    # or once peak demand drops below half the allocation (>64 MiB).
     t = _pinned["tensor"]
     if t is not None and t.numel() >= nbytes:
         _pinned["used"] = True
+        if nbytes > _pinned["high_water"]:
+            _pinned["high_water"] = nbytes
         return t
     release_pinned()
     size = max(nbytes, 1)
@@ -560,7 +561,7 @@ def _host_slab(nbytes: int):
                     t, kind = torch.empty(size, dtype=torch.uint8, pin_memory=True), "pinned"
             except Exception:
                 t, dev = torch.empty(size, dtype=torch.uint8), None
-    _pinned.update(tensor=t, kind=kind, used=True, device=dev)
+    _pinned.update(tensor=t, kind=kind, used=True, device=dev, high_water=nbytes)
     return t
 
 
@@ -572,13 +573,16 @@ def release_pinned():
             with common.on_device(dev):
                 torch.cuda.synchronize(dev)
                 torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
-    _pinned.update(tensor=None, kind=None, used=False, device=None)
+    _pinned.update(tensor=None, kind=None, used=False, device=None, high_water=0)
 
 
 def trim_pinned():
-    if _pinned["tensor"] is not None:
-        if _pinned["used"]:
+    t = _pinned["tensor"]
+    if t is not None:
+        hw = _pinned["high_water"]
+        if _pinned["used"] and hw > 0 and t.numel() <= max(64 << 20, hw * 2):
             _pinned["used"] = False
+            _pinned["high_water"] = 0
         else:
             release_pinned()
 
@@ -835,7 +839,7 @@ class Decode:
             try:
                 result = fn(side)
             finally:
-                if self.arena is not None and self.arena.memory is not None and self.arena.alloc_stream != int(side.cuda_stream):
+                if self.arena is not None and self.arena.memory is not None:
                     self.arena.memory.record_stream(side)
             return result, orig
 
@@ -857,7 +861,7 @@ class Decode:
             last_t = held[len(plan.stages) - 1].t
             del held
             if self.arena is not None:
-                if side is not None and self.arena.memory is not None and self.arena.alloc_stream != int(side.cuda_stream):
+                if side is not None and self.arena.memory is not None:
                     _record_stream(side, self.arena.memory)
                 self.arena.release()
             out = self._out(last_t)
@@ -882,7 +886,8 @@ class Decode:
                 need = t.numel() * t.element_size() * 2 + (64 << 20)
                 with contextlib.suppress(Exception):
                     if common.free(self.device, at_least=need) >= need:
-                        return t.to(self.device, non_blocking=True).permute(1, 0, 2).unsqueeze(0).contiguous()
+                        # Blocking H2D: t aliases the shared _host_slab which callers reuse immediately after _run returns.
+                        return t.to(self.device).permute(1, 0, 2).unsqueeze(0).contiguous()
         out = torch.empty((1, t.shape[1], t.shape[0], t.shape[2]), dtype=t.dtype, device=target_dev)
         out[0].copy_(t.permute(1, 0, 2))
         return out

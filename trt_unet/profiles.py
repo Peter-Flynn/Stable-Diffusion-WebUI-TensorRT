@@ -214,8 +214,8 @@ def select(
     # A profile of the engine already loaded wins unless the best needs less padding or fewer repeats: loading
     # another engine costs far more than running on a profile tuned for other sizes.
     preferred = [f for f in fits if f[1] in prefer]
-    if preferred and min(preferred)[0][0][:2] <= best[0][0][:2]:
-        best = min(preferred)
+    if preferred and (best_pref := min(preferred))[0][0][:2] <= best[0][0][:2]:
+        best = best_pref
     (_, padded, repeats), index = best
     return index, padded, repeats
 

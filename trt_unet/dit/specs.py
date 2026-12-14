@@ -42,7 +42,6 @@ class DitSpec:
     core_blocks: tuple = ()  # (attr, k1) for single-stream or (double_attr, single_attr) for dual-stream Split-Depth
     core_tokens: Callable = None
     detect: Callable = None
-    input_names: Callable = None
     engine_extra_shapes: Callable = None
     call_extra_shapes: Callable = None
     trace_inputs: Callable = None
@@ -52,15 +51,14 @@ class DitSpec:
     unpack_output: Callable = None
 
     def __post_init__(self):
-        if self.input_names is None:
-            ks = tuple(self.extra_input_ranks)
-
-            def _names(arch, _ks=ks):
-                return ["sample", "timesteps", "encoder_hidden_states", *(k for k in _ks if (k != "y" or arch.adm_channels) and (k != "guidance" or arch.has_guidance))]
-
-            object.__setattr__(self, "input_names", _names)
         if not self.no_batch_repeat and self.extra_input_ranks:
             object.__setattr__(self, "no_batch_repeat", frozenset(self.extra_input_ranks) - _BATCH_INPUTS)
+
+    def input_names(self, arch) -> list:
+        return [
+            "sample", "timesteps", "encoder_hidden_states",
+            *(k for k in self.extra_input_ranks if (k != "y" or arch.adm_channels) and (k != "guidance" or arch.has_guidance)),
+        ]
 
     def detect_arch(self, module, config, ratio):
         if ratio not in (None, self.downscale):
@@ -418,12 +416,12 @@ def _flux_extract_call(module, arch, x, timestep, context, y=None, guidance=None
     if control is not None or not _valid_base_call(x, timestep, context, kwargs, ndim=4, allowed=("ref_latents_method",)):
         return None
     b = x.shape[0]
-    if arch.has_guidance and (guidance is None or guidance.numel() not in (1, b)):
+    if arch.has_guidance and (not isinstance(guidance, torch.Tensor) or guidance.numel() not in (1, b)):
         return None
     if arch.adm_channels:
         if y is None:
             y = torch.zeros((b, arch.adm_channels), device=x.device, dtype=x.dtype)
-        elif y.ndim != 2 or y.shape[1] < arch.adm_channels or y.shape[0] not in (1, b):
+        elif not isinstance(y, torch.Tensor) or y.ndim != 2 or y.shape[1] < arch.adm_channels or y.shape[0] not in (1, b):
             return None
         elif y.shape[1] > arch.adm_channels:
             y = y[:, : arch.adm_channels]
@@ -463,7 +461,7 @@ def _chroma_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_con
 def _chroma_extract_call(module, arch, x, timestep, context, guidance=None, control=None, transformer_options={}, **kwargs):
     if control is not None or not _valid_base_call(x, timestep, context, kwargs, ndim=4):
         return None
-    if guidance is not None and guidance.numel() not in (1, x.shape[0]):
+    if guidance is not None and (not isinstance(guidance, torch.Tensor) or guidance.numel() not in (1, x.shape[0])):
         return None
     return x, timestep, context, None, {"guidance": guidance if guidance is not None else torch.zeros_like(timestep)}, transformer_options
 
@@ -482,6 +480,8 @@ def _detect_lumina2(module, config):
 def _lumina2_pad_m(arch, module, s: dict = None):
     if module is not None:
         return getattr(module, "pad_tokens_multiple", None)
+    if getattr(arch, "family", None) == "ZImage":
+        return 32
     if s is not None:
         padded = any(
             s["rope_cap"][i][1] != s["encoder_hidden_states"][i][1]
@@ -489,7 +489,7 @@ def _lumina2_pad_m(arch, module, s: dict = None):
             for i in range(3)
         )
         return 32 if padded else None
-    return 32 if getattr(arch, "family", None) == "ZImage" else None
+    return None
 
 
 def _head_dim_lumina2(module) -> int:

@@ -1,6 +1,6 @@
 # Compatibility layer between reForge (ldm_patched + modules_forge.forge_sampler) and Forge Neo
 # (Haoming02/sd-webui-forge-classic `neo` branch: backend.*). Every module in trt_unet talks to the host WebUI
-# through these helpers so both forks share one code path with zero reForge regressions.
+# through these helpers so both forks share one code path.
 import contextlib
 import importlib
 import importlib.util
@@ -494,17 +494,11 @@ def vae_in_fp32(mm_mod) -> bool:
     return bool(getattr(args, "vae_in_fp32", False) or getattr(args, "fp32_vae", False))
 
 
-def pin_shared_memory(mm_mod) -> bool:
-    return bool(getattr(mm_mod, "PIN_SHARED_MEMORY", False)) or getattr(mm_mod, "MAX_PINNED_MEMORY", 0) > 0
-
-
 def merge_weight(patches, weight: torch.Tensor, key: str, original_weights=None) -> torch.Tensor:
-    if is_neo():
-        fn = _import_attr(("backend.patcher.lora", "merge_lora_to_weight"))
-        return fn(patches, weight, key, computation_dtype=torch.float32)
-    fn = _import_attr(("ldm_patched.modules.lora", "calculate_weight"), default=None)
-    if fn is not None:
-        return fn(patches, weight, key, original_weights=original_weights) if original_weights is not None else fn(patches, weight, key)
+    if not is_neo():
+        fn = _import_attr(("ldm_patched.modules.lora", "calculate_weight"), default=None)
+        if fn is not None:
+            return fn(patches, weight, key, original_weights=original_weights) if original_weights is not None else fn(patches, weight, key)
     fn = _import_attr(("backend.patcher.lora", "merge_lora_to_weight"))
     return fn(patches, weight, key, computation_dtype=torch.float32)
 

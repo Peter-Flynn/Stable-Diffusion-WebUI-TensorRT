@@ -76,13 +76,33 @@ _cudart_api = None  # None: unprobed, False: unavailable, (lib, malloc_fn, free_
 def _cudart_candidates():
     import glob
 
-    names = ("cudart64_13.dll", "cudart64_12.dll") if os.name == "nt" else ("libcudart.so", "libcudart.so.13", "libcudart.so.12")
-    yield from names
+    major = (getattr(torch.version, "cuda", None) or "").split(".")[0]
     torch_dir = os.path.dirname(torch.__file__)
-    pat = "cudart64_*.dll" if os.name == "nt" else "libcudart.so*"
-    yield from glob.glob(os.path.join(torch_dir, "lib", pat))
-    yield from glob.glob(os.path.join(torch_dir, "..", "nvidia", "*", "lib", pat))
-    yield from glob.glob(os.path.join(torch_dir, "..", "nvidia", "**", pat), recursive=True)
+    seen = set()
+
+    def _emit(items):
+        for x in items:
+            if x not in seen:
+                seen.add(x)
+                yield x
+
+    if os.name == "nt":
+        majors = [m for m in (major, "13", "12") if m]
+        pat = f"cudart64_{major}.dll" if major else "cudart64_*.dll"
+        yield from _emit(glob.glob(os.path.join(torch_dir, "lib", pat)))
+        yield from _emit(glob.glob(os.path.join(torch_dir, "..", "nvidia", "*", "lib", pat)))
+        yield from _emit(f"cudart64_{m}.dll" for m in majors)
+        yield from _emit(glob.glob(os.path.join(torch_dir, "lib", "cudart64_*.dll")))
+        yield from _emit(glob.glob(os.path.join(torch_dir, "..", "nvidia", "*", "lib", "cudart64_*.dll")))
+    else:
+        yield None
+        pat = f"libcudart.so.{major}*" if major else "libcudart.so*"
+        yield from _emit(glob.glob(os.path.join(torch_dir, "lib", pat)))
+        yield from _emit(glob.glob(os.path.join(torch_dir, "..", "nvidia", "*", "lib", pat)))
+        majors = [m for m in (major, "13", "12") if m]
+        yield from _emit([*(f"libcudart.so.{m}" for m in majors), "libcudart.so"])
+        yield from _emit(glob.glob(os.path.join(torch_dir, "lib", "libcudart.so*")))
+        yield from _emit(glob.glob(os.path.join(torch_dir, "..", "nvidia", "*", "lib", "libcudart.so*")))
 
 
 def _cudart():
@@ -104,7 +124,7 @@ def _cudart():
                 err_fn.restype = ctypes.c_int
                 _cudart_api = (lib, malloc_fn, free_fn, err_fn)
                 return _cudart_api
-            except OSError:
+            except (OSError, AttributeError):
                 continue
         _cudart_api = False
         return None
@@ -220,9 +240,10 @@ def promote_pool(trim_to: int = None, flush: bool = False):
         synced, failed, ok_by_dev = [], [], {}
         for entry in pbatch:
             d = entry[3]
-            if d not in ok_by_dev:
-                ok_by_dev[d] = _sync_device(d)
-            (synced if ok_by_dev[d] else failed).append(entry)
+            d_idx = common.device_index(d)
+            if d_idx not in ok_by_dev:
+                ok_by_dev[d_idx] = _sync_device(d)
+            (synced if ok_by_dev[d_idx] else failed).append(entry)
         evict = rbatch
         with _lock:
             if failed:
@@ -250,15 +271,17 @@ def promote_pool(trim_to: int = None, flush: bool = False):
 @contextlib.contextmanager
 def refit_pool(budget: int = None):
     global _pool_depth, _pool_budget, _pool_promote
+    est = None
+    if budget is None and _pool_depth == 0:
+        try:
+            free_b = common.free(common.device(), trim=False)
+            est = min(POOL_BUDGET, max(POOL_MIN_BUDGET, free_b // 8))
+        except Exception:
+            est = POOL_BUDGET
     with _lock:
         if _pool_depth == 0:
-            if budget is None:
-                try:
-                    free_b, _ = torch.cuda.mem_get_info(common.device())
-                    budget = min(POOL_BUDGET, max(POOL_MIN_BUDGET, free_b // 8))
-                except Exception:
-                    budget = POOL_BUDGET
-            _pool_budget = max(POOL_MIN_BUDGET, int(budget))
+            b = POOL_BUDGET if (budget is None and est is None) else (est if budget is None else budget)
+            _pool_budget = max(POOL_MIN_BUDGET, int(b))
             _pool_promote = _pool_budget // 2
         _pool_depth += 1
     try:
@@ -280,12 +303,8 @@ def _take_ready_locked(size: int, alignment: int, dev_idx: int):
     if not buckets:
         return None
     exact = buckets.get(size)
-    if exact:
-        if exact[-1][0] % alignment == 0:
-            return _pop_ready_bucket_locked(dev_idx, size)
-        for i in range(len(exact) - 1, -1, -1):
-            if exact[i][0] % alignment == 0:
-                return _pop_ready_bucket_locked(dev_idx, size, pos=i)
+    if exact and exact[-1][0] % alignment == 0:
+        return _pop_ready_bucket_locked(dev_idx, size)
     caps = _pool_caps[dev_idx]
     max_cap = max(size * 2, size + 256 * 1024)
     idx = bisect.bisect_left(caps, size)
@@ -294,7 +313,7 @@ def _take_ready_locked(size: int, alignment: int, dev_idx: int):
         if cap > max_cap:
             break
         lst = buckets[cap]
-        if lst[-1][0] % alignment == 0 or cap >= size + alignment - 1:
+        if cap >= size + alignment - 1 or lst[-1][0] % alignment == 0:
             return _pop_ready_bucket_locked(dev_idx, cap, idx)
         for i in range(len(lst) - 1, -1, -1):
             base = lst[i][0]
@@ -352,11 +371,11 @@ def _allocate(size: int, alignment: int) -> int:
             oom = False
             for again in (False, True):
                 try:
-                    base = torch.cuda.caching_allocator_alloc(req, common.device_index(dev))
+                    base = torch.cuda.caching_allocator_alloc(req, dev_idx)
                     if not extra and base % alignment:
                         torch.cuda.caching_allocator_delete(base)
                         base, extra, req = None, alignment - 1, size + alignment - 1
-                        base = torch.cuda.caching_allocator_alloc(req, common.device_index(dev))
+                        base = torch.cuda.caching_allocator_alloc(req, dev_idx)
                     break
                 except torch.cuda.OutOfMemoryError:
                     oom = True
@@ -372,6 +391,7 @@ def _allocate(size: int, alignment: int) -> int:
             if not has_pool:
                 break
             promote_pool(flush=True)
+            common.trim()
     if base is None:
         with _lock:
             _failures += 1
@@ -384,7 +404,8 @@ def _allocate(size: int, alignment: int) -> int:
     return address
 
 
-_synced_free_tls = threading.local()  # per-thread dev_index -> refcount when caller synchronized dev before bulk TRT teardown
+# Per-thread dev_index -> refcount when the caller synchronized dev before bulk TRT teardown.
+_synced_free_tls = threading.local()
 
 
 def _synced_free_map() -> dict:
@@ -395,7 +416,7 @@ def _synced_free_map() -> dict:
 
 
 @contextlib.contextmanager
-def synced_free(dev=None, *, sync: bool = True):
+def synced_free(dev=None):
     dev = common.device() if dev is None else torch.device(dev)
     if dev.type != "cuda":
         yield
@@ -403,7 +424,7 @@ def synced_free(dev=None, *, sync: bool = True):
     key = common.device_index(dev)
     depths = _synced_free_map()
     nested = depths.get(key, 0) > 0
-    if not nested and sync and not _sync_device(dev):
+    if not nested and not _sync_device(dev):
         yield
         return
     depths[key] = depths.get(key, 0) + 1
@@ -543,8 +564,9 @@ def retire():
         _delete_one(base, size, dev, warn=False, raw=raw, raw_dev=dev)
 
 
+# Global stack, not per-thread: TRT allocates on internal threads and loads run sequentially.
 @contextlib.contextmanager
-def owner(name):  # global stack, not per-thread: TRT allocates on internal threads and loads run sequentially
+def owner(name):
     with _lock:
         _owners.append(name)
     try:

@@ -7,9 +7,12 @@ from dataclasses import dataclass, field
 import functools
 import math
 import os
+import re
 import struct
 import sys
+import threading
 import types
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -47,7 +50,7 @@ FMHA_V_SCALE_SUFFIX = ".__trt_fmha_v_scale__"
 _FMHA_SCALE_SUFFIXES = (FMHA_Q_SCALE_SUFFIX, FMHA_K_SCALE_SUFFIX, FMHA_V_SCALE_SUFFIX)
 # Short-context cross-attention and text-encoder self-attention fall out of TRT 11.5 FP8 _gemm_mha_v2 into slower
 # unfused Myelin softmax and are text-conditioning sensitive; keep them in native BF16/FP16.
-_FMHA_SKIP_PATTERNS = (".cross_attn.", ".attn2.", "text_embedder.", "context_refiner.", "text_blocks.")
+_FMHA_SKIP_PATTERNS = (".cross_attn.", ".attn2.", "text_embedder.", "context_refiner.", "txtfusion.")
 TRANSPOSE_SUFFIX = ".__trt_t__"
 FUSED_PREFIX = "__fused__:"
 FUSED_SEP = "||"
@@ -154,8 +157,9 @@ def _onnx_has_type(attr: str) -> bool:
         try:
             from importlib.metadata import PackageNotFoundError, version
 
-            major_minor = tuple(int(p) for p in version("onnx").split(".")[:2])
-            return major_minor >= since
+            nums = re.findall(r"\d+", version("onnx"))
+            if len(nums) >= 2:
+                return (int(nums[0]), int(nums[1])) >= since
         except PackageNotFoundError:
             return True
         except Exception:
@@ -324,23 +328,22 @@ def shared_input_siblings(weight_name: str) -> tuple:
     return (base,)
 
 
+_CKPT_META_LOCK = threading.Lock()
 _ckpt_meta_cache = {}  # (id(dm), arch_id) -> (weakref(dm), n_top_mods, n_backup, sample_checks, ckpt_info, param_count)
 
 
 def _sample_ok(checks: tuple) -> bool:
-    for mref, wid, wtype, wdt in checks:
+    for mref, wref, wtype, wdt, sc_id in checks:
         m = mref()
         if m is None:
             return False
         w = m.__dict__.get("_parameters", {}).get("weight")
-        if id(w) != wid or type(w) is not wtype or getattr(w, "dtype", None) != wdt:
+        if w is None or wref() is not w or type(w) is not wtype or getattr(w, "dtype", None) != wdt or id(getattr(m, "scale_weight", None)) != sc_id:
             return False
     return True
 
 
 def _cached_ckpt_meta(patcher, arch):
-    import weakref
-
     dm = getattr(getattr(patcher, "model", None), "diffusion_model", None) if patcher is not None else None
     if dm is None:
         return CheckpointQuantInfo(), 0
@@ -349,11 +352,11 @@ def _cached_ckpt_meta(patcher, arch):
     key = (id(dm), getattr(arch, "id", None))
     n_top = len(dm.__dict__.get("_modules", ())) if is_nn else -1
     if is_nn:
-        hit = _ckpt_meta_cache.get(key)
-        if hit is not None and hit[0]() is dm and hit[1] == n_top and hit[2] == len(backup) and _sample_ok(hit[3]):
-            return hit[4], hit[5]
-    info, w_mods = _compute_checkpoint_quant_info(dm, backup, arch=arch)
-    pcount = param_count(dm)
+        with _CKPT_META_LOCK:
+            hit = _ckpt_meta_cache.get(key)
+            if hit is not None and hit[0]() is dm and hit[1] == n_top and hit[2] == len(backup) and _sample_ok(hit[3]):
+                return hit[4], hit[5]
+    info, w_mods, pcount = _compute_checkpoint_quant_info(dm, backup, arch=arch)
     if is_nn:
         n = len(w_mods)
         if n <= 16:
@@ -363,18 +366,34 @@ def _cached_ckpt_meta(patcher, arch):
             picked = [w_mods[i] for i in range(0, n, step)][:8]
             if picked[-1] is not w_mods[-1]:
                 picked.append(w_mods[-1])
-        checks = tuple((weakref.ref(m), id(w), type(w), getattr(w, "dtype", None)) for m, w in picked)
-        if len(_ckpt_meta_cache) >= 8:
-            _ckpt_meta_cache.pop(next(iter(_ckpt_meta_cache)))
         with contextlib.suppress(TypeError):
-            _ckpt_meta_cache[key] = (weakref.ref(dm), n_top, len(backup), checks, info, pcount)
+            entry = (
+                weakref.ref(dm),
+                n_top,
+                len(backup),
+                tuple((weakref.ref(m), weakref.ref(w), type(w), getattr(w, "dtype", None), id(getattr(m, "scale_weight", None))) for m, w in picked),
+                info,
+                pcount,
+            )
+            with _CKPT_META_LOCK:
+                for k in [k for k, v in _ckpt_meta_cache.items() if v[0]() is None]:
+                    _ckpt_meta_cache.pop(k, None)
+                if len(_ckpt_meta_cache) >= 8:
+                    _ckpt_meta_cache.pop(next(iter(_ckpt_meta_cache)))
+                _ckpt_meta_cache[key] = entry
     return info, pcount
 
 
 def _compute_checkpoint_quant_info(dm, backup: dict, arch=None) -> tuple:
     preferred, fallback_all, w_mods = [], [], []
     is_nn = isinstance(dm, torch.nn.Module)
+    seen_p, pcount = set(), 0
     for mod_name, mod in dm.named_modules():
+        if is_nn:
+            for p in mod.__dict__.get("_parameters", {}).values():
+                if p is not None and id(p) not in seen_p:
+                    seen_p.add(id(p))
+                    pcount += int(math.prod(staging.logical_shape(p)))
         if isinstance(mod, torch.nn.Embedding):
             continue
         w_param = mod.__dict__.get("_parameters", {}).get("weight") if is_nn else getattr(mod, "weight", None)
@@ -391,9 +410,11 @@ def _compute_checkpoint_quant_info(dm, backup: dict, arch=None) -> tuple:
         fallback_all.append(entry)
         if _eligible_weight(w_name, list(shape), FP8, arch=arch):
             preferred.append(entry)
+    if not is_nn:
+        pcount = param_count(dm)
     entries = preferred or fallback_all
     if not entries:
-        return CheckpointQuantInfo(), w_mods
+        return CheckpointQuantInfo(), w_mods, pcount
     counts, labels = {}, {}
     native_counts = {FP4: [0, 0], MXFP8: [0, 0], INT8: [0, 0]}
     int8_skips = _arch_opt(arch, "int8_skip_substrings")
@@ -426,6 +447,7 @@ def _compute_checkpoint_quant_info(dm, backup: dict, arch=None) -> tuple:
             native_counts={p: tuple(v) for p, v in native_counts.items()},
         ),
         w_mods,
+        pcount,
     )
 
 
@@ -507,18 +529,28 @@ def _fp4_uses_fp8_fallback(name: str, arch=None) -> bool:
 def hadamard(size: int = CONVROT_GROUP) -> torch.Tensor:
     # Exact match to comfy-kitchen's _build_hadamard (normalized Kronecker powers of the symmetric 4x4 regular
     # Hadamard) so ConvRot INT8 checkpoint weights pass straight through at refit.
+    if size < 4:
+        raise ValueError(f"Hadamard size must be a power of 4 >= 4, got {size}")
     h4 = torch.tensor([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=torch.float32)
     h = h4
     while h.shape[0] < size:
         h = torch.kron(h, h4)
+    if h.shape[0] != size:
+        raise ValueError(f"Hadamard size must be a power of 4, got {size}")
     return h / math.sqrt(size)
+
+
+@functools.lru_cache(maxsize=2)
+def _hadamard_on(dev_type: str, dev_index, dtype: torch.dtype) -> torch.Tensor:
+    dev = torch.device(dev_type, dev_index) if dev_index is not None else torch.device(dev_type)
+    return hadamard().to(device=dev, dtype=dtype)
 
 
 def convrot_rotate(w: torch.Tensor) -> torch.Tensor:
     rows, cols = w.shape
     if cols % CONVROT_GROUP != 0:
         raise ValueError(f"Weight width {cols} is not divisible by ConvRot group size {CONVROT_GROUP}")
-    h = hadamard().to(device=w.device, dtype=w.dtype)
+    h = _hadamard_on(w.device.type, w.device.index, w.dtype)
     return (w.reshape(rows, cols // CONVROT_GROUP, CONVROT_GROUP) @ h).reshape(rows, cols)
 
 
@@ -610,11 +642,30 @@ def _upgrade_opset17_nodes(graph):
                 node.attribute.append(helper.make_attribute("num_outputs", len(node.output)))
 
 
+def ensure_opset(model, min_opset: int, min_ir: int, extra_domains=()):
+    from onnx import helper
+
+    model.ir_version = max(model.ir_version, min_ir)
+    upgraded_from_17 = False
+    for imp in model.opset_import:
+        if imp.domain in ("", "ai.onnx") and imp.version < min_opset:
+            upgraded_from_17 = upgraded_from_17 or imp.version < 18
+            imp.version = min_opset
+    existing = {imp.domain for imp in model.opset_import}
+    for domain, ver in extra_domains:
+        if domain not in existing:
+            model.opset_import.append(helper.make_opsetid(domain, ver))
+    if upgraded_from_17:
+        _upgrade_opset17_nodes(model.graph)
+
+
 def _is_2d_transpose(node) -> bool:
     if node.op_type != "Transpose":
         return False
-    perm = next((list(a.ints) for a in node.attribute if a.name == "perm"), None)
-    return perm is None or perm == [1, 0]
+    from . import graph as graph_mod
+
+    perm = graph_mod._attr(node, "perm")
+    return perm is None or list(perm) == [1, 0]
 
 
 _ONNX_VERSIONS = {FP4: (23, 11), INT4: (21, 10), MXFP8: (20, 10)}
@@ -727,16 +778,7 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
         return {}
 
     min_opset, min_ir = _ONNX_VERSIONS.get(precision, (19, 9))
-    model.ir_version = max(model.ir_version, min_ir)
-    upgraded_from_17 = False
-    for imp in model.opset_import:
-        if imp.domain in ("", "ai.onnx") and imp.version < min_opset:
-            upgraded_from_17 = upgraded_from_17 or imp.version < 18
-            imp.version = min_opset
-    if precision in (FP4, MXFP8) and not any(imp.domain == "trt" for imp in model.opset_import):
-        model.opset_import.append(helper.make_opsetid("trt", 1))
-    if upgraded_from_17:
-        _upgrade_opset17_nodes(graph)
+    ensure_opset(model, min_opset, min_ir, (("trt", 1),) if precision in (FP4, MXFP8) else ())
 
     kept_nodes = []
     for node in graph.node:
@@ -747,7 +789,7 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
                 node.input[i] = renames[inp_name]
         kept_nodes.append(node)
 
-    # Insert explicit activation Q/DQ before MatMul/Gemm nodes consuming quantized weights for Tensor Core selection.
+    # Insert explicit activation Q/DQ before MatMul/Gemm/Conv nodes consuming quantized weights for Tensor Core selection.
     if precision in (MXFP8, FP8, INT8, FP4):
         for node in kept_nodes:
             if node.op_type in ("Cast", "Transpose") and node.input and node.input[0] in dq_weight_origin:
@@ -876,29 +918,20 @@ _FMHA_PASSTHROUGH_OPS = frozenset({
 
 
 def _scalar_init(name: str, val: float, dtype: torch.dtype):
-    import onnx
     from onnx import helper
 
     if dtype in (torch.bfloat16, torch.float16):
-        raw = struct.pack("<H", torch.tensor(val, dtype=dtype).view(torch.uint16).item())
+        raw = struct.pack("<h", torch.tensor(val, dtype=dtype).view(torch.int16).item())
     else:
         raw = struct.pack("<f", float(val))
     return helper.make_tensor(name, _onnx_dtype_for(dtype), [], raw, raw=True)
 
 
-def _node_attr(node, name: str, default=None):
-    from onnx import helper
-
-    for a in node.attribute:
-        if a.name == name:
-            return helper.get_attribute_value(a)
-    return default
-
-
 def _inject_fp8_fmha(graph, kept_nodes: list, act_dtype: torch.dtype, dq_weight_origin: dict, added_shapes: dict, add_input) -> list:
-    """Rewrites unmasked self/joint attention MatMul(Q,K^T)*sc->Softmax->MatMul(P,V) with refittable FP8 QDQ on Q,K,P,V."""
     import onnx
     from onnx import helper
+
+    from . import graph as graph_mod
 
     act_elem = _onnx_dtype_for(act_dtype)
     prod = {}
@@ -953,7 +986,7 @@ def _inject_fp8_fmha(graph, kept_nodes: list, act_dtype: torch.dtype, dq_weight_
     zp_name, sp_name = "__trt_fmha_zp", "__trt_fmha_sp"
     n_patched = 0
     for sm_i, sm in enumerate(kept_nodes):
-        if sm.op_type != "Softmax" or _node_attr(sm, "axis", -1) not in (-1, 3):
+        if sm.op_type != "Softmax" or graph_mod._attr(sm, "axis", -1) not in (-1, 3):
             continue
         p_name = sm.output[0]
         p_users = users.get(p_name, ())
@@ -989,7 +1022,7 @@ def _inject_fp8_fmha(graph, kept_nodes: list, act_dtype: torch.dtype, dq_weight_
         tr_i, tr = kt_p
         if tr.op_type != "Transpose" or len(users[kt_name]) != 1:
             continue
-        perm = _node_attr(tr, "perm")
+        perm = graph_mod._attr(tr, "perm")
         if perm is None or list(perm) not in ([0, 1, 3, 2], [0, 2, 3, 1]):
             continue
         k_name = tr.input[0]
@@ -1166,14 +1199,8 @@ def quantize_for_refit(
     transposed: bool = False,
     in_place: bool = False,
 ) -> tuple:
-    if weight_fp32.ndim == 4 and kind == FP8 and not transposed:
-        w = weight_fp32 if weight_fp32.dtype == torch.float32 else weight_fp32.float()
-        owned = (in_place and w.is_contiguous()) or not common.same_storage(w, weight_fp32)
-        scale = (_amax(w.reshape(w.shape[0], -1), 1) / 448.0).clamp_min(staging.min_scale_for(scale_dtype)).to(scale_dtype).contiguous()
-        sc = scale.float().view(-1, 1, 1, 1)
-        q_f = w.div_(sc) if owned else (w / sc)
-        return q_f.clamp_(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous(), scale
-    if weight_fp32.ndim != 2:
+    is_conv = weight_fp32.ndim == 4 and kind == FP8 and not transposed
+    if not is_conv and weight_fp32.ndim != 2:
         raise ValueError(f"Expected 2D weight for {kind} quantization, got shape {tuple(weight_fp32.shape)}")
     w = weight_fp32 if weight_fp32.dtype == torch.float32 else weight_fp32.float()
     if transposed:
@@ -1200,8 +1227,10 @@ def quantize_for_refit(
                 raise ValueError("Transposed INT8 ConvRot quantization is not supported")
             w = convrot_rotate(w)
             owned = True
-        scale = (_amax(w, reduce_dim) / qmax).clamp_min(min_scale).to(scale_dtype).contiguous()
-        q_f = div(w, scale.float().unsqueeze(reduce_dim))
+        amax = _amax(w.reshape(w.shape[0], -1), 1) if is_conv else _amax(w, reduce_dim)
+        scale = (amax / qmax).clamp_min(min_scale).to(scale_dtype).contiguous()
+        sc = scale.float().view(-1, 1, 1, 1) if is_conv else scale.float().unsqueeze(reduce_dim)
+        q_f = div(w, sc)
         if kind == INT8:
             q_f.round_()
         return q_f.clamp_(-qmax, qmax).to(out_dt).contiguous(), scale
@@ -1516,7 +1545,7 @@ def _capture_attn_amax(pending: list):
         else:
             b, _, c = q.shape
             dh = c // heads
-            qh, kh, vh = (t.view(b, -1, heads, dh).transpose(1, 2) for t in (q, k, v))
+            qh, kh, vh = (t.reshape(b, -1, heads, dh).transpose(1, 2) for t in (q, k, v))
         if mask is None:
             _rec(qh, kh, vh)
         else:

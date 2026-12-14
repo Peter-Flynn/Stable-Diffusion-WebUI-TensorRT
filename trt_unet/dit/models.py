@@ -37,23 +37,16 @@ class _OnnxRMS23(torch.autograd.Function):
 
 class _OnnxRoPE23(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, cos, sin, interleaved: int):
+    def forward(ctx, x, cos, sin):
         c, s = cos.unsqueeze(1).float(), sin.unsqueeze(1).float()
         xf = x.float()
-        if interleaved:
-            b, h, l, d = xf.shape
-            pairs = xf.reshape(b, h, l, d // 2, 2)
-            x0, x1 = pairs[..., 0], pairs[..., 1]
-            out = torch.stack([x0 * c - x1 * s, x1 * c + x0 * s], dim=-1).reshape(b, h, l, d)
-        else:
-            half = xf.shape[-1] // 2
-            x1, x2 = xf[..., :half], xf[..., half:]
-            out = torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
-        return _to_dtype(out, x.dtype)
+        half = xf.shape[-1] // 2
+        x1, x2 = xf[..., :half], xf[..., half:]
+        return _to_dtype(torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1), x.dtype)
 
     @staticmethod
-    def symbolic(g, x, cos, sin, interleaved: int):
-        out = g.op("trt_ext::RotaryEmbedding", x, cos, sin, interleaved_i=int(interleaved))
+    def symbolic(g, x, cos, sin):
+        out = g.op("trt_ext::RotaryEmbedding", x, cos, sin, interleaved_i=0)
         out.setType(x.type())
         return out
 
@@ -299,21 +292,7 @@ def _qk_attn(q, k, v, b, n_heads, head_dim, q_norm, k_norm, compute_dtype, rope_
     # Transposing before RMSNorm on unrotated projections (cross-attn) lets Myelin fuse Transpose+RMSNorm into one
     # warp-reduction pass on both BF16 and FP8; on BF16, opset-23 RMSNormalization+RotaryEmbedding+Attention fuses
     # self-attention too (avoided on FP8 where Split->Transpose breaks FP8 QKV and opset-23 Attention crashes Myelin).
-    use_op23 = _OPSET23_DIT and compute_dtype == torch.bfloat16 and kv_out is None and torch.onnx.is_in_onnx_export()
-    if rope_cs is None and ref_kv is None and kv_out is None:
-        qt = q.reshape(b, -1, n_heads, head_dim).transpose(1, 2)
-        kt = k.reshape(b, -1, n_heads, head_dim).transpose(1, 2)
-        vt = v.reshape(b, -1, n_heads, head_dim).transpose(1, 2)
-        if use_op23:
-            qw, kw = _norm_weight(q_norm), _norm_weight(k_norm)
-            if qw is not None and kw is not None:
-                qt = _OnnxRMS23.apply(qt, qw.to(compute_dtype), _norm_eps(q_norm, 1e-6))
-                kt = _OnnxRMS23.apply(kt, kw.to(compute_dtype), _norm_eps(k_norm, 1e-6))
-                return _attn_bhsd(qt, kt, vt, attn_fn)
-        qt = _rms_norm(qt, q_norm, 1e-6, out_dtype=compute_dtype)
-        kt = _rms_norm(kt, k_norm, 1e-6, out_dtype=compute_dtype)
-        return _attn_bhsd(qt, kt, vt, attn_fn)
-    if use_op23:
+    if _OPSET23_DIT and compute_dtype == torch.bfloat16 and kv_out is None and torch.onnx.is_in_onnx_export():
         qw, kw = _norm_weight(q_norm), _norm_weight(k_norm)
         if qw is not None and kw is not None:
             qt = _OnnxRMS23.apply(q.reshape(b, -1, n_heads, head_dim).transpose(1, 2), qw.to(compute_dtype), _norm_eps(q_norm, 1e-6))
@@ -323,8 +302,8 @@ def _qk_attn(q, k, v, b, n_heads, head_dim, q_norm, k_norm, compute_dtype, rope_
                 # TRT 11.5 RotaryEmbedding requires cosCache/sinCache batch dim to match X's dynamic batch B.
                 c_b = cos.squeeze(2).to(compute_dtype).expand(b, -1, -1)
                 s_b = sin.squeeze(2).to(compute_dtype).expand(b, -1, -1)
-                qt = _OnnxRoPE23.apply(qt, c_b, s_b, 0)
-                kt = _OnnxRoPE23.apply(kt, c_b, s_b, 0)
+                qt = _OnnxRoPE23.apply(qt, c_b, s_b)
+                kt = _OnnxRoPE23.apply(kt, c_b, s_b)
             vt = v.reshape(b, -1, n_heads, head_dim).transpose(1, 2)
             if ref_kv is not None:
                 rk, rv = ref_kv
@@ -333,6 +312,11 @@ def _qk_attn(q, k, v, b, n_heads, head_dim, q_norm, k_norm, compute_dtype, rope_
                 kt = torch.cat((kt, rk), dim=2)
                 vt = torch.cat((vt, rv), dim=2)
             return _attn_bhsd(qt, kt, vt, attn_fn)
+    if rope_cs is None and ref_kv is None and kv_out is None:
+        qt = _rms_norm(q.reshape(b, -1, n_heads, head_dim).transpose(1, 2), q_norm, 1e-6, out_dtype=compute_dtype)
+        kt = _rms_norm(k.reshape(b, -1, n_heads, head_dim).transpose(1, 2), k_norm, 1e-6, out_dtype=compute_dtype)
+        vt = v.reshape(b, -1, n_heads, head_dim).transpose(1, 2)
+        return _attn_bhsd(qt, kt, vt, attn_fn)
     q, k = _qk_norm_rope(
         q.reshape(b, -1, n_heads, head_dim),
         k.reshape(b, -1, n_heads, head_dim),
@@ -1115,7 +1099,7 @@ def _cached_tensors(cache, tag: str, tensors, extra_key, fn):
         return fn()
     from .. import common
 
-    sig = tuple((tuple(t.shape), tuple(t.stride()), t.dtype, t.data_ptr(), common.tensor_version(t)) for t in tensors)
+    sig = tuple((tuple(t.shape), tuple(t.stride()), t.dtype, t.device, t.data_ptr(), common.tensor_version(t)) for t in tensors)
     key = (tag, sig, extra_key)
     hit = cache.get(key)
     if hit is not None:
@@ -1224,7 +1208,7 @@ def _pack_cached_refs(cache: dict, tag: str, refs, extra_key: tuple, encode_ref,
     def _build():
         b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
         parts = [encode_ref(r, b_ref) for r in refs]
-        joined = (parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)).contiguous()
+        joined = parts[0].contiguous() if len(parts) == 1 else torch.cat(parts, dim=1)
         return (joined, extra_meta(refs)) if extra_meta is not None else joined
 
     return _cached_tensors(cache, tag, refs, extra_key, _build)
@@ -1240,10 +1224,10 @@ def anima_pack_and_rope(module, x: torch.Tensor, refs, device, cache: dict = Non
 
     ref_tok, ref_t = _pack_cached_refs(
         cache, "anima_refs", refs, (ps, str(x.dtype), str(x.device)),
-        lambda ref, b_ref: _anima_patchify_5d(_pad_to_patch(match_batch(ref.to(device=x.device, dtype=x.dtype), b_ref), ps, mode="circular"), ps),
+        lambda ref, b_ref: match_batch(_anima_patchify_5d(_pad_to_patch(ref.to(device=x.device, dtype=x.dtype), ps, mode="circular"), ps), b_ref),
         extra_meta=lambda rs: sum(int(r.shape[2]) for r in rs),
     )
-    return torch.cat((img_tok, match_batch(ref_tok, b)), dim=1).contiguous(), anima_rope(module, h_lat, w_lat, device, cache, n_frames=t0 + ref_t)
+    return torch.cat((img_tok, match_batch(ref_tok, b)), dim=1), anima_rope(module, h_lat, w_lat, device, cache, n_frames=t0 + ref_t)
 
 
 def anima_unpack(out: torch.Tensor, h_lat: int, w_lat: int, ps: int, out_c: int) -> torch.Tensor:

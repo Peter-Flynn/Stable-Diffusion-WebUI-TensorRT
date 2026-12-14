@@ -119,7 +119,7 @@ def _optimized_attention(q, k, v, heads, mask=None, attn_precision=None, skip_re
     else:
         b, _, dim_head = q.shape
         dim_head //= heads
-        q, k, v = (t.view(b, -1, heads, dim_head).transpose(1, 2) for t in (q, k, v))
+        q, k, v = (t.reshape(b, -1, heads, dim_head).transpose(1, 2) for t in (q, k, v))
     if mask is not None:
         mask = mask.unsqueeze(0) if mask.ndim == 2 else mask
         mask = mask.unsqueeze(1) if mask.ndim == 3 else mask
@@ -304,12 +304,7 @@ def _weightless_graph(
         kept_ops = [imp for imp in model.opset_import if imp.domain != "trt_ext"]
         del model.opset_import[:]
         model.opset_import.extend(kept_ops)
-        model.ir_version = max(model.ir_version, 11)
-        for imp in model.opset_import:
-            if imp.domain in ("", "ai.onnx") and imp.version < 23:
-                if imp.version < 18:
-                    quant._upgrade_opset17_nodes(graph)
-                imp.version = 23
+        quant.ensure_opset(model, 23, 11)
 
     if quantize_precision and quant.is_quantized_precision(quantize_precision):
         quant.quantize_onnx_graph(model, quantize_precision, act_dtype or torch.bfloat16, shapes=shapes, arch=arch)
@@ -895,11 +890,13 @@ class _BuilderWorker:
             pass
         _reap_tree(proc, kill=not graceful, timeout=15.0 if graceful else 5.0)
 
-    def run(self, job: dict, progress=None) -> dict:
+    def run(self, job: dict, progress=None, *, allow_restart: bool = True) -> dict:
         if CANCEL.is_set():
             return {"ok": False, "error": "cancelled"}
         if self.proc is None or _exited(self.proc):
             self._kill()
+            if not allow_restart:
+                return {"ok": False, "error": "the builder exited unexpectedly"}
             self._start()
         proc = self.proc
 
@@ -1025,6 +1022,7 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
     def _run_shard(idx: int) -> dict:
         shard = shards[idx]
         sub_base = {k: v for k, v in batch_job.items() if k not in ("jobs", "parallel")}
+        sub_base["quiet_progress"] = True
         if idx > 0:
             sub_base["save_timing_cache"] = False
         sub_job = {**sub_base, "jobs": shard}
@@ -1036,7 +1034,7 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
                 shard_done[idx] = max(0.0, min(1.0, frac)) * len(shard)
                 step(sum(shard_done) / n_total, text)
 
-        return workers[idx].run(sub_job, _shard_step if step is not None else None)
+        return workers[idx].run(sub_job, _shard_step if step is not None else None, allow_restart=False)
 
     shard_results = []
     try:

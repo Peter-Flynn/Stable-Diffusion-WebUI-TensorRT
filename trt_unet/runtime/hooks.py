@@ -202,10 +202,14 @@ def _dispatch_forward(module, x, transformer_options, run_args, orig_call, check
 
 def _wrap_forward(original):
     def forward(self, x, timesteps=None, context=None, y=None, control=None, transformer_options={}, **kwargs):
-        def _check(p, opts):
-            if control is not None and not p._ctrl_slots:
-                p.fall_back("TensorRT engines can't apply ControlNet")
-            return guards.check_transformer_options(p, opts, "UNet")
+        p = _pass
+        if p is None or p.fallback is not None or self is not p.module:
+            return original(self, x, timesteps, context, y, control, transformer_options, **kwargs)
+
+        def _check(p_, opts):
+            if control is not None and not p_._ctrl_slots:
+                p_.fall_back("TensorRT engines can't apply ControlNet")
+            return guards.check_transformer_options(p_, opts, "UNet")
 
         def _orig():
             # Host UNet forward pops from control["input"/"middle"/"output"] lists in-place; copy lists so OOM retries see intact control tensors.
@@ -301,13 +305,17 @@ def _wrap_denoiser(original):
         if p is not None and p.fallback is None:
             p._eval_id += 1
         current_state = None
-        if setting() in (AUTOMATIC, SPEED_HACKS):
+        mode = setting()
+        if mode in (AUTOMATIC, SPEED_HACKS):
             try:
                 from modules import shared
 
                 state = shared.state
-                raw_scale = kwargs.get("cond_scale") if "cond_scale" in kwargs else (args[2] if len(args) >= 3 else None)
-                cond_scale = bcv._read_effective_cfg(self, cond_scale=raw_scale, multi_max=True)
+                if mode == SPEED_HACKS:
+                    raw_scale = kwargs.get("cond_scale") if "cond_scale" in kwargs else (args[2] if len(args) >= 3 else None)
+                    cond_scale = bcv._read_effective_cfg(self, cond_scale=raw_scale, multi_max=True)
+                else:
+                    cond_scale = None
                 current_state = (int(self.step), self.total_steps, state.sampling_steps, state.sampling_step, x, sigma, cond_scale)
                 if p is not None and p.fallback is None and state.sampling_steps:
                     step_now = int(state.sampling_step)
@@ -633,6 +641,19 @@ def _hook(owner, name, wrap, *, rebind: bool = False):
     _installed.add(key)
 
 
+_missing_mods = set()
+
+
+def _import_optional(mod_name: str):
+    if mod_name in _missing_mods and mod_name not in sys.modules:
+        return None
+    try:
+        return importlib.import_module(mod_name)
+    except Exception:
+        _missing_mods.add(mod_name)
+        return None
+
+
 def _hook_failed(message: str):
     if message not in _hook_failures:
         _hook_failures.add(message)
@@ -687,23 +708,16 @@ def install_hooks():
             logger.debug(f"Couldn't check reForge's cast_bias_weight for --async-offload workaround: {e}")
         # Hook comfy.samplers on modern reForge; only probe legacy ldm_patched.modules.samplers when comfy is absent.
         for mod_name in ("comfy.samplers", "ldm_patched.modules.samplers"):
-            try:
-                cmod = importlib.import_module(mod_name)
-            except Exception:
-                continue
-            if callable(getattr(cmod, "calc_cond_batch", None)):
+            cmod = _import_optional(mod_name)
+            if cmod is not None and callable(getattr(cmod, "calc_cond_batch", None)):
                 _hook(cmod, "calc_cond_batch", _wrap_reforge_calc_cond_batch, rebind=True)
                 break
     k_mods = ["k_diffusion.sampling", "k_diff.k_diffusion.sampling"]
-    try:
-        importlib.import_module("comfy.k_diffusion.sampling")
-        k_mods.append("comfy.k_diffusion.sampling")
-    except Exception:
-        k_mods.append("ldm_patched.k_diffusion.sampling")
+    comfy_k = _import_optional("comfy.k_diffusion.sampling")
+    k_mods.append("comfy.k_diffusion.sampling" if comfy_k is not None else "ldm_patched.k_diffusion.sampling")
     for mod_name in k_mods:
-        try:
-            kmod = importlib.import_module(mod_name)
-        except Exception:
+        kmod = comfy_k if mod_name == "comfy.k_diffusion.sampling" else _import_optional(mod_name)
+        if kmod is None:
             continue
         for fn_name in bcv.SUPPORTED_SAMPLERS:
             if callable(getattr(kmod, fn_name, None)):
@@ -748,7 +762,8 @@ def install_hooks():
         _hook_failed(f"Couldn't hook the WebUI's prompt schedules, so Speed Hacks see prompt edits a call late: {e}")
 
 
-def new_batch():  # each batch starts on the engine that fits it best, not the one the last batch ended on
+# Each batch starts on the engine that fits it best rather than the one the last batch ended on.
+def new_batch():
     trt_model.clear_last_used()
     diagnostics.reset_batch()
 

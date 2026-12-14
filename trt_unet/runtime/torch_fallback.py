@@ -22,7 +22,8 @@ class _CallTorch(Exception):
     pass
 
 
-def unexpected(error):  # the error, for its traceback, unless a RuntimeError: those messages are complete on their own
+# Returns the error for its traceback unless it is a RuntimeError (whose message is complete on its own).
+def unexpected(error):
     return None if isinstance(error, RuntimeError) else error
 
 
@@ -405,6 +406,7 @@ class TorchFallbackMixin:
             return
         self._torch_partial = False
         is_dyn = callable(getattr(self.patcher, "is_dynamic", None)) and self.patcher.is_dynamic()
+        base_lowvram = snap[3][1] if snap is not None else 0
         base_loaded = snap[3][2] if snap is not None else 0
         cur_uuid = getattr(self.patcher.model, "current_weight_patches_uuid", None)
         ext_unloaded = (
@@ -413,7 +415,12 @@ class TorchFallbackMixin:
             and self.patcher.loaded_size() <= base_loaded
             and not trt_model.loaded_entries(self.patcher)
         )
-        if not force and not is_dyn and (ext_unloaded or (not fast_loaded and self.patcher.loaded_size() <= base_loaded)):
+        no_extra = (
+            not fast_loaded
+            and self.patcher.loaded_size() <= base_loaded
+            and getattr(self.patcher.model, "lowvram_patch_counter", 0) <= base_lowvram
+        )
+        if not force and not is_dyn and (ext_unloaded or no_extra):
             self.weights.refresh(keep_act_scales=self._lora_transitioned)
             return
         restored = False
@@ -502,16 +509,16 @@ class TorchFallbackMixin:
             try:
                 had = common.make_room(missing + act_room, dev, keep)
                 budget = min(max(0, had - act_room), missing) if partial_ok else missing
-                if budget > 0:
-                    self._snapshot_torch_cpu()
-                    full = budget >= missing
-                    loading = True
-                    with torch.inference_mode():
-                        if full:
-                            self._fast_load_torch_unet(dev)
-                        # +1 MiB triggers reForge's full_load branch (strict >), avoiding lowvram tail-module loops.
-                        loaded = self.patcher.partially_load(dev, extra_memory=missing + (1 << 20) if full else budget)
-                    self._torch_partial = (loaded is None or loaded > 0) or self._torch_fast_loaded
+                self._snapshot_torch_cpu()
+                full = budget >= missing
+                loading = True
+                with torch.inference_mode():
+                    if full:
+                        self._fast_load_torch_unet(dev)
+                    # +1 MiB triggers reForge's full_load branch (strict >), avoiding lowvram tail-module loops.
+                    # Even budget == 0 must run partially_load so LowVramPatch hooks stream CPU weights safely.
+                    self.patcher.partially_load(dev, extra_memory=missing + (1 << 20) if full else budget)
+                self._torch_partial = True
             except BaseException as e:
                 if loading:
                     self._rollback_torch_load()
@@ -552,7 +559,7 @@ class TorchFallbackMixin:
         self._feeds.clear()
         self._hold(self.patcher, *self._cnet_models)
         for m in list(trt_model._models.values()):
-            if m.loaded or m.opened:
+            if m.opened:
                 trt_model.unload(m, keep=m.loaded)
         self.model = None
         self._synced.clear()
