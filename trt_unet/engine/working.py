@@ -20,7 +20,7 @@ FALLBACK = 260  # bytes/pixel if measuring fails: the highest measured (SD 1.5),
 PROBE = 64
 
 # Bump when measure() or measure_dit() count differently so older cached figures are re-measured.
-VERSION = 1
+VERSION = 2
 
 _figures = {}
 _saved = None
@@ -75,6 +75,13 @@ def _attention(q, k, v, heads, *args, **kwargs):  # stand-in: just the output's 
     return torch.empty(q.shape, dtype=q.dtype, device=q.device)
 
 
+def _fused_act(x: torch.Tensor, *args, **kwargs):
+    out_dtype = kwargs.get("out_dtype")
+    if out_dtype is None:
+        out_dtype = next((a for a in args if isinstance(a, torch.dtype)), x.dtype)
+    return torch.empty(x.shape, dtype=out_dtype, device=x.device)
+
+
 def measure(config: dict, in_channels: int, context_dim: int, adm_channels: int, dtype=torch.float16) -> float:
     from .. import compat
 
@@ -94,7 +101,7 @@ def measure(config: dict, in_channels: int, context_dim: int, adm_channels: int,
 
 def measure_dit(arch, config: dict, dtype=torch.bfloat16) -> float:
     from .. import compat
-    from ..dit import specs as dit_specs
+    from ..dit import models as dit_models, specs as dit_specs
 
     spec = dit_specs.spec_for(arch.kind)
     if spec is None:
@@ -103,8 +110,17 @@ def measure_dit(arch, config: dict, dtype=torch.bfloat16) -> float:
     side = 512 // arch.downscale
     _, inputs, _ = spec.trace_inputs(arch, model, dtype, "meta", side=side)
     alive = _Alive()
-    with torch.no_grad(), alive:
-        spec.trace_forward(model, *inputs, attn_fn=_attention)
+    # Myelin fuses FP32-upcast FFN activations (_situ_fp32, _swiglu) into single kernels without intermediate buffers;
+    # standing them in as output-only ops prevents >4x false VRAM overestimates on wide-FFN DiTs (MOSS: 4.1 -> ~1.4 GiB).
+    swaps = (("_situ_fp32", dit_models._situ_fp32), ("_swiglu", dit_models._swiglu))
+    for name, orig in swaps:
+        setattr(dit_models, name, lambda x, *a, _o=orig, **kw: _fused_act(x, *a, **kw) if x.device.type == "meta" else _o(x, *a, **kw))
+    try:
+        with torch.no_grad(), alive:
+            spec.trace_forward(model, *inputs, attn_fn=_attention)
+    finally:
+        for name, orig in swaps:
+            setattr(dit_models, name, orig)
     return alive.most / (512 * 512)
 
 
@@ -135,7 +151,7 @@ def _disk_key(arch, dt=None):
 
         is_dit = bool(getattr(arch, "is_dit", False))
         if dt is None:
-            dt = quant.compute_dtype(_default_prec(arch))
+            dt = quant.compute_dtype(_default_prec(arch), arch=arch)
         host = "neo" if compat.is_neo() else "reforge"
         if is_dit:
             spec = dit_specs.spec_for(arch.kind)
@@ -199,7 +215,7 @@ def per_pixel(arch, patcher, precision: str = None) -> float:
 
     is_dit = bool(getattr(arch, "is_dit", False))
     prec = precision or _default_prec(arch)
-    dt = quant.compute_dtype(prec)
+    dt = quant.compute_dtype(prec, arch=arch)
     key = (arch.id, str(dt))
     with _lock:
         if key not in _figures:

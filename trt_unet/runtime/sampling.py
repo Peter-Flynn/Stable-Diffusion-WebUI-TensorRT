@@ -358,6 +358,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self.slots = store.slots(records)
         self.model = None
         self.weights = EffectiveWeights(patcher)
+        self._weights_fresh = True
         self._sched_lora_handles = compat.scheduled_lora_handles(patcher)
         self._sched_lora_strengths = tuple(float(e[0]) for e in self._sched_lora_handles) if self._sched_lora_handles else ()
         self._lora_synced = set()
@@ -438,25 +439,18 @@ class Pass(torch_fallback.TorchFallbackMixin):
         return dit_specs.edit_dims(self._dit_spec, h, w, r)
 
     def _select(self, b: int, h: int, w: int, context: int, edit_kw: dict = None):
-        cur_key = self.model.record.key if (self.model is not None and self.model.loaded) else None
         ekw = edit_kw if edit_kw is not None else self._edit_dims(h, w)
         ekey = tuple(sorted(ekw.items())) if ekw else ()
-        ckey = (b, h, w, context, cur_key, ekey)
+        prefer = self.preferred()
+        ckey = (b, h, w, context, frozenset(prefer), ekey)
         hit = self._select_cache.get(ckey)
         if hit is not None:
             return hit
-        allow = self.arch.allow_context_repeat
-        choice = profiles.select(self.shapes, b, h, w, context, prefer=self.preferred(), allow_context_repeat=allow, **ekw)
-        if choice is None or cur_key is None or self.slots[choice[0]][0].key == cur_key:
-            if choice is not None and cur_key is not None and len(self._select_cache) < 32:
-                self._select_cache[ckey] = choice
-            return choice
-        # Prefer another engine already resident in VRAM over loading an unloaded one from RAM or disk.
-        loaded = {i for i, (r, _) in enumerate(self.slots) if (m := trt_model._models.get(r.key)) is not None and m.loaded}
-        if loaded:
-            alt = profiles.select(self.shapes, b, h, w, context, prefer=loaded, allow_context_repeat=allow, **ekw)
-            if alt is not None and alt[0] in loaded:
-                return alt
+        choice = profiles.select(
+            self.shapes, b, h, w, context, prefer=prefer, allow_context_repeat=self.arch.allow_context_repeat, **ekw
+        )
+        if choice is not None and prefer and len(self._select_cache) < 32:
+            self._select_cache[ckey] = choice
         return choice
 
     def _joint_record(self, shapes: list):
@@ -515,10 +509,10 @@ class Pass(torch_fallback.TorchFallbackMixin):
         avail = common.obtainable(target.load_device, keep=[target, *self._cnet_models], engines=False, at_least=need - other_engines - act_bytes) + other_engines + act_bytes
         return avail < need
 
-    def _activate(self, record, x, *, padded: int = None, call_shape: tuple = None, fit: bool = True):
+    def _activate(self, record, x, *, padded: int = None, call_shape: tuple = None, fit: bool = True, discard=None):
         if fit:
             fits(trt_model.model_for(record), self, x, unet_batch=padded)
-        model = self.use(record, call_shape)
+        model = self.use(record, call_shape, discard=discard)
         if fit:
             make_room_for_activations(model, self.patcher, x, unet_batch=padded, p=self)
         return model
@@ -534,8 +528,10 @@ class Pass(torch_fallback.TorchFallbackMixin):
 
     def _sync_model(self, model: TrtModel, *, run_sync: bool = True):
         had_shallow = model.shallow_loaded
+        fresh = self._weights_fresh
+        self._weights_fresh = False
         if run_sync:
-            model.sync(keep_act_scales=self._lora_transitioned)
+            model.sync(keep_act_scales=self._lora_transitioned, refresh_params=not fresh)
         if had_shallow and not model.shallow_loaded:
             self._no_shallow.add(model.record.key)
         uuid = getattr(self.patcher, "patches_uuid", None)
@@ -543,9 +539,26 @@ class Pass(torch_fallback.TorchFallbackMixin):
             self._synced[model.record.key] = (uuid, model.shallow_loaded)
         self._lora_synced.add(model.record.key)
 
-    def use(self, record, call_shape=None):
+    def use(self, record, call_shape=None, *, discard=None):
         model = trt_model.model_for(record)
         want_shallow = self._wants_shallow(model)
+        uuid = getattr(self.patcher, "patches_uuid", None)
+        if (
+            model.loaded
+            and model.weights is self.weights
+            and not (want_shallow and not model.shallow_loaded)
+            and uuid is not None
+            and self._synced.get(record.key) == (uuid, model.shallow_loaded)
+            and model.applied.get("unet")
+            and (not self._sched_lora_handles or record.key in self._lora_synced)
+            and model.engine is not None
+            and model.engine.arena.memory is not None
+        ):
+            self.model = model
+            trt_model.mark_used(self.arch_id, record.key)
+            if self.dit_speed is not None:
+                self.dit_speed.set_has_shallow(model.shallow_loaded)
+            return model
         freshly_synced = False
         if model is not self.model or not model.loaded:
             was_loaded = model.loaded
@@ -569,7 +582,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     need = cur_need()
                     if need <= 0 or common.obtainable(model.load_device, keep=[model, self.patcher, *self._cnet_models], engines=False, at_least=need) >= need:
                         break
-                    trt_model.unload(others.pop(0))
+                    victim = others.pop(0)
+                    trt_model.unload(victim, keep=victim is not discard)
             need = cur_need()
             if was_loaded and need_room and need > 0 and common.free(model.load_device, at_least=need) < need:
                 common.make_room(need, model.load_device, trt_model.loaded_entries(model, self.patcher, *self._cnet_models, engines=True))
@@ -588,9 +602,9 @@ class Pass(torch_fallback.TorchFallbackMixin):
             if was_loaded and not trt_model.is_most_recent(record.key):
                 refits.used(record.key)
             self.model = model
-            self._hold(model, self.patcher, *self._cnet_models)
+            held = [m for m in dict.fromkeys(trt_model._models.get(r.key) for r, _ in self.slots) if m is not None and m.loaded]
+            self._hold(*(held or (model,)), self.patcher, *self._cnet_models)
         trt_model.mark_used(self.arch_id, record.key)
-        uuid = getattr(self.patcher, "patches_uuid", None)
         if freshly_synced:
             self._sync_model(model, run_sync=False)
         elif (
@@ -616,14 +630,13 @@ class Pass(torch_fallback.TorchFallbackMixin):
         return model
 
     def preferred(self) -> set:
-        if self.model is not None and self.model.loaded:
-            key = self.model.record.key
-            return {i for i, (r, _) in enumerate(self.slots) if r.key == key}
+        loaded = {r.key for r, _ in self.slots if (m := trt_model._models.get(r.key)) is not None and m.loaded}
+        if loaded:
+            return {i for i, (r, _) in enumerate(self.slots) if r.key in loaded}
         key = trt_model.last_used(self.arch_id)
         if key is None:
             return set()
-        keys = {key} | {r.key for r, _ in self.slots if (m := trt_model._models.get(r.key)) is not None and m.loaded}
-        return {i for i, (r, _) in enumerate(self.slots) if r.key in keys}
+        return {i for i, (r, _) in enumerate(self.slots) if r.key == key}
 
     def _hold(self, *models):
         self._keep = trt_model.hold_entry(self._keep, *models)
@@ -908,7 +921,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 if stay is not None:
                     record = prev_model.record
                     profile, padded, repeats = stay
-                elif b * h * w <= self._anchor[4] or record.key in self._evicts_anchor:
+                elif (b * h * w <= self._anchor[4] and not self._covers_anchor(record)) or record.key in self._evicts_anchor:
                     self._call_torch(f"{w * ds}x{h * ds} would evict it", cur_shape)
                 else:
                     upgraded = True
@@ -922,14 +935,19 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 }
                 try:
                     if need_load and prev_model is not None and prev_model.loaded:
-                        prev_model.engine.release_activations()
+                        load_need = common.padded(trt_model.load_bytes(target, want_shallow, self.weights))
+                        if load_need > 0 and common.free(target.load_device, at_least=load_need) < load_need:
+                            prev_model.engine.release_activations()
                     if need_load:
                         self._unload_torch_weights()
                     elif self._torch_partial:
                         need_t = max(0, self._need_for(target, want_shallow, (padded, h, w)) - trt_model.arena_bytes(target))
                         if common.obtainable(target.load_device, keep=[target, self.patcher, *self._cnet_models], engines=False, at_least=need_t) < need_t:
                             self._drop_coexist_torch()
-                    self._activate(record, x, padded=padded, call_shape=(padded, h, w), fit=prev_model is None)
+                    self._activate(
+                        record, x, padded=padded, call_shape=(padded, h, w),
+                        fit=prev_model is None, discard=prev_model if upgraded else None,
+                    )
                     did_sync = True
                 except Exception as e:
                     trt_model.drop_unloaded(record)

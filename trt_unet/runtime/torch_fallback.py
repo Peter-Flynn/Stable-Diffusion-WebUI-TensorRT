@@ -31,7 +31,8 @@ def unload_torch_unet(patcher):
     mm = common.mm()
     unloaded = False
     for lm in trt_model.loaded_entries(patcher):
-        if lm.model_loaded_memory() > 0:
+        ram_loaded = callable(getattr(lm.model, "loaded_ram_size", None)) and lm.model.loaded_ram_size() > 0
+        if lm.model_loaded_memory() > 0 or ram_loaded:
             lm.model_unload()
             mm.current_loaded_models.remove(lm)
             unloaded = True
@@ -67,7 +68,12 @@ class TorchFallbackMixin:
         # RAM-constrained hosts so we never hold extra RAM pressure when free RAM is tight.
         # Under NO_VRAM with LoRAs, reForge/Neo attaches tiny LowVramPatch hooks (a few KB in loaded_size) while leaving
         # every weight parameter on CPU; verify parameters directly instead of requiring loaded_size() == 0.
-        if self._torch_snap is not None or self.patcher.loaded_size() > (16 << 20) or getattr(self.patcher, "backup", None):
+        if (
+            self._torch_snap is not None
+            or self.patcher.loaded_size() > (16 << 20)
+            or getattr(self.patcher, "backup", None)
+            or (callable(getattr(self.patcher, "is_dynamic", None)) and self.patcher.is_dynamic())
+        ):
             return
         if (
             getattr(self.patcher, "weight_inplace_update", False)
@@ -81,7 +87,8 @@ class TorchFallbackMixin:
         if not isinstance(model, torch.nn.Module):
             return
         uuid = getattr(self.patcher, "patches_uuid", None)
-        if getattr(model, "current_weight_patches_uuid", None) != uuid:
+        cur_uuid = getattr(model, "current_weight_patches_uuid", None)
+        if cur_uuid not in (None, uuid):
             return
         try:
             if refits.memory()[0] < self.patcher.model_size() + (2 << 30):
@@ -116,6 +123,7 @@ class TorchFallbackMixin:
             uuid,
             self.patcher.__dict__.get("current_device", _MISSING),
             model.__dict__.get("model_offload_buffer_memory", _MISSING),
+            cur_uuid,
         )
         self._torch_snap = (params, bufs, attrs, state)
 
@@ -141,7 +149,8 @@ class TorchFallbackMixin:
                     else:
                         mod.__dict__[k] = v
             m = self.patcher.model
-            m.model_lowvram, m.lowvram_patch_counter, m.model_loaded_weight_memory, m_dev, m.current_weight_patches_uuid, p_dev, offload_buf = state
+            m.model_lowvram, m.lowvram_patch_counter, m.model_loaded_weight_memory, m_dev, _, p_dev, offload_buf, cur_uuid = state
+            m.current_weight_patches_uuid = cur_uuid
             if m_dev is _MISSING:
                 m.__dict__.pop("device", None)
             else:
@@ -159,7 +168,7 @@ class TorchFallbackMixin:
         # Streams CPU UNet parameters into <=64 MiB GPU slabs (ordered by ModelPatcher._load_list() so partially_unload
         # releases them incrementally) via double-buffered pinned DMA and merges standard LoRAs in-place on GPU, so
         # reForge/Neo's partially_load() only performs bookkeeping instead of 1,680 pageable copies.
-        if self._torch_snap is None or dev.type != "cuda" or compat.pin_shared_memory(common.mm()):
+        if self._torch_snap is None or dev.type != "cuda":
             return
         entries = compat.load_list_entries(self.patcher)
         if entries is None:
@@ -395,20 +404,21 @@ class TorchFallbackMixin:
         if not force and not self._torch_partial and not fast_loaded:
             return
         self._torch_partial = False
+        is_dyn = callable(getattr(self.patcher, "is_dynamic", None)) and self.patcher.is_dynamic()
         base_loaded = snap[3][2] if snap is not None else 0
         cur_uuid = getattr(self.patcher.model, "current_weight_patches_uuid", None)
         ext_unloaded = (
             snap is not None
-            and cur_uuid != snap[3][4]
+            and cur_uuid not in (None, snap[3][4])
             and self.patcher.loaded_size() <= base_loaded
             and not trt_model.loaded_entries(self.patcher)
         )
-        if not force and (ext_unloaded or (not fast_loaded and self.patcher.loaded_size() <= base_loaded)):
+        if not force and not is_dyn and (ext_unloaded or (not fast_loaded and self.patcher.loaded_size() <= base_loaded)):
             self.weights.refresh(keep_act_scales=self._lora_transitioned)
             return
         restored = False
         if snap is not None and (force or fast_loaded or bool(trt_model.loaded_entries(self.patcher))):
-            if getattr(self.patcher, "patches_uuid", None) == snap[3][4] and (force or cur_uuid == snap[3][4]):
+            if getattr(self.patcher, "patches_uuid", None) == snap[3][4] and (force or cur_uuid in (None, snap[3][4])):
                 try:
                     dev = common.device()
                     if dev.type == "cuda":
@@ -423,6 +433,8 @@ class TorchFallbackMixin:
             try:
                 with torch.inference_mode():
                     self.patcher.partially_unload(self.patcher.offload_device, sys.maxsize)
+                    if is_dyn and callable(getattr(self.patcher, "partially_unload_ram", None)):
+                        self.patcher.partially_unload_ram(sys.maxsize)
             except Exception as e:
                 logger.debug(f"Couldn't offload temporary PyTorch UNet weights: {e}")
         self.weights.refresh(keep_act_scales=self._lora_transitioned)
@@ -499,7 +511,7 @@ class TorchFallbackMixin:
                             self._fast_load_torch_unet(dev)
                         # +1 MiB triggers reForge's full_load branch (strict >), avoiding lowvram tail-module loops.
                         loaded = self.patcher.partially_load(dev, extra_memory=missing + (1 << 20) if full else budget)
-                    self._torch_partial = loaded > 0 or self._torch_fast_loaded
+                    self._torch_partial = (loaded is None or loaded > 0) or self._torch_fast_loaded
             except BaseException as e:
                 if loading:
                     self._rollback_torch_load()

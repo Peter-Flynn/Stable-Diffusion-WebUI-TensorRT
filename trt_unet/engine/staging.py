@@ -254,7 +254,8 @@ def acquire_pins(pin_nb: int) -> list:
             return slabs
         if _PIN_POOL:
             _PIN_POOL.clear()
-    return [torch.empty(pin_nb, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+    with torch.inference_mode(False):
+        return [torch.empty(pin_nb, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
 
 
 def release_pins(slabs):
@@ -475,7 +476,7 @@ def _fp8_scale_compatible(scale, shape) -> bool:
         return False
     if scale.numel() == 1:
         return True
-    return len(shape) == 2 and tuple(scale.shape) in ((int(shape[0]),), (int(shape[0]), 1))
+    return len(shape) in (2, 4) and tuple(scale.shape) in ((int(shape[0]),), (int(shape[0]),) + (1,) * (len(shape) - 1))
 
 
 def _fp8_incompat_format(scale) -> tuple:
@@ -484,20 +485,20 @@ def _fp8_incompat_format(scale) -> tuple:
     return "other:fp8_scale", "FP8"
 
 
-def _dequant_fp8_tensor(qdata: torch.Tensor, scale) -> torch.Tensor:
-    out = qdata.to(torch.float32, copy=True, memory_format=torch.contiguous_format)
+def _dequant_fp8_tensor(qdata: torch.Tensor, scale, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
     if scale is None:
-        return out
+        return qdata.to(out_dtype, copy=True, memory_format=torch.contiguous_format)
+    out = qdata.to(torch.float32, copy=True, memory_format=torch.contiguous_format)
     if not isinstance(scale, torch.Tensor):
         raise ValueError(f"Unsupported FP8 scale type {type(scale).__name__}")
     s = scale.to(device=qdata.device, dtype=torch.float32)
     if s.ndim == 0 or s.numel() == 1:
-        return out.mul_(s.reshape(()))
-    if s.ndim == 1 and qdata.ndim >= 2 and s.shape[0] == qdata.shape[0]:
-        return out.mul_(s.reshape((-1,) + (1,) * (qdata.ndim - 1)))
-    if s.ndim == qdata.ndim and all(a == b or b == 1 for a, b in zip(qdata.shape, s.shape)):
-        return out.mul_(s)
-    if (
+        out.mul_(s.reshape(()))
+    elif s.ndim == 1 and qdata.ndim >= 2 and s.shape[0] == qdata.shape[0]:
+        out.mul_(s.reshape((-1,) + (1,) * (qdata.ndim - 1)))
+    elif s.ndim == qdata.ndim and all(a == b or b == 1 for a, b in zip(qdata.shape, s.shape)):
+        out.mul_(s)
+    elif (
         s.ndim == 2
         and qdata.ndim == 2
         and s.shape[0] > 0
@@ -507,11 +508,12 @@ def _dequant_fp8_tensor(qdata: torch.Tensor, scale) -> torch.Tensor:
     ):
         bh, bw = qdata.shape[0] // s.shape[0], qdata.shape[1] // s.shape[1]
         out.reshape(s.shape[0], bh, s.shape[1], bw).mul_(s[:, None, :, None])
-        return out
-    raise ValueError(f"Unsupported FP8 scale shape {tuple(s.shape)} for weight {tuple(qdata.shape)}")
+    else:
+        raise ValueError(f"Unsupported FP8 scale shape {tuple(s.shape)} for weight {tuple(qdata.shape)}")
+    return out if out_dtype == torch.float32 else out.to(out_dtype)
 
 
-def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tensor:
+def dequantize_weight(t, converter=None, module=None, device=None, out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
     gguf_cls = getattr(t, "gguf_cls", None)
     if gguf_cls is not None:
         from backend.operations_gguf import dequantize_tensor
@@ -522,7 +524,7 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
             if callable(getattr(t, "copy_with_data", None)):
                 t = t.copy_with_data(t.data.clone())
             gguf_cls.bake(t)
-        return dequantize_tensor(t).float().contiguous()
+        return dequantize_tensor(t).to(out_dtype).contiguous()
     if _is_unknown_gguf(t):
         qname = getattr(getattr(t, "tensor_type", None), "name", "unknown")
         raise RuntimeError(f"Unsupported GGUF quantization format {qname}")
@@ -552,7 +554,7 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
                     v = getattr(s2, attr, None)
                     if isinstance(v, torch.Tensor) and v.device != dev:
                         setattr(s2, attr, v.to(dev))
-        return bnb_f.dequantize_4bit(raw, qs).float().contiguous()
+        return bnb_f.dequantize_4bit(raw, qs).to(out_dtype).contiguous()
     if _is_bnb_int8(t):
         scb = getattr(t, "SCB", None)
         if not isinstance(scb, torch.Tensor) and module is not None:
@@ -564,7 +566,7 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
         s = scb.to(device=dev, dtype=torch.float32)
         if s.ndim == 1 and raw.ndim >= 2 and s.shape[0] == raw.shape[0]:
             s = s.reshape((-1,) + (1,) * (raw.ndim - 1))
-        return (raw.to(torch.float32) * (s / 127.0)).contiguous()
+        return (raw.to(torch.float32) * (s / 127.0)).to(out_dtype).contiguous()
     if is_quantized_weight(t):
         qp = qtensor_parts(t)
         if qp is not None:
@@ -587,11 +589,11 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
                     attempts = (True, False) if scale_matches_orig else (False, True)
                     for i, slice_first in enumerate(attempts):
                         try:
-                            return _dequant_fp8_tensor(q[slices], scale) if slice_first else _dequant_fp8_tensor(q, scale)[slices].contiguous()
+                            return _dequant_fp8_tensor(q[slices], scale, out_dtype) if slice_first else _dequant_fp8_tensor(q, scale, out_dtype)[slices].contiguous()
                         except ValueError:
                             if i:
                                 raise
-                return _dequant_fp8_tensor(q, scale)
+                return _dequant_fp8_tensor(q, scale, out_dtype)
             qdev = torch.device(device) if device is not None else qdata.device
             moved_q = qdata.device != qdev
             if moved_q:
@@ -606,16 +608,18 @@ def dequantize_weight(t, converter=None, module=None, device=None) -> torch.Tens
                 updates = [(k, v.to(qdev)) for k, v in (p_tensors or ()) if v.device != qdev]
                 t = _with_params(type(t), layout, params, updates, qdata)
         out = converter(t, inplace=False) if converter is not None else t.dequantize()
-        return out.to(torch.float32, copy=(out is t), memory_format=torch.contiguous_format)
+        return out.to(out_dtype, copy=(out is t), memory_format=torch.contiguous_format)
     raw = t.data if isinstance(t, torch.nn.Parameter) else t
     if device is not None and isinstance(raw, torch.Tensor) and raw.device != torch.device(device):
         raw = raw.to(device)
     if is_plain_fp8_tensor(raw) and module is not None:
         sw = getattr(module, "scale_weight", None)
         if isinstance(sw, torch.Tensor):
-            return _dequant_fp8_tensor(raw, sw)
-    weight = raw.to(torch.float32, copy=True, memory_format=torch.contiguous_format)
-    return converter(weight, inplace=True) if converter is not None else weight
+            return _dequant_fp8_tensor(raw, sw, out_dtype)
+    if converter is not None:
+        weight = converter(raw.to(torch.float32, copy=True, memory_format=torch.contiguous_format), inplace=True)
+        return weight if weight.dtype == out_dtype else weight.to(out_dtype)
+    return raw.to(out_dtype, copy=True, memory_format=torch.contiguous_format)
 
 
 def _layout_name(layout) -> str:
@@ -709,9 +713,10 @@ def _passthrough_per_channel(qdata: torch.Tensor, scale, kind: str, scale_dtype:
         return qdata.clone(memory_format=torch.contiguous_format), torch.ones((rows,), device=dev, dtype=scale_dtype)
     if not isinstance(scale, torch.Tensor):
         return None
+    bc_shape = (rows,) + (1,) * (qdata.ndim - 1)
     if scale.numel() == 1:
         shape_ok = 1
-    elif tuple(scale.shape) in ((rows,), (rows, 1)):
+    elif tuple(scale.shape) in ((rows,), bc_shape):
         shape_ok = rows
     else:
         return None
@@ -734,13 +739,13 @@ def _passthrough_per_channel(qdata: torch.Tensor, scale, kind: str, scale_dtype:
         return qdata.clone(memory_format=torch.contiguous_format), s_f.clamp_min(min_scale_for(scale_dtype)).to(scale_dtype).contiguous()
     safe_s, bad, neg = sanitize_float_scale(s_f, scale_dtype)
     if kind == "fp8":
-        q_u8 = torch.bitwise_xor(qdata.contiguous().view(torch.uint8), neg.to(torch.uint8).unsqueeze(1) << 7)
-        q_u8 = torch.where(bad.unsqueeze(1), q_u8.new_zeros(()), q_u8)
+        q_u8 = torch.bitwise_xor(qdata.contiguous().view(torch.uint8), neg.to(torch.uint8).reshape(bc_shape) << 7)
+        q_u8 = torch.where(bad.reshape(bc_shape), q_u8.new_zeros(()), q_u8)
         return q_u8.view(_FP8_E4M3).contiguous(), safe_s
     if kind == "int8":
         q_i8 = qdata.contiguous()
         q_neg = torch.where(q_i8 == -128, q_i8.new_full((), 127), -q_i8)
-        q_out = torch.where(bad.unsqueeze(1), q_i8.new_zeros(()), torch.where(neg.unsqueeze(1), q_neg, q_i8)).contiguous()
+        q_out = torch.where(bad.reshape(bc_shape), q_i8.new_zeros(()), torch.where(neg.reshape(bc_shape), q_neg, q_i8)).contiguous()
         return q_out, safe_s
     return None
 
@@ -802,7 +807,7 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
         return None
 
     raw = gpu_base.data if isinstance(gpu_base, torch.nn.Parameter) else gpu_base
-    if kind == quant.FP8 and isinstance(raw, torch.Tensor) and raw.dtype == _FP8_E4M3 and raw.ndim == 2:
+    if kind == quant.FP8 and isinstance(raw, torch.Tensor) and raw.dtype == _FP8_E4M3 and raw.ndim in (2, 4):
         if _is_custom_fp8(module):
             return None
         return _passthrough_per_channel(raw, getattr(module, "scale_weight", None) if module is not None else None, quant.FP8, scale_dtype)

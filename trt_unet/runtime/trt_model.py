@@ -134,7 +134,7 @@ def hold_entry(prev, *models):
 
 def wrap_free_memory(original):
     # Engines are costliest to bring back, so they go last, LRU-first, and only when evicting them meets memory_required.
-    def free_memory(memory_required, device, keep_loaded=[]):
+    def free_memory(memory_required, device, keep_loaded=[], *args, **kwargs):
         if _no_free:
             return []
         keep = list(keep_loaded or ())
@@ -144,16 +144,23 @@ def wrap_free_memory(original):
         mm = common.mm()
         engines = []
         if not getattr(mm, "DISABLE_SMART_MEMORY", False):
-            engines = [lm for lm in mm.current_loaded_models if getattr(lm.model, "evicted_last", False) and common.same_device(lm.device, device) and lm not in keep]
+            engines = [
+                lm for lm in mm.current_loaded_models
+                if getattr(lm.model, "evicted_last", False)
+                and (device is None or common.same_device(lm.device, device))
+                and lm not in keep
+            ]
         evicting = common.is_evicting()
         if not engines:
-            return original(memory_required, device, keep)
-        unloaded = original(memory_required, device, keep + engines)
+            return original(memory_required, device, keep, *args, **kwargs)
+        unloaded = original(memory_required, device, keep + engines, *args, **kwargs)
+        if device is None:
+            return unloaded
         short = memory_required - mm.get_free_memory(device)
         if short > 0 and (evicting or short <= sum(lm.model_loaded_memory() for lm in engines)):
             ordered = sorted(engines, key=lambda lm: _use_order.get(getattr(getattr(lm.model, "record", None), "key", None), 0))
             for i in range(1, len(ordered) + 1):
-                unloaded += original(memory_required, device, keep + ordered[i:])
+                unloaded += original(memory_required, device, keep + ordered[i:], *args, **kwargs)
                 if i < len(ordered) and mm.get_free_memory(device) >= memory_required:
                     break
         return unloaded
@@ -208,6 +215,7 @@ class TrtModel(common.ManagedModel):
         self.shallow_failed = False
         self.weights = None
         self.applied = {}
+        self._applied_fast = {}
         self._sync_seq = 0
         self._plan_bytes = {}
         self._call_bytes_cache = {}
@@ -247,7 +255,7 @@ class TrtModel(common.ManagedModel):
         return gpu.held(self.owner) if self.loaded else self.full(bool(self.hacks and self.want_shallow))
 
     def model_dtype(self):
-        return quant.compute_dtype(self.record.precision)
+        return quant.compute_dtype(self.record.precision, arch=self.record.arch)
 
     def _drop_shallow(self, *, account: bool = False, grew: int = 0, mark_failed: bool = True):
         engine = self.shallow
@@ -272,6 +280,8 @@ class TrtModel(common.ManagedModel):
             if grew:
                 gpu.unloaded(self.owner, grew)
         self.applied.pop("shallow", None)
+        if hasattr(self, "_applied_fast"):
+            self._applied_fast.pop("shallow", None)
         self.want_shallow = False
         if mark_failed:
             self.shallow_failed = True
@@ -306,6 +316,7 @@ class TrtModel(common.ManagedModel):
                     with gpu.loading(self.owner):
                         engine = self._engines()
                         self.applied = {}
+                        self._applied_fast = {}
                         plan_seconds = self._load("unet", engine, kept)
                         refit, more, kept = self._load_engines(kept, retry_oom=not attempt)
                     plan_seconds += more
@@ -367,6 +378,8 @@ class TrtModel(common.ManagedModel):
     def _load(self, role: str, engine, kept) -> float:
         blob = kept.blobs.get(role) if kept is not None else None
         self.applied.pop(role, None)
+        if hasattr(self, "_applied_fast"):
+            self._applied_fast.pop(role, None)
         if blob is not None:
             with blob.open() as serialized:
                 if serialized is None:
@@ -498,7 +511,7 @@ class TrtModel(common.ManagedModel):
                 if self.shallow is not None:
                     self.shallow.unload()
                 self.engine.unload()
-                self.applied, self.shallow_failed, self.want_shallow, self.weights = {}, False, False, None
+                self.applied, self._applied_fast, self.shallow_failed, self.want_shallow, self.weights = {}, {}, False, False, None
                 self._call_bytes_cache.clear()
                 left = gpu.ledger(self.owner)
                 if left:
@@ -507,22 +520,33 @@ class TrtModel(common.ManagedModel):
                 logger.info(f"Unloaded the {self.name}.")
         return self.model
 
-    def sync(self, quiet=False, retry_shallow_oom: bool = False, drop_shallow: bool = True, keep_act_scales: bool = False):
+    def sync(self, quiet=False, retry_shallow_oom: bool = False, drop_shallow: bool = True, keep_act_scales: bool = False, refresh_params: bool = True):
         from ..engine import runner as engine_mod
 
         weights = self.weights
-        weights.refresh(keep_act_scales=keep_act_scales)
+        weights.refresh(keep_act_scales=keep_act_scales, refresh_params=refresh_params)
+        fast_sig = (weights.base_version, weights.all_patches_signature(), weights._act_scale_signature())
+        applied_fast = getattr(self, "_applied_fast", None)
+        if applied_fast is None:
+            applied_fast = self._applied_fast = {}
         total = None
-        sig_fn = weights.signature_fn()
+        sig_fn = None
         for role, engine in (("unet", self.engine), ("shallow", self.shallow)):
             if engine is None or not engine.loaded:
                 continue
-            wanted = {name: sig_fn(name) for name in engine.weight_names if weights.has(name)}
             applied = self.applied.get(role, {})
+            if applied and applied_fast.get(role) == fast_sig:
+                continue
+            if sig_fn is None:
+                sig_fn = weights.signature_fn()
+            wanted = {name: sig_fn(name) for name in engine.weight_names if weights.has(name)}
             changed = [name for name in wanted if applied.get(name) != wanted[name]]
             if not changed:
+                if applied:
+                    applied_fast[role] = fast_sig
                 continue
             self.applied[role] = {}
+            applied_fast.pop(role, None)
             refits.drop(self.record.key, role)  # the copy kept in RAM holds the old weights
             torch.cuda.current_stream(self.load_device).synchronize()  # no inference in flight while the weights change
             can_retry = not gpu.counting(self.owner)
@@ -557,6 +581,7 @@ class TrtModel(common.ManagedModel):
             if dropped:
                 continue
             self.applied[role] = wanted
+            self._applied_fast[role] = fast_sig
             refit = {
                 "seconds": seconds,
                 "count": len(changed),

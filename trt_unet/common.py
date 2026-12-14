@@ -300,6 +300,9 @@ class ManagedModel:
     def is_clone(self, other):
         return other is self
 
+    def is_dynamic(self):
+        return False
+
     def partially_unload(self, device, memory_to_free=0):
         return 0
 

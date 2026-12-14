@@ -1,11 +1,73 @@
 # Traceable ONNX forward wrappers, exact pure-PyTorch FP32 norm/RoPE/activation ops, and cached runtime RoPE helpers
 # for Forge Neo DiT architectures (Anima, MOSS-Image, Flux.1, Flux.2, Chroma, Lumina2/Z-Image, Qwen-Image, Qwen2.1, Krea 2, PixelDiT).
+import contextlib
 import math
 
 import torch
 import torch.nn.functional as F
 
 _FP32_EPS = float(torch.finfo(torch.float32).eps)
+_OPSET23_DIT = False
+
+
+@contextlib.contextmanager
+def opset23_context(enabled: bool):
+    global _OPSET23_DIT
+    prev = _OPSET23_DIT
+    _OPSET23_DIT = bool(enabled)
+    try:
+        yield
+    finally:
+        _OPSET23_DIT = prev
+
+
+class _OnnxRMS23(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, eps: float):
+        y = x.float()
+        y = y * torch.rsqrt((y * y).mean(dim=-1, keepdim=True) + eps)
+        return _to_dtype(y * w.float(), x.dtype)
+
+    @staticmethod
+    def symbolic(g, x, w, eps: float):
+        out = g.op("trt_ext::RMSNormalization", x, w, axis_i=-1, epsilon_f=float(eps))
+        out.setType(x.type())
+        return out
+
+
+class _OnnxRoPE23(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, cos, sin, interleaved: int):
+        c, s = cos.unsqueeze(1).float(), sin.unsqueeze(1).float()
+        xf = x.float()
+        if interleaved:
+            b, h, l, d = xf.shape
+            pairs = xf.reshape(b, h, l, d // 2, 2)
+            x0, x1 = pairs[..., 0], pairs[..., 1]
+            out = torch.stack([x0 * c - x1 * s, x1 * c + x0 * s], dim=-1).reshape(b, h, l, d)
+        else:
+            half = xf.shape[-1] // 2
+            x1, x2 = xf[..., :half], xf[..., half:]
+            out = torch.cat([x1 * c - x2 * s, x2 * c + x1 * s], dim=-1)
+        return _to_dtype(out, x.dtype)
+
+    @staticmethod
+    def symbolic(g, x, cos, sin, interleaved: int):
+        out = g.op("trt_ext::RotaryEmbedding", x, cos, sin, interleaved_i=int(interleaved))
+        out.setType(x.type())
+        return out
+
+
+class _OnnxAtt23(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, scale: float):
+        return F.scaled_dot_product_attention(q, k, v, scale=scale)
+
+    @staticmethod
+    def symbolic(g, q, k, v, scale: float):
+        out = g.op("trt_ext::Attention", q, k, v, scale_f=float(scale))
+        out.setType(q.type())
+        return out
 
 
 def _clamp_fp16(y: torch.Tensor) -> torch.Tensor:
@@ -213,6 +275,8 @@ def _attn_bhsd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attn_fn=None, 
     # q, k, v: (B, H, L, D) -> returns (B, L, H * D).
     b, h, _, d = q.shape
     if attn_fn is not None:
+        if _OPSET23_DIT and mask is None and v.dtype == torch.bfloat16 and torch.onnx.is_in_onnx_export():
+            return _OnnxAtt23.apply(q, k, v, 1.0 / math.sqrt(d)).transpose(1, 2).reshape(b, -1, h * d)
         if v.dtype == torch.float16:
             # TensorRT 11's FP16 FlashAttention (_gemm_mha_v2) overflows its unnormalized FP16 P@V accumulator on long
             # DiT sequences (L>=4096) when |v| is large, and algebraically hoists static V scales past MHA.
@@ -232,6 +296,43 @@ def _sinusoidal_emb(t_scaled: torch.Tensor, half_dim: int, max_period: float = 1
 
 
 def _qk_attn(q, k, v, b, n_heads, head_dim, q_norm, k_norm, compute_dtype, rope_cs=None, attn_fn=None, ref_kv=None, *, kv_out=None) -> torch.Tensor:
+    # Transposing before RMSNorm on unrotated projections (cross-attn) lets Myelin fuse Transpose+RMSNorm into one
+    # warp-reduction pass on both BF16 and FP8; on BF16, opset-23 RMSNormalization+RotaryEmbedding+Attention fuses
+    # self-attention too (avoided on FP8 where Split->Transpose breaks FP8 QKV and opset-23 Attention crashes Myelin).
+    use_op23 = _OPSET23_DIT and compute_dtype == torch.bfloat16 and kv_out is None and torch.onnx.is_in_onnx_export()
+    if rope_cs is None and ref_kv is None and kv_out is None:
+        qt = q.reshape(b, -1, n_heads, head_dim).transpose(1, 2)
+        kt = k.reshape(b, -1, n_heads, head_dim).transpose(1, 2)
+        vt = v.reshape(b, -1, n_heads, head_dim).transpose(1, 2)
+        if use_op23:
+            qw, kw = _norm_weight(q_norm), _norm_weight(k_norm)
+            if qw is not None and kw is not None:
+                qt = _OnnxRMS23.apply(qt, qw.to(compute_dtype), _norm_eps(q_norm, 1e-6))
+                kt = _OnnxRMS23.apply(kt, kw.to(compute_dtype), _norm_eps(k_norm, 1e-6))
+                return _attn_bhsd(qt, kt, vt, attn_fn)
+        qt = _rms_norm(qt, q_norm, 1e-6, out_dtype=compute_dtype)
+        kt = _rms_norm(kt, k_norm, 1e-6, out_dtype=compute_dtype)
+        return _attn_bhsd(qt, kt, vt, attn_fn)
+    if use_op23:
+        qw, kw = _norm_weight(q_norm), _norm_weight(k_norm)
+        if qw is not None and kw is not None:
+            qt = _OnnxRMS23.apply(q.reshape(b, -1, n_heads, head_dim).transpose(1, 2), qw.to(compute_dtype), _norm_eps(q_norm, 1e-6))
+            kt = _OnnxRMS23.apply(k.reshape(b, -1, n_heads, head_dim).transpose(1, 2), kw.to(compute_dtype), _norm_eps(k_norm, 1e-6))
+            if rope_cs is not None:
+                cos, sin = _rope_pair(rope_cs)
+                # TRT 11.5 RotaryEmbedding requires cosCache/sinCache batch dim to match X's dynamic batch B.
+                c_b = cos.squeeze(2).to(compute_dtype).expand(b, -1, -1)
+                s_b = sin.squeeze(2).to(compute_dtype).expand(b, -1, -1)
+                qt = _OnnxRoPE23.apply(qt, c_b, s_b, 0)
+                kt = _OnnxRoPE23.apply(kt, c_b, s_b, 0)
+            vt = v.reshape(b, -1, n_heads, head_dim).transpose(1, 2)
+            if ref_kv is not None:
+                rk, rv = ref_kv
+                rk = rk.reshape(rk.shape[0], -1, n_heads, head_dim).expand(b, -1, n_heads, head_dim).transpose(1, 2)
+                rv = rv.reshape(rv.shape[0], -1, n_heads, head_dim).expand(b, -1, n_heads, head_dim).transpose(1, 2)
+                kt = torch.cat((kt, rk), dim=2)
+                vt = torch.cat((vt, rv), dim=2)
+            return _attn_bhsd(qt, kt, vt, attn_fn)
     q, k = _qk_norm_rope(
         q.reshape(b, -1, n_heads, head_dim),
         k.reshape(b, -1, n_heads, head_dim),

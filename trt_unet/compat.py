@@ -202,6 +202,20 @@ def _build_meta(cls, cfg: dict, device, dtype, *, shared: bool = False):
     return model.eval()
 
 
+@contextlib.contextmanager
+def _without_aimdo():
+    # Modern reForge's comfy.ops skips Parameter creation (weight=None) when aimdo_enabled is True.
+    cmm = sys.modules.get("comfy.memory_management")
+    if cmm is None or not getattr(cmm, "aimdo_enabled", False):
+        yield
+        return
+    cmm.aimdo_enabled = False
+    try:
+        yield
+    finally:
+        cmm.aimdo_enabled = True
+
+
 def fresh_unet(config: dict, device, dtype=torch.float16, *, shared: bool = False):
     if is_neo():
         from backend.nn.unet import IntegratedUNet2DConditionModel
@@ -210,13 +224,14 @@ def fresh_unet(config: dict, device, dtype=torch.float16, *, shared: bool = Fals
     import ldm_patched.modules.ops as ops
     from ldm_patched.ldm.modules.diffusionmodules.openaimodel import UNetModel
 
-    if shared and torch.device(device).type != "meta":
-        try:
-            m = UNetModel(**config, dtype=dtype, device="meta", operations=ops.disable_weight_init)
-            return materialize_shared(m, device)
-        except Exception:
-            pass
-    return UNetModel(**config, dtype=dtype, device=device, operations=ops.disable_weight_init).eval()
+    with _without_aimdo():
+        if shared and torch.device(device).type != "meta":
+            try:
+                m = UNetModel(**config, dtype=dtype, device="meta", operations=ops.disable_weight_init)
+                return materialize_shared(m, device)
+            except Exception:
+                pass
+        return UNetModel(**config, dtype=dtype, device=device, operations=ops.disable_weight_init).eval()
 
 
 _FRESH_DIT_SKIP = frozenset({"image_model", "allow_fp16", "nunchaku"})
@@ -257,6 +272,19 @@ def forward_block(module, h, emb, context, options, output_shape=None):
     return fn(module, h, emb, context, options, output_shape) if fn is not None else module(h, emb, context, options, output_shape)
 
 
+def _unwrap_attention(fn):
+    def wrapped(q, k, v, *args, **kwargs):
+        if hasattr(q, "take"):
+            q = q.take()
+        if hasattr(k, "take"):
+            k = k.take()
+        if hasattr(v, "take"):
+            v = v.take()
+        return fn(q, k, v, *args, **kwargs)
+
+    return wrapped
+
+
 @contextlib.contextmanager
 def patch_attention(fn):
     if is_neo():
@@ -273,7 +301,8 @@ def patch_attention(fn):
     else:
         import ldm_patched.ldm.modules.attention as attention
 
-        swaps = [(attention, name, fn) for name in ("optimized_attention", "optimized_attention_masked")]
+        wrapped = _unwrap_attention(fn)
+        swaps = [(attention, name, wrapped) for name in ("optimized_attention", "optimized_attention_masked")]
     originals = [(owner, name, getattr(owner, name)) for owner, name, _ in swaps]
     for owner, name, replacement in swaps:
         setattr(owner, name, replacement)
@@ -320,18 +349,44 @@ def fresh_vae(cfg: dict, device, dtype, encoding: bool = False, *, shared: bool 
                 m.padding_mode = cfg["padding"][name]
         return module
 
-    if shared and torch.device(device).type != "meta":
-        try:
-            with torch.device("meta"):
-                module = _construct()
-            return materialize_shared(module.to(dtype=dtype), device)
-        except Exception:
-            pass
-    return _construct().to(device=device, dtype=dtype).eval()
+    with _without_aimdo():
+        if shared and torch.device(device).type != "meta":
+            try:
+                with torch.device("meta"):
+                    module = _construct()
+                return materialize_shared(module.to(dtype=dtype), device)
+            except Exception:
+                pass
+        return _construct().to(device=device, dtype=dtype).eval()
 
 
 def module_params(module) -> dict:
-    # Overlay named_parameters() so QuantizedTensor / ParameterGGUF wrappers keep their metadata and logical shapes.
+    # Overlay parameters over buffers in one pass so QuantizedTensor / ParameterGGUF wrappers keep metadata.
+    if isinstance(module, torch.nn.Module):
+        out, seen, stack = {}, set(), [("", module)]
+        while stack:
+            prefix, m = stack.pop()
+            mid = id(m)
+            if mid in seen:
+                continue
+            seen.add(mid)
+            md = m.__dict__
+            bufs = md.get("_buffers")
+            if bufs:
+                for k, v in bufs.items():
+                    if v is not None:
+                        out[prefix + k] = v
+            ps = md.get("_parameters")
+            if ps:
+                for k, v in ps.items():
+                    if v is not None:
+                        out[prefix + k] = v
+            mods = md.get("_modules")
+            if mods:
+                for k, child in reversed(mods.items()):
+                    if child is not None:
+                        stack.append((prefix + k + ".", child))
+        return out
     return {**module.state_dict(keep_vars=True), **dict(module.named_parameters())}
 
 

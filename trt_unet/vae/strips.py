@@ -835,7 +835,7 @@ class Decode:
             try:
                 result = fn(side)
             finally:
-                if self.arena is not None and self.arena.memory is not None:
+                if self.arena is not None and self.arena.memory is not None and self.arena.alloc_stream != int(side.cuda_stream):
                     self.arena.memory.record_stream(side)
             return result, orig
 
@@ -857,7 +857,8 @@ class Decode:
             last_t = held[len(plan.stages) - 1].t
             del held
             if self.arena is not None:
-                _record_stream(side, self.arena.memory)
+                if side is not None and self.arena.memory is not None and self.arena.alloc_stream != int(side.cuda_stream):
+                    _record_stream(side, self.arena.memory)
                 self.arena.release()
             out = self._out(last_t)
             return (out, stats) if self.encoding else out
@@ -880,7 +881,7 @@ class Decode:
             elif self.device.type == "cuda":
                 need = t.numel() * t.element_size() * 2 + (64 << 20)
                 with contextlib.suppress(Exception):
-                    if common.free(self.device, trim=False) >= need:
+                    if common.free(self.device, at_least=need) >= need:
                         return t.to(self.device, non_blocking=True).permute(1, 0, 2).unsqueeze(0).contiguous()
         out = torch.empty((1, t.shape[1], t.shape[0], t.shape[2]), dtype=t.dtype, device=target_dev)
         out[0].copy_(t.permute(1, 0, 2))

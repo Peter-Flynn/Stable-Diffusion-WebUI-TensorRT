@@ -78,19 +78,44 @@ def _settings_path() -> str:
     return os.path.join(root(), "settings.json")
 
 
-def _read_settings() -> dict:
+_settings_cache = None  # (path, stat_sig, data)
+_read_cache = {}  # meta_path -> (stat_sig, Record)
+
+
+def _file_stat(path: str):
     try:
-        data = common.read_json(_settings_path())
-        return data if isinstance(data, dict) else {}
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _read_settings() -> dict:
+    global _settings_cache
+    path = _settings_path()
+    sig = _file_stat(path)
+    if sig is None:
+        return {}
+    cached = _settings_cache
+    if cached is not None and cached[0] == path and cached[1] == sig:
+        return cached[2]
+    try:
+        data = common.read_json(path)
+        res = data if isinstance(data, dict) else {}
+        _settings_cache = (path, sig, res)
+        return res
     except (OSError, ValueError):
         return {}
 
 
 def _update_settings(updater):
+    global _settings_cache
     with _SETTINGS_LOCK:
+        _settings_cache = None
         data = dict(_read_settings())
         updater(data)
         common.write_json(_settings_path(), data)
+        _settings_cache = None
 
 
 def mode(all_records: list = None) -> str:
@@ -368,7 +393,17 @@ def _valid_shapes(shapes, arch: Arch = None) -> bool:
 def _read(meta_path: str):
     plan = meta_path[: -len(".json")] + ".plan"
     if not os.path.isfile(plan):
+        _read_cache.pop(meta_path, None)
         return None
+    sig = _file_stat(meta_path)
+    if sig is not None:
+        cached = _read_cache.get(meta_path)
+        if cached is not None and cached[0] == sig:
+            rec = cached[1]
+            if rec.shallow_plan is None or os.path.isfile(rec.shallow_plan):
+                return rec
+            _read_cache.pop(meta_path, None)
+            return None
     try:
         record = Record(plan, common.read_json(meta_path))
         hacks_meta = record.meta.get("speed_hacks")
@@ -406,6 +441,10 @@ def _read(meta_path: str):
                     raise ValueError("missing shallow engine plan")
                 if not common.is_int(record.speed_hacks["weight_bytes"], 0):
                     raise ValueError("invalid shallow weight_bytes")
+        if sig is not None:
+            if len(_read_cache) >= 256:
+                _read_cache.clear()
+            _read_cache[meta_path] = (sig, record)
         return record
     except Exception as e:
         common.notify(f"Ignoring {meta_path}, which couldn't be read: {e}")
@@ -441,6 +480,7 @@ def save(arch: Arch, plan_tmp: str, meta: dict, shallow_tmp: str = None) -> Reco
         record.meta.pop("speed_hacks", None)
     os.replace(plan_tmp, base + ".plan")
     common.write_json(base + ".json", record.meta)
+    _read_cache.pop(base + ".json", None)
     if not shallow_tmp:
         with contextlib.suppress(FileNotFoundError):
             os.remove(base + SHALLOW)
@@ -455,6 +495,7 @@ def wanted_keys(profiles: list, mode_: str, precision: str = None) -> set:
 
 
 def _remove_engine(base: str):
+    _read_cache.pop(base + ".json", None)
     for path in (base + ".plan", base + ".json", base + SHALLOW):
         with contextlib.suppress(FileNotFoundError):
             os.remove(path)
@@ -479,6 +520,7 @@ def keep_only(arch_id: str, profiles: list, mode_: str, *, precision: str = None
             indexes = [position[profile_key(p)] for p in record.profiles]
             if indexes != record.indexes:
                 common.write_json(base + ".json", record.renumbered(indexes))
+                _read_cache.pop(base + ".json", None)
             continue
         if prec_prefix is not None and keep_others and not key.startswith(prec_prefix):
             other_prec = record is not None and record.loadable and record.precision != precision

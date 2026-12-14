@@ -1,11 +1,13 @@
 # GPU precision capabilities, VRAM-aware auto-selection, ONNX weight/activation quantization, and on-the-fly GPU refit
 # quantization for DiT and UNet architectures. Keeps checkpoint quantization formats (BF16, FP8, MXFP8, NVFP4,
 # INT8-ConvRot, W4A4, W4A8, W6A8, GGUF + LoRA) completely orthogonal to engine execution precision.
+import collections
 import contextlib
 from dataclasses import dataclass, field
 import functools
 import math
 import os
+import struct
 import types
 
 import torch
@@ -38,6 +40,13 @@ LABELS = {
 SCALE_SUFFIX = ".__trt_scale__"
 GSCALE_SUFFIX = ".__trt_gscale__"
 ACT_SCALE_SUFFIX = ".__trt_act_scale__"
+FMHA_Q_SCALE_SUFFIX = ".__trt_fmha_q_scale__"
+FMHA_K_SCALE_SUFFIX = ".__trt_fmha_k_scale__"
+FMHA_V_SCALE_SUFFIX = ".__trt_fmha_v_scale__"
+_FMHA_SCALE_SUFFIXES = (FMHA_Q_SCALE_SUFFIX, FMHA_K_SCALE_SUFFIX, FMHA_V_SCALE_SUFFIX)
+# Short-context cross-attention and text-encoder self-attention fall out of TRT 11.5 FP8 _gemm_mha_v2 into slower
+# unfused Myelin softmax and are text-conditioning sensitive; keep them in native BF16/FP16.
+_FMHA_SKIP_PATTERNS = (".cross_attn.", ".attn2.", "text_embedder.", "context_refiner.", "text_blocks.")
 TRANSPOSE_SUFFIX = ".__trt_t__"
 FUSED_PREFIX = "__fused__:"
 FUSED_SEP = "||"
@@ -83,24 +92,35 @@ def is_weight_scale_weight(name: str) -> bool:
     return name.endswith((SCALE_SUFFIX, GSCALE_SUFFIX))
 
 
+def is_fmha_scale_weight(name: str) -> bool:
+    return name.endswith(_FMHA_SCALE_SUFFIXES)
+
+
 def is_act_scale_weight(name: str) -> bool:
-    return name.endswith(ACT_SCALE_SUFFIX)
+    return name.endswith((ACT_SCALE_SUFFIX, *_FMHA_SCALE_SUFFIXES))
 
 
 def is_any_scale_weight(name: str) -> bool:
-    return name.endswith((SCALE_SUFFIX, GSCALE_SUFFIX, ACT_SCALE_SUFFIX))
+    return name.endswith((SCALE_SUFFIX, GSCALE_SUFFIX, ACT_SCALE_SUFFIX, *_FMHA_SCALE_SUFFIXES))
 
 
 def weight_name_of_scale(name: str) -> str:
     return name.removesuffix(SCALE_SUFFIX).removesuffix(GSCALE_SUFFIX)
 
 
+def _strip_act_suffix(name: str) -> str:
+    for suf in (ACT_SCALE_SUFFIX, *_FMHA_SCALE_SUFFIXES):
+        if name.endswith(suf):
+            return name[: -len(suf)]
+    return name
+
+
 def is_transposed_weight(name: str) -> bool:
-    return weight_name_of_scale(name).removesuffix(ACT_SCALE_SUFFIX).endswith(TRANSPOSE_SUFFIX)
+    return _strip_act_suffix(weight_name_of_scale(name)).endswith(TRANSPOSE_SUFFIX)
 
 
 def base_weight_name(name: str) -> str:
-    return weight_name_of_scale(name).removesuffix(ACT_SCALE_SUFFIX).removesuffix(TRANSPOSE_SUFFIX)
+    return _strip_act_suffix(weight_name_of_scale(name)).removesuffix(TRANSPOSE_SUFFIX)
 
 
 def fused_weight_name(parts) -> str:
@@ -293,18 +313,64 @@ def shared_input_siblings(weight_name: str) -> tuple:
     return (base,)
 
 
-def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
+_ckpt_meta_cache = {}  # (id(dm), arch_id) -> (weakref(dm), n_top_mods, n_backup, sample_checks, ckpt_info, param_count)
+
+
+def _sample_ok(checks: tuple) -> bool:
+    for mref, wid, wtype, wdt in checks:
+        m = mref()
+        if m is None:
+            return False
+        w = m.__dict__.get("_parameters", {}).get("weight")
+        if id(w) != wid or type(w) is not wtype or getattr(w, "dtype", None) != wdt:
+            return False
+    return True
+
+
+def _cached_ckpt_meta(patcher, arch):
+    import weakref
+
     dm = getattr(getattr(patcher, "model", None), "diffusion_model", None) if patcher is not None else None
     if dm is None:
-        return CheckpointQuantInfo()
+        return CheckpointQuantInfo(), 0
     backup = getattr(patcher, "backup", None) or {}
-    preferred, fallback_all = [], []
+    is_nn = isinstance(dm, torch.nn.Module)
+    key = (id(dm), getattr(arch, "id", None))
+    n_top = len(dm.__dict__.get("_modules", ())) if is_nn else -1
+    if is_nn:
+        hit = _ckpt_meta_cache.get(key)
+        if hit is not None and hit[0]() is dm and hit[1] == n_top and hit[2] == len(backup) and _sample_ok(hit[3]):
+            return hit[4], hit[5]
+    info, w_mods = _compute_checkpoint_quant_info(dm, backup, arch=arch)
+    pcount = param_count(dm)
+    if is_nn:
+        n = len(w_mods)
+        if n <= 16:
+            picked = w_mods
+        else:
+            step = max(1, (n - 1) // 7)
+            picked = [w_mods[i] for i in range(0, n, step)][:8]
+            if picked[-1] is not w_mods[-1]:
+                picked.append(w_mods[-1])
+        checks = tuple((weakref.ref(m), id(w), type(w), getattr(w, "dtype", None)) for m, w in picked)
+        if len(_ckpt_meta_cache) >= 8:
+            _ckpt_meta_cache.pop(next(iter(_ckpt_meta_cache)))
+        with contextlib.suppress(TypeError):
+            _ckpt_meta_cache[key] = (weakref.ref(dm), n_top, len(backup), checks, info, pcount)
+    return info, pcount
+
+
+def _compute_checkpoint_quant_info(dm, backup: dict, arch=None) -> tuple:
+    preferred, fallback_all, w_mods = [], [], []
+    is_nn = isinstance(dm, torch.nn.Module)
     for mod_name, mod in dm.named_modules():
         if isinstance(mod, torch.nn.Embedding):
             continue
-        w_param = getattr(mod, "weight", None)
+        w_param = mod.__dict__.get("_parameters", {}).get("weight") if is_nn else getattr(mod, "weight", None)
         if not isinstance(w_param, torch.Tensor):
             continue
+        if is_nn:
+            w_mods.append((mod, w_param))
         w_name = f"{mod_name}.weight" if mod_name else "weight"
         w = compat.backup_weight(backup, "diffusion_model." + w_name, w_param)
         shape = staging.logical_shape(w)
@@ -316,7 +382,7 @@ def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
             preferred.append(entry)
     entries = preferred or fallback_all
     if not entries:
-        return CheckpointQuantInfo()
+        return CheckpointQuantInfo(), w_mods
     counts, labels = {}, {}
     native_counts = {FP4: [0, 0], MXFP8: [0, 0], INT8: [0, 0]}
     int8_skips = _arch_opt(arch, "int8_skip_substrings")
@@ -336,12 +402,19 @@ def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
                 native_counts[p][1] += 1
                 if fmt == p and can_pass:
                     native_counts[p][0] += 1
-    return CheckpointQuantInfo(
-        total=len(entries),
-        counts=counts,
-        labels=labels,
-        native_counts={p: tuple(v) for p, v in native_counts.items()},
+    return (
+        CheckpointQuantInfo(
+            total=len(entries),
+            counts=counts,
+            labels=labels,
+            native_counts={p: tuple(v) for p, v in native_counts.items()},
+        ),
+        w_mods,
     )
+
+
+def checkpoint_quant_info(patcher, arch=None) -> CheckpointQuantInfo:
+    return _cached_ckpt_meta(patcher, arch)[0]
 
 
 def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, ckpt_info: CheckpointQuantInfo = None) -> str:
@@ -381,13 +454,19 @@ def resolve_precision(arch, patcher=None, requested: str = None, sm: tuple = Non
         if requested in allowed:
             return requested
         common.logger.warning(f"Precision {requested!r} isn't supported for {getattr(arch, 'name', 'this model')} on sm{sm[0]}{sm[1]}; selecting automatically.")
-    module = getattr(getattr(patcher, "model", None), "diffusion_model", None) if patcher is not None else None
     if ckpt_info is None and patcher is not None:
-        ckpt_info = checkpoint_quant_info(patcher, arch=arch)
-    return auto_precision(arch, param_count(module), sm=sm, total_vram=total_vram, ckpt_info=ckpt_info)
+        ckpt_info, pcount = _cached_ckpt_meta(patcher, arch)
+    else:
+        module = getattr(getattr(patcher, "model", None), "diffusion_model", None) if patcher is not None else None
+        pcount = param_count(module)
+    return auto_precision(arch, pcount, sm=sm, total_vram=total_vram, ckpt_info=ckpt_info)
 
 
-def compute_dtype(precision: str, sm: tuple = None) -> torch.dtype:
+def compute_dtype(precision: str, sm: tuple = None, *, arch=None) -> torch.dtype:
+    # Native-FP16 UNets (SDXL/SD1.5) run unquantized layers faster with higher mantissa precision in FP16 while
+    # quantized linears, Conv2d, and FMHA run in FP8/MXFP8; DiTs require BF16 exponent range.
+    if arch is not None and not getattr(arch, "is_dit", True) and precision in (FP16, FP8, MXFP8):
+        return torch.float16
     if precision in (BF16, MXFP8, FP8, FP4):
         return torch.bfloat16
     if precision == FP16:
@@ -412,17 +491,21 @@ def _eligible_weight(name: str, dims: list, precision: str, arch=None) -> bool:
     parts = split_fused_weight_name(name)
     if parts is not None:
         return len(dims) == 2 and all(_eligible_weight(p, dims, precision, arch=arch) for p in parts)
-    if len(dims) != 2 or not name.endswith(".weight") or dims[0] < MIN_QUANT_DIM or dims[1] < MIN_QUANT_DIM:
+    if not name.endswith(".weight"):
         return False
     prefixes = _arch_opt(arch, "quant_prefixes")
     low = name.lower()
     if not prefixes or not name.startswith(prefixes) or "adaln" in low or "norm" in low:
         return False
     if arch is not None and not getattr(arch, "is_dit", True):
-        if precision not in (FP8, MXFP8):
+        if len(dims) == 4:
+            return precision == FP8 and dims[0] >= 256 and dims[1] >= 256
+        if len(dims) != 2 or dims[0] < MIN_QUANT_DIM or dims[1] < MIN_QUANT_DIM or precision not in (FP8, MXFP8):
             return False
         if ".emb_layers." in name or not (".transformer_blocks." in name or ".proj_in." in name or ".proj_out." in name):
             return False
+    elif len(dims) != 2 or dims[0] < MIN_QUANT_DIM or dims[1] < MIN_QUANT_DIM:
+        return False
     int8_skips = _arch_opt(arch, "int8_skip_substrings")
     if precision == INT8 and int8_skips and any(s in name for s in int8_skips):
         return False
@@ -631,7 +714,7 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
 
         qdq_cache, final_nodes = {}, []
         for node in kept_nodes:
-            if node.op_type in ("MatMul", "Gemm") and len(node.input) >= 2 and node.input[1] in dq_weight_origin:
+            if node.op_type in ("MatMul", "Gemm", "Conv") and len(node.input) >= 2 and node.input[1] in dq_weight_origin:
                 orig_w, w_kind = dq_weight_origin[node.input[1]]
                 act_in = node.input[0]
                 cache_key = (act_in, w_kind)
@@ -679,6 +762,9 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
             final_nodes.append(node)
         kept_nodes = final_nodes
 
+    if precision in (FP8, MXFP8, FP4):
+        kept_nodes = _inject_fp8_fmha(graph, kept_nodes, act_dtype, dq_weight_origin, added_shapes, add_input)
+
     graph.input.extend(new_inputs)
     del graph.node[:]
     graph.node.extend(dq_nodes + kept_nodes)
@@ -688,6 +774,177 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
             shapes.pop(old_n, None)
         shapes.update(added_shapes)
     return added_shapes
+
+
+_FMHA_PASSTHROUGH_OPS = frozenset({
+    "Transpose", "Reshape", "Slice", "Concat", "Mul", "Cast", "Squeeze", "Unsqueeze",
+    "QuantizeLinear", "DequantizeLinear",
+    "TRT_MXFP8DynamicQuantize", "TRT_MXFP8DequantizeLinear", "TRT_FP4DynamicQuantize",
+})
+
+
+def _scalar_init(name: str, val: float, dtype: torch.dtype):
+    import onnx
+    from onnx import helper
+
+    if dtype in (torch.bfloat16, torch.float16):
+        raw = struct.pack("<H", torch.tensor(val, dtype=dtype).view(torch.uint16).item())
+    else:
+        raw = struct.pack("<f", float(val))
+    return helper.make_tensor(name, _onnx_dtype_for(dtype), [], raw, raw=True)
+
+
+def _node_attr(node, name: str, default=None):
+    from onnx import helper
+
+    for a in node.attribute:
+        if a.name == name:
+            return helper.get_attribute_value(a)
+    return default
+
+
+def _inject_fp8_fmha(graph, kept_nodes: list, act_dtype: torch.dtype, dq_weight_origin: dict, added_shapes: dict, add_input) -> list:
+    """Rewrites unmasked self/joint attention MatMul(Q,K^T)*sc->Softmax->MatMul(P,V) with refittable FP8 QDQ on Q,K,P,V."""
+    import onnx
+    from onnx import helper
+
+    act_elem = _onnx_dtype_for(act_dtype)
+    prod = {}
+    users = collections.defaultdict(list)
+    const_scalars = {init.name for init in graph.initializer if math.prod(init.dims) == 1}
+    w_origin = {k: v[0] for k, v in dq_weight_origin.items()}
+    for inp in graph.input:
+        if inp.name.endswith(".weight") or inp.name.startswith(FUSED_PREFIX):
+            w_origin.setdefault(inp.name, inp.name)
+
+    for i, node in enumerate(kept_nodes):
+        for o in node.output:
+            if o:
+                prod[o] = (i, node)
+        for inp in node.input:
+            if inp:
+                users[inp].append((i, node))
+        if node.op_type == "Constant" and node.attribute and node.attribute[0].name == "value":
+            if math.prod(node.attribute[0].t.dims) == 1:
+                const_scalars.add(node.output[0])
+        elif node.op_type == "Cast" and node.input and node.input[0] in const_scalars:
+            const_scalars.add(node.output[0])
+        if node.op_type in ("Cast", "Transpose") and node.input and node.input[0] in w_origin:
+            w_origin.setdefault(node.output[0], w_origin[node.input[0]])
+
+    def _find_out_proj(start_tensor: str):
+        reached = {start_tensor}
+        frontier = [start_tensor]
+        best = None
+        for _ in range(16):
+            if not frontier:
+                break
+            nxt = []
+            for tname in frontier:
+                for ni, u in users.get(tname, ()):
+                    if u.op_type in ("MatMul", "Gemm") and len(u.input) >= 2 and u.input[0] == tname and u.input[1] in w_origin:
+                        if best is None or ni < best[0]:
+                            best = (ni, w_origin[u.input[1]])
+                    elif u.op_type in _FMHA_PASSTHROUGH_OPS:
+                        for o in u.output:
+                            if o and o not in reached:
+                                reached.add(o)
+                                nxt.append(o)
+            frontier = nxt
+        if best is None:
+            return None
+        ow = best[1]
+        parts = split_fused_weight_name(ow)
+        return parts[0] if parts is not None else ow
+
+    remove, replace = set(), {}
+    zp_name, sp_name = "__trt_fmha_zp", "__trt_fmha_sp"
+    n_patched = 0
+    for sm_i, sm in enumerate(kept_nodes):
+        if sm.op_type != "Softmax" or _node_attr(sm, "axis", -1) not in (-1, 3):
+            continue
+        p_name = sm.output[0]
+        p_users = users.get(p_name, ())
+        if len(p_users) != 1:
+            continue
+        mm2_i, mm2 = p_users[0]
+        if mm2.op_type != "MatMul" or len(mm2.input) < 2 or mm2.input[0] != p_name:
+            continue
+        v_name = mm2.input[1]
+        mul_p = prod.get(sm.input[0])
+        if mul_p is None:
+            continue
+        mul_i, mul = mul_p
+        if mul.op_type != "Mul" or len(users[mul.output[0]]) != 1:
+            continue
+        a, b = mul.input[0], mul.input[1]
+        if b in const_scalars:
+            mm1_out, sc_in = a, b
+        elif a in const_scalars:
+            mm1_out, sc_in = b, a
+        else:
+            continue
+        mm1_p = prod.get(mm1_out)
+        if mm1_p is None:
+            continue
+        mm1_i, mm1 = mm1_p
+        if mm1.op_type != "MatMul" or len(users[mm1_out]) != 1:
+            continue
+        q_name, kt_name = mm1.input[0], mm1.input[1]
+        kt_p = prod.get(kt_name)
+        if kt_p is None:
+            continue
+        tr_i, tr = kt_p
+        if tr.op_type != "Transpose" or len(users[kt_name]) != 1:
+            continue
+        perm = _node_attr(tr, "perm")
+        if perm is None or list(perm) not in ([0, 1, 3, 2], [0, 2, 3, 1]):
+            continue
+        k_name = tr.input[0]
+
+        o_w = _find_out_proj(mm2.output[0])
+        if o_w is None or any(pat in o_w for pat in _FMHA_SKIP_PATTERNS):
+            continue
+        sq_n, sk_n, sv_n = o_w + FMHA_Q_SCALE_SUFFIX, o_w + FMHA_K_SCALE_SUFFIX, o_w + FMHA_V_SCALE_SUFFIX
+        if sq_n in added_shapes or sk_n in added_shapes or sv_n in added_shapes:
+            continue
+        for sn in (sq_n, sk_n, sv_n):
+            add_input(sn, act_elem, [])
+        idx = n_patched
+        n_patched += 1
+        # TRT 11.5 FP8 _gemm_mha_v2 requires QDQ on all four of Q, K, P, V with activation-dtype scalar scales;
+        # Softmax output P is bounded in [0, 1] so scale_P = 1/448 is exact and constant.
+        seq = [
+            helper.make_node("QuantizeLinear", [q_name, sq_n, zp_name], [f"__trt_fa_qq_{idx}"], name=f"__trt_fa_qql_{idx}"),
+            helper.make_node("DequantizeLinear", [f"__trt_fa_qq_{idx}", sq_n, zp_name], [f"__trt_fa_qdq_{idx}"], name=f"__trt_fa_qdql_{idx}"),
+            helper.make_node("QuantizeLinear", [k_name, sk_n, zp_name], [f"__trt_fa_kq_{idx}"], name=f"__trt_fa_kql_{idx}"),
+            helper.make_node("DequantizeLinear", [f"__trt_fa_kq_{idx}", sk_n, zp_name], [f"__trt_fa_kdq_{idx}"], name=f"__trt_fa_kdql_{idx}"),
+            helper.make_node("Transpose", [f"__trt_fa_kdq_{idx}"], [f"__trt_fa_kt_{idx}"], perm=list(perm)),
+            helper.make_node("MatMul", [f"__trt_fa_qdq_{idx}", f"__trt_fa_kt_{idx}"], [f"__trt_fa_mm1_{idx}"]),
+            helper.make_node("Mul", [f"__trt_fa_mm1_{idx}", sc_in], [f"__trt_fa_sc_{idx}"]),
+            helper.make_node("Softmax", [f"__trt_fa_sc_{idx}"], [f"__trt_fa_sm_{idx}"], axis=-1),
+            helper.make_node("QuantizeLinear", [f"__trt_fa_sm_{idx}", sp_name, zp_name], [f"__trt_fa_pq_{idx}"], name=f"__trt_fa_pql_{idx}"),
+            helper.make_node("DequantizeLinear", [f"__trt_fa_pq_{idx}", sp_name, zp_name], [f"__trt_fa_pdq_{idx}"], name=f"__trt_fa_pdql_{idx}"),
+            helper.make_node("QuantizeLinear", [v_name, sv_n, zp_name], [f"__trt_fa_vq_{idx}"], name=f"__trt_fa_vql_{idx}"),
+            helper.make_node("DequantizeLinear", [f"__trt_fa_vq_{idx}", sv_n, zp_name], [f"__trt_fa_vdq_{idx}"], name=f"__trt_fa_vdql_{idx}"),
+            helper.make_node("MatMul", [f"__trt_fa_pdq_{idx}", f"__trt_fa_vdq_{idx}"], [mm2.output[0]]),
+        ]
+        remove.update((tr_i, mm1_i, mul_i, sm_i, mm2_i))
+        replace[mm2_i] = seq
+
+    if not replace:
+        return kept_nodes
+    graph.initializer.extend((
+        helper.make_tensor(zp_name, onnx.TensorProto.FLOAT8E4M3FN, [], b"\x00", raw=True),
+        _scalar_init(sp_name, 1.0 / 448.0, act_dtype),
+    ))
+    rebuilt = []
+    for i, node in enumerate(kept_nodes):
+        if i in replace:
+            rebuilt.extend(replace[i])
+        if i not in remove:
+            rebuilt.append(node)
+    return rebuilt
 
 
 def pack_int4(q_int8: torch.Tensor) -> torch.Tensor:
@@ -817,6 +1074,13 @@ def quantize_for_refit(
     transposed: bool = False,
     in_place: bool = False,
 ) -> tuple:
+    if weight_fp32.ndim == 4 and kind == FP8 and not transposed:
+        w = weight_fp32 if weight_fp32.dtype == torch.float32 else weight_fp32.float()
+        owned = (in_place and w.is_contiguous()) or not common.same_storage(w, weight_fp32)
+        scale = (_amax(w.reshape(w.shape[0], -1), 1) / 448.0).clamp_min(staging.min_scale_for(scale_dtype)).to(scale_dtype).contiguous()
+        sc = scale.float().view(-1, 1, 1, 1)
+        q_f = w.div_(sc) if owned else (w / sc)
+        return q_f.clamp_(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous(), scale
     if weight_fp32.ndim != 2:
         raise ValueError(f"Expected 2D weight for {kind} quantization, got shape {tuple(weight_fp32.shape)}")
     w = weight_fp32 if weight_fp32.dtype == torch.float32 else weight_fp32.float()
@@ -874,7 +1138,7 @@ def _calib_stager(source, dev: torch.device) -> staging.WeightStager:
     if max_cpu < (256 << 10):
         return staging.WeightStager(dev)
     try:
-        free_b = int(torch.cuda.mem_get_info(dev)[0])
+        free_b = max(0, int(common.free(dev, trim=False)))
     except Exception:
         free_b = 0
     vram_cap = max(0, free_b // 4) if free_b else (160 << 20)
@@ -907,10 +1171,10 @@ class _ProxySeq(list):
 
 
 class _CalibProxy:
-    def __init__(self, mod, prefix: str, source, device=None, dtype: torch.dtype = None, stats: dict = None, stager: staging.WeightStager = None, small: dict = None, amax_memo: list = None):
+    def __init__(self, mod, prefix: str, source, device=None, dtype: torch.dtype = None, stats: dict = None, stager: staging.WeightStager = None, small: dict = None, amax_memo: list = None, pending_attn: list = None):
         self._mod = mod
         self._prefix = prefix
-        self._ctx = source if isinstance(source, tuple) else (source, device, dtype, stats, stager, small or {}, amax_memo if amax_memo is not None else [])
+        self._ctx = source if isinstance(source, tuple) else (source, device, dtype, stats, stager, small or {}, amax_memo if amax_memo is not None else [], pending_attn)
 
     def _child_prefix(self, key) -> str:
         return f"{self._prefix}.{key}" if self._prefix else str(key)
@@ -919,7 +1183,7 @@ class _CalibProxy:
         return type(self)(child, self._child_prefix(key), self._ctx)
 
     def _load(self, p_name: str, dtype: torch.dtype, *, use_staging: bool = False, cast_plain: bool = True):
-        source, dev, _, _, stager, small, _ = self._ctx
+        source, dev, _, _, stager, small, _, _ = self._ctx
         cached = small.get(p_name)
         if cached is not None:
             return cached.to(dtype) if (cast_plain and cached.dtype != dtype) else cached
@@ -955,7 +1219,7 @@ class _CalibProxy:
         if isinstance(val, torch.nn.Module):
             return self._wrap(val, attr)
         if isinstance(val, torch.Tensor):
-            source, dev, _, _, _, _, _ = self._ctx
+            source, dev, _, _, _, _, _, _ = self._ctx
             if isinstance(val, torch.nn.Parameter):
                 p_name = self._child_prefix(attr)
                 if source.has(p_name):
@@ -988,7 +1252,7 @@ class _CalibProxy:
         return len(self._mod)
 
     def _norm_wb(self, mod, affine_attr: str):
-        source, _, dtype, _, _, _, _ = self._ctx
+        source, _, dtype, _, _, _, _, _ = self._ctx
         if not getattr(mod, affine_attr, True):
             return dtype, None, None
         w_name, b_name = self._child_prefix("weight"), self._child_prefix("bias")
@@ -1000,12 +1264,20 @@ class _CalibProxy:
         mod = self._mod
         if isinstance(mod, torch.nn.Linear) or (type(mod).__name__ == "Linear" and hasattr(mod, "weight") and hasattr(mod, "bias")):
             x = args[0]
-            source, dev, dtype, stats, stager, _, _ = self._ctx
+            source, dev, dtype, stats, stager, _, _, pending_attn = self._ctx
             w_name = self._child_prefix("weight")
             if stats is not None and x.is_floating_point():
                 mx = self._x_amax(x)
                 prev = stats.get(w_name)
                 stats[w_name] = mx if prev is None else torch.maximum(prev, mx)
+            if pending_attn:
+                q_mx, k_mx, v_mx = pending_attn.pop()
+                pending_attn.clear()
+                if stats is not None:
+                    for suf, amx in zip(_FMHA_SCALE_SUFFIXES, (q_mx, k_mx, v_mx)):
+                        fk = w_name + suf
+                        prev = stats.get(fk)
+                        stats[fk] = amx if prev is None else torch.maximum(prev, amx)
             b_name = self._child_prefix("bias")
             b = self._load(b_name, dtype) if mod.bias is not None and source.has(b_name) else None
             # When standard LoRAs are attached, apply them in low-rank activation space instead of dense FP32 weight merge.
@@ -1026,8 +1298,12 @@ class _CalibProxy:
             return F.linear(x.to(w.dtype), w, b)
         if isinstance(mod, torch.nn.Conv2d) or (type(mod).__name__ == "Conv2d" and hasattr(mod, "weight") and hasattr(mod, "stride")):
             x = args[0]
-            source, _, dtype, _, _, _, _ = self._ctx
+            source, _, dtype, stats, _, _, _, _ = self._ctx
             w_name, b_name = self._child_prefix("weight"), self._child_prefix("bias")
+            if stats is not None and x.is_floating_point():
+                mx = self._x_amax(x)
+                prev = stats.get(w_name)
+                stats[w_name] = mx if prev is None else torch.maximum(prev, mx)
             w = self._load(w_name, dtype, use_staging=True)
             b = self._load(b_name, dtype) if mod.bias is not None and source.has(b_name) else None
             x_in = x.to(w.dtype)
@@ -1118,13 +1394,60 @@ def _lru_put(cache: list, key, val, limit: int = 8):
 
 
 @contextlib.contextmanager
-def streaming_proxy(module, source, dtype: torch.dtype, device, *, stats: dict = None):
+def _capture_attn_amax(pending: list):
+    orig_sdpa = F.scaled_dot_product_attention
+    in_opt = [False]
+
+    def _rec(q, k, v):
+        qm, km, vm = _amax(q.detach()).float(), _amax(k.detach()).float(), _amax(v.detach()).float()
+        zero = qm.new_zeros(())
+        pending.append((
+            torch.where(torch.isfinite(qm), qm, zero),
+            torch.where(torch.isfinite(km), km, zero),
+            torch.where(torch.isfinite(vm), vm, zero),
+        ))
+
+    def _sdpa_wrap(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
+        if not in_opt[0] and attn_mask is None and not is_causal:
+            _rec(q, k, v)
+        return orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **kw)
+
+    def _opt_attn_wrap(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kw):
+        if skip_reshape:
+            b, _, _, dh = q.shape
+            qh, kh, vh = q, k, v
+        else:
+            b, _, c = q.shape
+            dh = c // heads
+            qh, kh, vh = (t.view(b, -1, heads, dh).transpose(1, 2) for t in (q, k, v))
+        if mask is None:
+            _rec(qh, kh, vh)
+        else:
+            mask = mask.unsqueeze(0) if mask.ndim == 2 else mask
+            mask = mask.unsqueeze(1) if mask.ndim == 3 else mask
+        in_opt[0] = True
+        try:
+            out = orig_sdpa(qh, kh, vh, attn_mask=mask)
+        finally:
+            in_opt[0] = False
+        return out if skip_output_reshape else out.transpose(1, 2).reshape(b, -1, heads * dh)
+
+    F.scaled_dot_product_attention = _sdpa_wrap
+    try:
+        with compat.patch_attention(_opt_attn_wrap):
+            yield
+    finally:
+        F.scaled_dot_product_attention = orig_sdpa
+
+
+@contextlib.contextmanager
+def streaming_proxy(module, source, dtype: torch.dtype, device, *, stats: dict = None, pending_attn: list = None):
     dev = torch.device(device)
     stager = _calib_stager(source, dev)
     small, proxy = {}, None
     try:
         small = _calib_small_cache(source, dev)
-        proxy = _CalibProxy(module, "", source, dev, dtype, stats, stager=stager, small=small)
+        proxy = _CalibProxy(module, "", source, dev, dtype, stats, stager=stager, small=small, pending_attn=pending_attn)
         with torch.inference_mode():
             yield proxy
     finally:
@@ -1144,7 +1467,7 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
     spec = dit_specs.spec_for(arch.kind) if is_dit else None
     if is_dit and spec is None:
         return {}
-    dtype = compute_dtype(kind)
+    dtype = compute_dtype(kind, arch=arch)
     patch_sig = source.all_patches_signature() if callable(getattr(source, "all_patches_signature", None)) else ()
     bv = getattr(source, "base_version", None)
     fp = bv[1] if isinstance(bv, tuple) and len(bv) >= 2 and isinstance(bv[1], str) else bv
@@ -1153,7 +1476,7 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
         if k == cache_key:
             _act_amax_cache.append(_act_amax_cache.pop(i))
             return val
-    disk_key = f"{fp}:{dtype}" + ("" if is_dit else ":u2") if (not patch_sig and isinstance(fp, str) and fp) else None
+    disk_key = f"{fp}:{dtype}" + (":f1" if is_dit else ":u4") if (not patch_sig and isinstance(fp, str) and fp) else None
     if disk_key is not None:
         cached_disk = _load_disk_calib(arch.id, disk_key)
         if cached_disk:
@@ -1161,12 +1484,12 @@ def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
             return cached_disk
 
     dev = torch.device(device) if device is not None else common.device()
-    dm, stats = source.module, {}
+    dm, stats, pending_attn = source.module, {}, []
     sigmas, x_stds = (0.95, 0.50, 0.08), (1.0, 0.85, 0.70)
     with common.on_device(dev):
         gen = torch.Generator(device=dev).manual_seed(0)
         try:
-            with streaming_proxy(dm, source, dtype, dev, stats=stats) as proxy:
+            with _capture_attn_amax(pending_attn), streaming_proxy(dm, source, dtype, dev, stats=stats, pending_attn=pending_attn) as proxy:
                 if is_dit:
                     t = torch.tensor(sigmas, device=dev, dtype=torch.float32)
                     h, w, seq, ctx_scale = spec.calib_shape

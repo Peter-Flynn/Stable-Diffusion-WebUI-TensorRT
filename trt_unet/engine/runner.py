@@ -225,7 +225,7 @@ class Arena:
     instances = weakref.WeakSet()
 
     def __init__(self):
-        self.memory, self.version = None, 0
+        self.memory, self.version, self.alloc_stream = None, 0, None
         Arena.instances.add(self)
 
     def get(self, size: int):
@@ -239,6 +239,7 @@ class Arena:
                     raise
                 common.trim()  # PyTorch's freed blocks may be unusable for this size until returned to the driver
                 self.memory = torch.empty(max(size, 1), dtype=torch.uint8, device=dev)
+            self.alloc_stream = int(torch.cuda.current_stream(dev).cuda_stream) if dev.type == "cuda" else None
             self.version += 1
         return self.memory
 
@@ -248,6 +249,7 @@ class Arena:
                 if e.arena is self:
                     e._drop_graph()
             self.memory = None
+            self.alloc_stream = None
             self.version += 1
 
 
@@ -262,8 +264,24 @@ def _plan_stat(path: str):
         return None
 
 
+_GRAPH_ALIGN = 256
+
+
+class _GraphEntry:
+    __slots__ = ("graph", "sin", "sout", "out_shapes", "static_zeros", "streams")
+
+    def __init__(self, graph, sin: dict, sout: dict, out_shapes: dict, static_zeros: frozenset, streams: set):
+        self.graph = graph
+        self.sin = sin
+        self.sout = sout
+        self.out_shapes = out_shapes
+        self.static_zeros = static_zeros
+        self.streams = streams
+
+
 class Engine:
     instances = weakref.WeakSet()
+    MAX_GRAPHS = 8
 
     def __init__(self, plan_path: str, arena: Arena = None, owner=None, *, use_cuda_graph: bool = False):
         self.plan_path = plan_path
@@ -279,26 +297,30 @@ class Engine:
         self._alt = None
         self._last_evicted_key = None
         self._calls_on_key = 0
-        self._graph = self._graph_key = self._graph_arena_version = None
-        self._graph_in = self._graph_out = None
-        self._graph_warmup_key = None
-        self._graph_streams = set()
-        self._graph_failed = set()
-        self._graph_static_zeros = frozenset()
+        self._graphs = {}
+        self._graphs_arena_version = None
+        self._graph_io_slab = None
         self._graph_zero_slab = None
+        self._graph_alloc_stream = None
+        self._graph_seen = set()
+        self._graph_failed = set()
         self._bound_ptrs = {}
         self._zero_buf = None
         self._active_key = None
+        self._ctx_warm_key = None
         self._reset_context_state()
         Engine.instances.add(self)
 
+    @property
+    def _graph(self):
+        return next(reversed(self._graphs.values())).graph if self._graphs else None
+
     def _drop_graph(self):
-        self._graph = self._graph_key = self._graph_arena_version = None
-        self._graph_in = self._graph_out = None
-        self._graph_warmup_key = None
-        self._graph_streams.clear()
-        self._graph_static_zeros = frozenset()
+        self._graphs.clear()
+        self._graphs_arena_version = None
+        self._graph_io_slab = None
         self._graph_zero_slab = None
+        self._graph_alloc_stream = None
         self._bound_ptrs.clear()
 
     @property
@@ -324,6 +346,7 @@ class Engine:
 
     def _reset_context_state(self):
         self._drop_graph()
+        self._graph_seen.clear()
         self.profile = None
         self.shapes = {}
         self._out_shapes = {}
@@ -333,6 +356,7 @@ class Engine:
         self.size_is_most = False  # TensorRT gave no figure for these shapes: `size` is the profile's maximum
         self.ran = False
         self._active_key = None
+        self._ctx_warm_key = None
 
     def twin(self):  # another execution context on the same engine and weights, so callers alternating shapes don't thrash one
         other = Engine(self.plan_path, self.arena, self.owner, use_cuda_graph=self.use_cuda_graph)
@@ -479,10 +503,10 @@ class Engine:
             raise RuntimeError("TensorRT could not serialize the engine" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
         return serialized
 
-    # Under --cuda-malloc, TensorRT's ~Refitter() teardown scales super-linearly with the number of weights refitted in
-    # a single Refitter instance (~4.0s at 1,680 SDXL weights vs ~1.2s across 2 balanced chunks). Chunking large refits
-    # (with get_missing_weights() companion closure per chunk) + gpu.refit_pool() cuts --cuda-malloc refits >3x.
-    ASYNC_REFIT_CHUNK = 850
+    # Under --cuda-malloc, TensorRT's ~Refitter() scales super-linearly with weights per Refitter instance while each
+    # chunk pays fixed sync overhead in a stream-0-poisoned context. With pooled cudaMalloc in gpu.refit_pool(), 800
+    # minimizes total refit time across SDXL FP8 (2,733 weights, 4 chunks), SDXL FP16 (1,470, 2 chunks), and DiTs.
+    ASYNC_REFIT_CHUNK = 800
 
     def refit(self, names, tensor_for) -> float:
         names = list(names)
@@ -495,17 +519,16 @@ class Engine:
         if profile != self.profile:
             self._drop_graph()
             self.profile, self.shapes, self._out_shapes, self.memory_bound, self.size = None, {}, {}, False, None
-            self._active_key = None
+            self._active_key = self._ctx_warm_key = None
             if not self.context.set_optimization_profile_async(profile, stream):
                 raise RuntimeError(f"Could not select optimization profile {profile}")
             self.profile = profile
         for name, shape in shapes.items():
             if self.shapes.get(name) != shape:
-                self._drop_graph()
                 self.shapes.pop(name, None)
                 self._out_shapes.clear()
                 self.memory_bound, self.size = False, None
-                self._active_key = None
+                self._active_key = self._ctx_warm_key = None
                 if not self.context.set_input_shape(name, shape):
                     raise RuntimeError(f"Input {name} {shape} is outside profile {profile}")
                 self.shapes[name] = shape
@@ -533,23 +556,42 @@ class Engine:
             return given
         return torch.empty(shape, dtype=dtype, device=dev)
 
-    def _record_streams(self, streams, tensors, seen: set = None):
+    def _record_streams(self, streams, tensors, seen: set = None, skip_sid: int = None):
         for s_obj in streams:
+            sid = int(s_obj.cuda_stream)
             if seen is not None:
-                sid = int(s_obj.cuda_stream)
                 if sid in seen:
                     continue
                 seen.add(sid)
+            if skip_sid is not None and sid == skip_sid:
+                continue
             for t in tensors:
                 if t is not None and t.is_cuda:
                     t.record_stream(s_obj)
 
-    def _copy_graph_outputs(self, dev, into):
+    def _record_graph_streams(self, streams, seen: set):
+        io_tensors = (self._graph_io_slab, self._graph_zero_slab, self._zero_buf)
+        arena_mem = self.arena.memory
+        io_sid, arena_sid = self._graph_alloc_stream, self.arena.alloc_stream
+        for s_obj in streams:
+            sid = int(s_obj.cuda_stream)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            if sid != io_sid:
+                for t in io_tensors:
+                    if t is not None and t.is_cuda:
+                        t.record_stream(s_obj)
+            if arena_mem is not None and arena_mem.is_cuda and sid != arena_sid:
+                arena_mem.record_stream(s_obj)
+
+    def _copy_graph_outputs(self, entry: _GraphEntry, dev, into):
         outputs = {}
+        out_shapes, sout = entry.out_shapes, entry.sout
         for name, dtype in self._outputs:
-            t = outputs[name] = self._alloc_output(name, dtype, self._out_shapes[name], dev, into)
+            t = outputs[name] = self._alloc_output(name, dtype, out_shapes[name], dev, into)
             if t.numel():
-                t.copy_(self._graph_out[name])
+                t.copy_(sout[name])
         return outputs
 
     def _tensor_ptr(self, t: torch.Tensor, dev) -> int:
@@ -562,36 +604,99 @@ class Engine:
             buf = self._zero_buf = torch.empty((16,), dtype=torch.uint8, device=dev)
         return buf.data_ptr()
 
-    def _try_capture_graph(self, feed: dict, shapes: dict, skey, stream: int, into, dev):
+    def _can_graph(self, shapes: dict, skey, stream: int, dev) -> bool:
+        has_ref_kv = "ref_kv" in shapes and len(shapes["ref_kv"]) >= 4 and shapes["ref_kv"][3] > 0
+        return (
+            self.use_cuda_graph
+            and CUDA_GRAPH
+            and not PROFILE
+            and not has_ref_kv
+            and dev.type == "cuda"
+            and skey not in self._graph_failed
+            and (stream == 0 or torch.cuda.current_stream(dev).cuda_stream == stream)
+        )
+
+    def _try_capture_graph(self, feed: dict, shapes: dict, skey, stream: int, into, dev, *, need_warmup: bool = False):
         ctx = self.context
         out_shapes = self._out_shapes
         for name, _ in self._outputs:
             if name not in out_shapes:
                 out_shapes[name] = tuple(ctx.get_tensor_shape(name))
         static_zeros = frozenset(name for name, _ in self._inputs if getattr(feed[name], "_trt_static_zero", False))
+        align = _GRAPH_ALIGN
         z_max = max((math.prod(shapes[n]) * dt.itemsize for n, dt in self._inputs if n in static_zeros), default=0)
-        io_need = (
-            sum(math.prod(shapes[n]) * dt.itemsize for n, dt in self._inputs if n not in static_zeros)
-            + z_max
-            + sum(math.prod(out_shapes[n]) * dt.itemsize for n, dt in self._outputs)
-        )
+        io_need = 0
+        for name, dt in self._inputs:
+            if name not in static_zeros:
+                nb = math.prod(shapes[name]) * dt.itemsize
+                if nb:
+                    io_need += (nb + align - 1) & ~(align - 1)
+        for name, dt in self._outputs:
+            nb = math.prod(out_shapes[name]) * dt.itemsize
+            if nb:
+                io_need += (nb + align - 1) & ~(align - 1)
+        if self._graphs and self._graphs_arena_version != self.arena.version:
+            self._drop_graph()
+        old_io = self._graph_io_slab.numel() if self._graph_io_slab is not None else 0
+        old_z = self._graph_zero_slab.numel() if self._graph_zero_slab is not None else 0
+        grow_io = io_need > old_io
+        grow_z = z_max > old_z
+        # Size slabs above small-tile needs (e.g. SWG tiles before full-frame + ~29 MiB SDXL deep output) so later
+        # larger shapes don't force a slab reallocation that invalidates earlier cached graphs.
+        hint_io = max(io_need, 32 << 20) if grow_io and io_need > 0 else io_need
+        hint_z = z_max
+        if grow_z and static_zeros:
+            z_stor = max((feed[n].untyped_storage().nbytes() for n in static_zeros), default=0)
+            hint_z = max(z_max, min(z_stor, 64 << 20))
+        new_io = max(old_io, hint_io)
+        new_z = max(old_z, hint_z)
         try:
-            if common.free(dev, trim=False) < io_need + (128 << 20):
+            avail = common.free(dev, trim=False)
+            min_need = (max(old_io, io_need) + max(old_z, z_max) - old_io - old_z if (grow_io or grow_z) else 0) + (128 << 20)
+            if avail < min_need and common.pooled():
+                common.trim()
+                avail = common.free(dev, trim=False)
+            if grow_io or grow_z:
+                if avail + old_io + old_z < new_io + new_z + (128 << 20):
+                    new_io, new_z = max(old_io, io_need), max(old_z, z_max)
+                    if avail + old_io + old_z < new_io + new_z + (128 << 20):
+                        return None
+            elif avail < (128 << 20):
                 return None
         except Exception:
             return None
-        sin = sout = zslab = g = None
+        sin = sout = g = None
         try:
-            if static_zeros and z_max > 0:
-                zslab = torch.zeros((z_max,), dtype=torch.uint8, device=dev)
-            sin = {}
+            caller_s = torch.cuda.current_stream(dev)
+            # Graphs on one Engine run sequentially, so all cached shapes share one aligned I/O slab and one zero slab.
+            if grow_io or grow_z:
+                self._graphs.clear()
+                if grow_io:
+                    self._graph_io_slab = None
+                    self._graph_io_slab = torch.empty((new_io,), dtype=torch.uint8, device=dev)
+                if grow_z:
+                    self._graph_zero_slab = None
+                    self._graph_zero_slab = torch.zeros((new_z,), dtype=torch.uint8, device=dev)
+                self._graph_alloc_stream = int(caller_s.cuda_stream)
+            io_slab = self._graph_io_slab
+            zslab = self._graph_zero_slab
+            sin, sout, off = {}, {}, 0
             for name, dtype in self._inputs:
-                if name in static_zeros and zslab is not None:
-                    nbytes = math.prod(shapes[name]) * dtype.itemsize
-                    sin[name] = zslab[:nbytes].view(dtype).view(shapes[name]) if nbytes else torch.empty(shapes[name], dtype=dtype, device=dev)
-                else:
+                nbytes = math.prod(shapes[name]) * dtype.itemsize
+                if not nbytes:
                     sin[name] = torch.empty(shapes[name], dtype=dtype, device=dev)
-            sout = {name: torch.empty(out_shapes[name], dtype=dtype, device=dev) for name, dtype in self._outputs}
+                elif name in static_zeros and zslab is not None:
+                    sin[name] = zslab[:nbytes].view(dtype).view(shapes[name])
+                else:
+                    sin[name] = io_slab[off : off + nbytes].view(dtype).view(shapes[name])
+                    off += (nbytes + align - 1) & ~(align - 1)
+            for name, dtype in self._outputs:
+                nbytes = math.prod(out_shapes[name]) * dtype.itemsize
+                if not nbytes:
+                    sout[name] = torch.empty(out_shapes[name], dtype=dtype, device=dev)
+                else:
+                    sout[name] = io_slab[off : off + nbytes].view(dtype).view(out_shapes[name])
+                    off += (nbytes + align - 1) & ~(align - 1)
             for name, _ in self._inputs:
                 if sin[name].numel() and name not in static_zeros:
                     sin[name].copy_(feed[name])
@@ -604,11 +709,16 @@ class Engine:
                 self._bound_ptrs[name] = ptr
             LOGGER.clear()
             g = torch.cuda.CUDAGraph()
-            self._graph_streams.clear()
-            caller_s = torch.cuda.current_stream(dev)
+            streams = set()
             with _non_default_stream(dev, stream) as run_stream:
                 exec_s = torch.cuda.current_stream(dev)
-                self._record_streams((caller_s, exec_s), (*sin.values(), *sout.values(), zslab, self._zero_buf, self.arena.memory), self._graph_streams)
+                self._record_graph_streams((caller_s, exec_s), streams)
+                if need_warmup:
+                    # After set_input_shape() on dynamic engines, TRT 11.5 Myelin calls cuStreamSynchronize() on the
+                    # first execute_async_v3(). Running that once outside capture warms Myelin and populates sout directly.
+                    if not ctx.execute_async_v3(run_stream):
+                        raise RuntimeError(LOGGER.errors[-1] if LOGGER.errors else "execute_async_v3 returned False during graph warmup")
+                    self._ctx_warm_key = skey
                 capturing = False
                 try:
                     g.capture_begin(capture_error_mode="thread_local")
@@ -619,54 +729,42 @@ class Engine:
                         g.capture_end()
                 if not ran:
                     raise RuntimeError(LOGGER.errors[-1] if LOGGER.errors else "execute_async_v3 returned False during capture")
-                g.replay()
-            self._graph, self._graph_key, self._graph_arena_version = g, skey, self.arena.version
-            self._graph_in, self._graph_out = sin, sout
-            self._graph_static_zeros = static_zeros
-            self._graph_zero_slab = zslab
-            return self._copy_graph_outputs(dev, into)
+                if not need_warmup:
+                    g.replay()
+            if len(self._graphs) >= self.MAX_GRAPHS and skey not in self._graphs:
+                self._graphs.pop(next(iter(self._graphs)))
+            entry = _GraphEntry(g, sin, sout, dict(out_shapes), static_zeros, streams)
+            self._graphs[skey] = entry
+            self._graphs_arena_version = self.arena.version
+            return self._copy_graph_outputs(entry, dev, into)
         except Exception as e:
-            g = sin = sout = zslab = None
+            g = sin = sout = None
             if len(self._graph_failed) >= 16:
                 self._graph_failed.clear()
             self._graph_failed.add(skey)
-            self._drop_graph()
+            if grow_io or grow_z or not self._graphs:
+                self._drop_graph()
             logger.debug(f"CUDA graph capture skipped for {os.path.basename(self.plan_path)} ({e}); using eager execution.")
             return None
 
     def _infer_prepared(self, feed: dict, shapes: dict, skey, profile: int, stream: int, into, dev) -> dict:
-        has_ref_kv = "ref_kv" in shapes and len(shapes["ref_kv"]) >= 4 and shapes["ref_kv"][3] > 0
-        can_graph = (
-            self.use_cuda_graph
-            and CUDA_GRAPH
-            and not PROFILE
-            and not has_ref_kv
-            and dev.type == "cuda"
-            and skey not in self._graph_failed
-            and (stream == 0 or torch.cuda.current_stream(dev).cuda_stream == stream)
-        )
-        if (
-            can_graph
-            and self._graph is not None
-            and self._graph_key == skey
-            and self._graph_arena_version == self.arena.version
-            and self.arena.memory is not None
-        ):
-            caller_s = torch.cuda.current_stream(dev)
-            sz = self._graph_static_zeros
-            for name, _ in self._inputs:
-                if name not in sz and feed[name].numel():
-                    self._graph_in[name].copy_(feed[name])
-            with _non_default_stream(dev, stream):
-                exec_s = torch.cuda.current_stream(dev)
-                if int(caller_s.cuda_stream) not in self._graph_streams or int(exec_s.cuda_stream) not in self._graph_streams:
-                    self._record_streams(
-                        (caller_s, exec_s),
-                        (*self._graph_in.values(), *self._graph_out.values(), self._graph_zero_slab, self._zero_buf, self.arena.memory),
-                        self._graph_streams,
-                    )
-                self._graph.replay()
-            return self._copy_graph_outputs(dev, into)
+        can_graph = self._can_graph(shapes, skey, stream, dev)
+        if can_graph and self._graphs and self._graphs_arena_version == self.arena.version and self.arena.memory is not None:
+            entry = self._graphs.get(skey)
+            if entry is not None:
+                if len(self._graphs) > 1:
+                    self._graphs[skey] = self._graphs.pop(skey)
+                caller_s = torch.cuda.current_stream(dev)
+                sz, sin = entry.static_zeros, entry.sin
+                for name, _ in self._inputs:
+                    if name not in sz and feed[name].numel():
+                        sin[name].copy_(feed[name])
+                with _non_default_stream(dev, stream):
+                    exec_s = torch.cuda.current_stream(dev)
+                    if int(caller_s.cuda_stream) not in entry.streams or int(exec_s.cuda_stream) not in entry.streams:
+                        self._record_graph_streams((caller_s, exec_s), entry.streams)
+                    entry.graph.replay()
+                return self._copy_graph_outputs(entry, dev, into)
 
         # Context creation and optimization-profile switches run on the execution stream; arena/output allocations
         # then run on PyTorch's current stream before the ready event so cudaMallocAsync orders them ahead of side.
@@ -680,11 +778,11 @@ class Engine:
             self.context.set_device_memory(memory.data_ptr(), memory.numel())
             self.memory_bound, self.bound_version = True, self.arena.version
         self._active_key = skey
-        if self._graph is not None and (self._graph_key != skey or self._graph_arena_version != self.arena.version):
+        if self._graphs and self._graphs_arena_version != self.arena.version:
             self._drop_graph()
 
-        if can_graph and self.ran and self._graph is None and self._graph_warmup_key == skey and not _bg_cuda_busy():
-            captured = self._try_capture_graph(feed, shapes, skey, stream, into, dev)
+        if can_graph and self.ran and skey in self._graph_seen and not _bg_cuda_busy():
+            captured = self._try_capture_graph(feed, shapes, skey, stream, into, dev, need_warmup=(self._ctx_warm_key != skey))
             if captured is not None:
                 return captured
 
@@ -707,7 +805,9 @@ class Engine:
                 ctx.set_tensor_address(name, ptr)
                 bound[name] = ptr
         if not stream and dev.type == "cuda":
-            self._record_streams((_exec_entry(dev)[0],), (*(feed[n] for n, _ in self._inputs), *outputs.values(), self._zero_buf, self.arena.memory))
+            side = _exec_entry(dev)[0]
+            arena_mem = self.arena.memory if self.arena.alloc_stream != int(side.cuda_stream) else None
+            self._record_streams((side,), (*(feed[n] for n, _ in self._inputs), *outputs.values(), self._zero_buf, arena_mem))
         LOGGER.clear()
         with _non_default_stream(dev, stream) as run_stream, (
             contextlib.nullcontext() if self.ran else self._taking("as it first ran")
@@ -715,11 +815,14 @@ class Engine:
             ran = ctx.execute_async_v3(run_stream)
         if not ran:
             raise RuntimeError("TensorRT inference failed" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
+        self._ctx_warm_key = skey
         if not self.ran:
             self.ran = True
             gpu.proven()
         if can_graph:
-            self._graph_warmup_key = skey
+            if len(self._graph_seen) >= 32:
+                self._graph_seen.clear()
+            self._graph_seen.add(skey)
         if PROFILE:
             torch.cuda.current_stream(dev).synchronize()
             with contextlib.suppress(Exception):
@@ -744,9 +847,9 @@ class Engine:
             shapes_key = tuple((name, shapes[name]) for name, _ in self._inputs)
             skey = (profile, shapes_key, tuple(zmask)) if zmask else (profile, shapes_key)
 
-            # Lazy twin IExecutionContext for rapid alternating shape pairs (A -> B -> A within a pass) such as MOSS
-            # unequal-length CFG or batched B=2 <-> B=1 CFG shortcuts, without spawning across separate Hires. fix passes.
-            if not self._is_twin and self.context is not None and self.ran:
+            # Captured multi-shape graphs run directly on this Engine; only use the lazy twin IExecutionContext for
+            # alternating shapes that cannot use CUDA graphs (e.g. MOSS ref_kv, PROFILE=1, CUDA_GRAPH=0).
+            if not self._is_twin and self.context is not None and self.ran and not self._can_graph(shapes, skey, stream, dev):
                 if skey == self._active_key:
                     self._calls_on_key += 1
                 else:
@@ -763,7 +866,7 @@ class Engine:
                     elif alternating and self._alt is None:
                         has_room = False
                         with contextlib.suppress(Exception):
-                            has_room = common.free(dev, trim=False) >= (256 << 20)
+                            has_room = common.free(dev, at_least=256 << 20) >= (256 << 20)
                         if has_room:
                             alt = self.twin()
                             try:
@@ -791,7 +894,6 @@ class _RefitSession:
 
     def __init__(self, engine: Engine, names: list, tensor_for):
         self.engine = engine
-        self.names = names
         self.tensor_for = tensor_for
         self.dev = common.device()
         self.source = getattr(tensor_for, "__self__", None)
@@ -800,6 +902,18 @@ class _RefitSession:
         self.has_fast_lora = self.can_pipe and has_methods("fast_lora", "apply_fast_lora")
         self.has_quant_api = self.can_pipe and has_methods("quantize_on_gpu")
         self.weight_set = set(engine.weight_names)
+        if self.can_pipe and len(names) < len(engine.weight_names):
+            want_bases = {quant.base_weight_name(n) for n in names if quant.is_any_scale_weight(n)}
+            if want_bases:
+                seen = set(names)
+                has_fn = getattr(self.source, "has", None)
+                extra = [
+                    w for w in engine.weight_names
+                    if w not in seen and quant.base_weight_name(w) in want_bases and (has_fn is None or has_fn(w))
+                ]
+                if extra:
+                    names = list(names) + extra
+        self.names = names
         self.names_set = set(names)
         self.quant_bases = {quant.weight_name_of_scale(n) for n in engine.weight_names if quant.is_weight_scale_weight(n)}
         self.done = set()
@@ -812,18 +926,24 @@ class _RefitSession:
     def _plan_staging(self):
         try:
             free_b = max(0, common.free(self.dev, trim=False))
-            if self.can_pipe and common.pooled() and free_b < (768 << 20):
-                common.trim()
-                free_b = max(0, common.free(self.dev, trim=False))
+            if self.can_pipe and common.pooled():
+                cached_b = 0
+                with contextlib.suppress(Exception):
+                    cached_b = torch.cuda.memory_reserved(self.dev) - torch.cuda.memory_allocated(self.dev)
+                if free_b < (768 << 20) or (free_b < (12 << 30) and cached_b >= (256 << 20)):
+                    common.trim()
+                    free_b = max(0, common.free(self.dev, trim=False))
         except Exception:
             free_b = 0
         self.device_budget = max(0, (free_b - (512 << 20)) // 2)
+        self.dma_budget = min(self.device_budget, 8 << 30)
         self.use_device = self.device_budget >= (128 << 20)
-        self.fast_map, gpu_buf_size, pin_size, self.use_dma = {}, 0, 0, False
+        self.fast_map, gpu_buf_size, pin_size, self.use_dma, self._dma_no_split = {}, 0, 0, False, False
         if not self.can_pipe:
             return staging.WeightStager(self.dev, 0, 0, dual_gpu=True)
         stage_dt = next((dt for _, dt in getattr(self.engine, "_outputs", ()) if dt in (torch.float16, torch.bfloat16)), None)
-        gpu_stage_sizes, pin_stage_sizes, dma_pin_sizes, dma_count, conv4d_count = [], [], [], 0, 0
+        gpu_stage_sizes, pin_stage_sizes, dma_pin_sizes = [], [], []
+        dma_count = conv4d_count = 0
         for n in self.names:
             if quant.is_any_scale_weight(n):
                 continue
@@ -857,9 +977,16 @@ class _RefitSession:
             if vram_cap >= (4 << 20):
                 gpu_buf_size = min(max_cap, max(gpu_stage_sizes), vram_cap)
                 pin_size = min(gpu_buf_size, max(pin_stage_sizes)) if pin_stage_sizes else 0
-        # Conv2d UNets (SDXL/SD1.5) reformat 4D kernels on CPU in TensorRT, where single-pass HOST_async refit
-        # beats DEVICE refit; GEMM-dominated DiTs (Anima/MOSS/Flux) gain 1.4-1.6x from pinned-DMA DEVICE refit.
-        self.use_dma = DMA_REFIT and self.use_device and self.dev.type == "cuda" and conv4d_count < 4 and dma_count >= 2
+        # GEMM-dominated DiTs gain across chunks from pinned-DMA DEVICE refit; Conv2d UNets (SDXL) gain on TRT 11.5
+        # without extra refit passes by spilling any per-chunk overflow beyond dma_budget to HOST.
+        self._dma_no_split = conv4d_count >= 4
+        self.use_dma = (
+            DMA_REFIT
+            and self.use_device
+            and self.dev.type == "cuda"
+            and dma_count >= 2
+            and (not self._dma_no_split or self.dma_budget >= (512 << 20))
+        )
         if self.use_dma and dma_pin_sizes:
             pin_size = max(pin_size, min(staging._PIN_POOL_CAP, max(dma_pin_sizes)))
         return staging.WeightStager(self.dev, gpu_buf_size, pin_size, dual_gpu=True, dma=self.use_dma)
@@ -936,6 +1063,8 @@ class _RefitSession:
             self._bind(name, proto, t, trt.TensorLocation.HOST)
 
     def _act_scale_kind(self, name):
+        if quant.is_fmha_scale_weight(name):
+            return quant.FP8
         w_name = quant.base_weight_name(name)
         if w_name not in self.weight_set:
             t_name = quant.transposed_weight_name(w_name)
@@ -1056,7 +1185,10 @@ class _RefitSession:
                         logger.debug(f"Couldn't set the refitter's {setting}: {e}")
             LOGGER.clear()
             host_items, dma_items, gpu_items = [], [], []
-            est_device, dma_budget = 0, min(self.device_budget, 4 << 30)
+            est_device, dma_budget = 0, self.dma_budget
+            if self.use_dma and pos > 0:
+                with contextlib.suppress(Exception):
+                    dma_budget = min(dma_budget, max(0, (common.free(self.dev, trim=False) - (768 << 20)) // 2))
 
             def _take_device(nb: int) -> bool:
                 nonlocal est_device
@@ -1067,11 +1199,16 @@ class _RefitSession:
                 est_device += nb
                 return True
 
-            while pos < len(self.names) and len(self.seen_in_chunk) < max_weights:
+            last_base = None
+            while pos < len(self.names):
                 name = self.names[pos]
                 if name in self.done or name in self.seen_in_chunk:
                     pos += 1
                     continue
+                base_key = quant.base_weight_name(name)
+                if len(self.seen_in_chunk) >= max_weights and base_key != last_base:
+                    break
+                last_base = base_key
                 if quant.is_act_scale_weight(name):
                     s_proto = self.refitter.get_weights_prototype(name)
                     host_items.append((name, s_proto, torch_dtype(s_proto.dtype)))
@@ -1120,9 +1257,13 @@ class _RefitSession:
                     and (self.stager.pin_nb >= nb or b.is_pinned())
                 ):
                     if est_device > 0 and est_device + nb > dma_budget:
-                        break
-                    est_device += nb
-                    dma_items.append((name, proto, b))
+                        if self._dma_no_split:
+                            host_items.append((name, proto, dt))
+                        else:
+                            break
+                    else:
+                        est_device += nb
+                        dma_items.append((name, proto, b))
                 else:
                     host_items.append((name, proto, dt))
                 self.seen_in_chunk.add(name)
@@ -1185,7 +1326,11 @@ class _RefitSession:
                     self.seen_in_chunk.add(name)
                 self._flush()
             self.done.update(self.seen_in_chunk)
-            use_async = ASYNC_REFIT and self.dev.type == "cuda" and callable(getattr(self.refitter, "refit_cuda_engine_async", None))
+            use_async = (
+                ASYNC_REFIT
+                and self.dev.type == "cuda"
+                and callable(getattr(self.refitter, "refit_cuda_engine_async", None))
+            )
             if use_async:
                 try:
                     if has_dma and self.stager.copy_stream is not None:
@@ -1215,6 +1360,30 @@ class _RefitSession:
             raise RuntimeError("Refitting the engine failed" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
         return pos
 
+    @staticmethod
+    def _order_chunk_weights(names: list) -> list:
+        # Keep each layer's weight + quant/act scales adjacent and co-locate shared-input conditioning projections
+        # (fused into one TRT Myelin subgraph across blocks) so chunked refit avoids cross-chunk missing-weight pulls.
+        by_base = {}
+        for n in names:
+            by_base.setdefault(quant.base_weight_name(n), []).append(n)
+        clusters = {}
+        for b, ws in by_base.items():
+            raw = b[len(quant.FUSED_PREFIX):].split(quant.FUSED_SEP)[0] if b.startswith(quant.FUSED_PREFIX) else b
+            if ".emb_layers.1." in raw:
+                ck = "__shared_emb__"
+            elif ".attn2.to_k." in raw or ".attn2.to_v." in raw:
+                ck = "__shared_attn2_kv__"
+            elif ".cross_attn.k_proj." in raw or ".cross_attn.v_proj." in raw:
+                ck = "__shared_cross_kv__"
+            elif ".adaln_modulation" in raw.lower():
+                ck = "__shared_adaln__"
+            else:
+                parts = raw.split(".")
+                ck = ".".join(parts[:5]) if len(parts) >= 5 else ".".join(parts[:3])
+            clusters.setdefault(ck, []).extend(ws)
+        return [n for ws in clusters.values() for n in ws]
+
     def run(self) -> float:
         with common.on_device(self.dev):
             with gpu.synced_free(self.dev):
@@ -1222,12 +1391,13 @@ class _RefitSession:
                     if other.engine is self.engine.engine:
                         other._drop_context()
             start = time.perf_counter()
+            self.stager = self._plan_staging()
             if gpu.backend() == "cudaMallocAsync" and len(self.names) > self.engine.ASYNC_REFIT_CHUNK:
+                self.names = self._order_chunk_weights(self.names)
                 n_chunks = math.ceil(len(self.names) / self.engine.ASYNC_REFIT_CHUNK)
                 max_weights = math.ceil(len(self.names) / n_chunks)
             else:
                 max_weights = len(self.names)
-            self.stager = self._plan_staging()
             pos = 0
             try:
                 with self.engine._taking(), gpu.refit_pool():

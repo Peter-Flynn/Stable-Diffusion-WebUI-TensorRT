@@ -94,16 +94,17 @@ def fast_weightless_export():
 
 
 def _attention(q, k, v, mask=None, upcast=False, scale=None):
-    # Exported as plain matmul + softmax, which TensorRT fuses into FMHA. On FP16, q and k are each multiplied by
-    # sqrt(scale) so q.k can't overflow; BF16/FP32 have 8-bit exponents so post-scaling lets TRT fuse scale into FMHA.
+    # Exported as plain matmul + softmax, which TensorRT fuses into FMHA (_gemm_mha_v2 accumulates Q@K^T*sc in FP32).
+    # Post-scaling lets TRT fuse scale into FMHA on FP16 too (eliminating Q/K TranReshTranMul); keep pre-scaling only
+    # for masked FP16 attention where TRT may fall back to unfused FP16 matmul.
     sc = scale if scale is not None else 1 / math.sqrt(q.shape[-1])
     if upcast:
         q, k = q.float(), k.float()
-    if q.dtype in (torch.bfloat16, torch.float32):
-        scores = torch.matmul(q, k.transpose(-2, -1)) * sc
-    else:
+    if mask is not None and q.dtype == torch.float16:
         root = math.sqrt(sc)
         scores = torch.matmul(q * root, (k * root).transpose(-2, -1))
+    else:
+        scores = torch.matmul(q, k.transpose(-2, -1)) * sc
     if mask is not None:
         scores = scores.masked_fill(~mask, float("-inf")) if mask.dtype == torch.bool else scores + mask
     probs = scores.softmax(-1)
@@ -161,9 +162,28 @@ def _fp32_group_norm(input, num_groups, weight=None, bias=None, eps=1e-5):
     return y.to(input.dtype)
 
 
+def _fp32_group_norm_nhwc(input, num_groups, weight=None, bias=None, eps=1e-5):
+    # FP8 Conv2d executes inside NHWC Myelin subgraphs where NCHW reshape(B, G, -1) forces double NHWC<->NCHW Moves;
+    # permuting to [B, H, W, C] -> [B, HW, G, D] stays zero-copy NHWC and avoids __myl_Gnor.
+    if input.ndim != 4:
+        return _fp32_group_norm(input, num_groups, weight, bias, eps)
+    xh = input.permute(0, 2, 3, 1)
+    y = xh.float().reshape(input.shape[0], -1, num_groups, int(input.shape[1]) // num_groups)
+    mean = y.mean(dim=(1, 3), keepdim=True)
+    diff = y - mean
+    var = (diff * diff).mean(dim=(1, 3), keepdim=True)
+    y = (diff * torch.rsqrt(var + eps)).reshape_as(xh)
+    if weight is not None:
+        y = y * weight.float()
+    if bias is not None:
+        y = y + bias.float()
+    return y.to(input.dtype).permute(0, 3, 1, 2)
+
+
 @contextlib.contextmanager
-def _traceable_attention():
-    swaps = [(F, "scaled_dot_product_attention", _sdpa), (F, "group_norm", _fp32_group_norm)]
+def _traceable_attention(*, nhwc_group_norm: bool = False):
+    gn = _fp32_group_norm_nhwc if nhwc_group_norm else _fp32_group_norm
+    swaps = [(F, "scaled_dot_product_attention", _sdpa), (F, "group_norm", gn)]
     originals = [(owner, name, getattr(owner, name)) for owner, name, _ in swaps]
     for owner, name, fn in swaps:
         setattr(owner, name, fn)
@@ -276,6 +296,20 @@ def _weightless_graph(
     if len(kept_inputs) != len(graph.input):
         del graph.input[:]
         graph.input.extend(kept_inputs)
+
+    if any(n.domain == "trt_ext" for n in graph.node):
+        for n in graph.node:
+            if n.domain == "trt_ext":
+                n.domain = ""
+        kept_ops = [imp for imp in model.opset_import if imp.domain != "trt_ext"]
+        del model.opset_import[:]
+        model.opset_import.extend(kept_ops)
+        model.ir_version = max(model.ir_version, 11)
+        for imp in model.opset_import:
+            if imp.domain in ("", "ai.onnx") and imp.version < 23:
+                if imp.version < 18:
+                    quant._upgrade_opset17_nodes(graph)
+                imp.version = 23
 
     if quantize_precision and quant.is_quantized_precision(quantize_precision):
         quant.quantize_onnx_graph(model, quantize_precision, act_dtype or torch.bfloat16, shapes=shapes, arch=arch)
@@ -433,12 +467,12 @@ def _finalize_onnx_pair(
 
 
 def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -> dict:
-    from ..dit import specs as dit_specs
+    from ..dit import models as dit_models, specs as dit_specs
 
     spec = dit_specs.spec_for(arch.kind)
     if spec is None:
         raise ValueError(f"Unsupported DiT kind {arch.kind!r}")
-    act_dtype = quant.compute_dtype(precision)
+    act_dtype = quant.compute_dtype(precision, arch=arch)
     trace_dev = _trace_device(device, "DiT")
     model = _randomize(compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype, shared=True), trace_dev)
     onnx_path = os.path.join(folder, "unet.onnx")
@@ -448,8 +482,9 @@ def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -
     dit_core_info = cd_sample = shallow_model = None
     axes_full = dict(axes)
 
+    use_op23 = precision == quant.BF16 and arch.kind in ("anima", "moss_image")
     logger.info(f"Exporting the {arch.name} DiT to ONNX ({quant.LABELS.get(precision, precision)}).")
-    with _traceable_attention(), fast_weightless_export(), quiet_warnings():
+    with _traceable_attention(), dit_models.opset23_context(use_op23), fast_weightless_export(), quiet_warnings():
         if want_shallow:
             try:
                 _, cd_sample = spec.trace_forward(model, *inputs, attn_fn=_optimized_attention, core_mode="full")
@@ -526,7 +561,7 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, precision: str = 
     prec = precision or store.active_precision(arch, patcher)
     if arch.is_dit:
         return _export_dit_onnx(arch, patcher, folder, device, prec)
-    act_dtype = quant.compute_dtype(prec)
+    act_dtype = quant.compute_dtype(prec, arch=arch)
     q_prec = prec if quant.is_quantized_precision(prec) else None
     trace_dev = _trace_device(device, "UNet")
     unet = _randomize(compat.fresh_unet(unet_config(patcher), trace_dev, act_dtype, shared=True), trace_dev)
@@ -545,7 +580,7 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, precision: str = 
     unet_model = shallow_model = None
     ctrl_slots = []
     full_names = list(names)
-    with _traceable_attention(), fast_weightless_export(), quiet_warnings():
+    with _traceable_attention(nhwc_group_norm=q_prec == quant.FP8), fast_weightless_export(), quiet_warnings():
         try:
             deep, ctrl_slots = speed.probe_control_slots(unet, *inputs)
             scale = inputs[0].shape[2] // deep.shape[2]
@@ -615,6 +650,7 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, precision: str = 
                     raise
         try:
             if shallow:
+                F.group_norm = _fp32_group_norm  # shallow UNet stays FP16 (NCHW GroupNorm avoids NHWC overhead)
                 unet.forward = types.MethodType(_as_shallow, unet)
                 shallow_model = _export_onnx_mem(
                     unet, (*inputs, deep, *fresh.example_inputs(inputs[0], info["latent_channels"])), input_names=names + ["deep", *fresh.INPUTS],

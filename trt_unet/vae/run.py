@@ -989,27 +989,63 @@ def _get_triton_softmax():
                 p = tl.where(mask, tl.math.exp2(x - m), 0.0)
                 tl.store(base + cols, p / tl.sum(p, 0), mask=mask)
 
+            # Normalizes each K-block's probabilities to sum to 1 so FP16 V @ P^T stays bounded by max|V| (zero overflow).
             @triton.jit
-            def _softmax_2pass(X, stride_b, stride_row, N, scale_log2, BLOCK_N: tl.constexpr):
+            def _online_softmax_block(
+                S, stride_b, stride_row, M, L, Alpha, Beta, ml_sb, N, scale_log2,
+                IS_FIRST: tl.constexpr, BLOCK_N: tl.constexpr,
+            ):
                 row, batch = tl.program_id(0).to(tl.int64), tl.program_id(1).to(tl.int64)
-                base = X + batch * stride_b + row * stride_row
-                m, l = -float("inf"), 0.0
-                for off in range(0, N, BLOCK_N):
-                    cols = off + tl.arange(0, BLOCK_N)
-                    mask = cols < N
-                    x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale_log2
-                    m_new = tl.maximum(m, tl.max(x, 0))
-                    prev = tl.where(m > -float("inf"), l * tl.math.exp2(m - m_new), 0.0)
-                    l = prev + tl.sum(tl.where(mask, tl.math.exp2(x - m_new), 0.0), 0)
-                    m = m_new
-                inv_l = 1.0 / l
-                for off in range(0, N, BLOCK_N):
-                    cols = off + tl.arange(0, BLOCK_N)
-                    mask = cols < N
-                    x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale_log2
-                    tl.store(base + cols, tl.math.exp2(x - m) * inv_l, mask=mask)
+                base = S + batch * stride_b + row * stride_row
+                cols = tl.arange(0, BLOCK_N)
+                mask = cols < N
+                x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale_log2
+                m_cur = tl.max(x, 0)
+                p_raw = tl.math.exp2(x - m_cur)
+                l_cur = tl.sum(tl.where(mask, p_raw, 0.0), 0)
+                tl.store(base + cols, (p_raw / l_cur).to(S.dtype.element_ty), mask=mask)
+                ml_idx = batch * ml_sb + row
+                if IS_FIRST:
+                    tl.store(M + ml_idx, m_cur)
+                    tl.store(L + ml_idx, l_cur)
+                    tl.store(Beta + ml_idx, l_cur)
+                else:
+                    m_old = tl.load(M + ml_idx)
+                    l_old = tl.load(L + ml_idx)
+                    m_new = tl.maximum(m_old, m_cur)
+                    alpha = tl.math.exp2(m_old - m_new)
+                    beta = l_cur * tl.math.exp2(m_cur - m_new)
+                    tl.store(M + ml_idx, m_new)
+                    tl.store(L + ml_idx, l_old * alpha + beta)
+                    tl.store(Alpha + ml_idx, alpha)
+                    tl.store(Beta + ml_idx, beta)
 
-            _triton_softmax = (triton, _softmax_1pass, _softmax_2pass)
+            @triton.jit
+            def _acc_update(
+                Acc, Tmp, Alpha, Beta, sb, sc, sr, ml_sb, R,
+                IS_FIRST: tl.constexpr, IS_LAST: tl.constexpr,
+                L, Out, osb, osc, osr, BLOCK_R: tl.constexpr,
+            ):
+                pid_r = tl.program_id(0).to(tl.int64)
+                pid_c = tl.program_id(1).to(tl.int64)
+                pid_b = tl.program_id(2).to(tl.int64)
+                offs_r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+                mask = offs_r < R
+                idx = pid_b * sb + pid_c * sc + offs_r * sr
+                ml_idx = pid_b * ml_sb + offs_r
+                tmp = tl.load(Tmp + idx, mask=mask, other=0.0).to(tl.float32)
+                beta = tl.load(Beta + ml_idx, mask=mask, other=1.0)
+                if IS_FIRST:
+                    acc = tmp * beta
+                else:
+                    acc = tl.load(Acc + idx, mask=mask, other=0.0) * tl.load(Alpha + ml_idx, mask=mask, other=1.0) + tmp * beta
+                if IS_LAST:
+                    oidx = pid_b * osb + pid_c * osc + offs_r * osr
+                    tl.store(Out + oidx, (acc / tl.load(L + ml_idx, mask=mask, other=1.0)).to(Out.dtype.element_ty), mask=mask)
+                else:
+                    tl.store(Acc + idx, acc, mask=mask)
+
+            _triton_softmax = (triton, _softmax_1pass, _online_softmax_block, _acc_update)
             return _triton_softmax
         except Exception:
             _triton_softmax = False
@@ -1022,7 +1058,7 @@ def is_warming() -> bool:
 
 
 def prewarm(dtype=None):
-    # Hide Triton's one-time package hash (~1.15s) and compilation of our two BLOCK_N=4096 softmax kernels behind
+    # Hide Triton's one-time package hash (~1.15s) and compilation of our VAE attention kernels behind
     # UNet sampling, ONLY when a compatible TRT VAE engine is actually built on disk.
     global _warming
     if not torch.cuda.is_available():
@@ -1069,12 +1105,15 @@ def _prewarm(device, dtype, key):
         kernels = _get_triton_softmax()
         if kernels is None:
             return
-        _, one_pass, two_pass = kernels
+        _, one_pass, online_sm, acc_upd = kernels
         with common.on_device(device):
             scores = torch.empty(16, device=device, dtype=dtype)
-            # Warm only the two BLOCK_N=4096 configs _bmm_attention actually launches (2-pass for >4096px, 1-pass for <=4096px).
-            for kernel, block, warps in ((two_pass, 4096, 8), (one_pass, 4096, 8)):
-                kernel.warmup(scores, 1024 * block, block, block, 1.0, BLOCK_N=block, num_warps=warps, grid=(1, 1))
+            f32 = torch.empty(16, device=device, dtype=torch.float32)
+            one_pass.warmup(scores, 1024 * 4096, 4096, 4096, 1.0, BLOCK_N=4096, num_warps=8, grid=(1, 1))
+            for is_first in (True, False):
+                online_sm.warmup(scores, 2048 * 4096, 4096, f32, f32, f32, f32, 2048, 4096, 1.0, IS_FIRST=is_first, BLOCK_N=4096, num_warps=8, grid=(1, 1))
+            for is_first, is_last in ((True, False), (False, False), (False, True)):
+                acc_upd.warmup(f32, scores, f32, f32, 512 * 2048, 2048, 1, 2048, 2048, IS_FIRST=is_first, IS_LAST=is_last, L=f32, Out=scores, osb=512 * 2048, osc=2048, osr=1, BLOCK_R=256, num_warps=4, grid=(1, 1, 1))
     except Exception as e:
         logger.debug(f"Couldn't warm up the VAE attention's Triton kernels: {e}")
     finally:
@@ -1091,8 +1130,8 @@ def _await_prewarm():
 
 
 def _bmm_attention(q, k, v):
-    # Head dim >= 384 exceeds FlashAttention/cuDNN limits (256); chunked cuBLAS bmm + in-place Triton softmax avoids
-    # a separate probs buffer (2-3x less peak VRAM), with pure PyTorch bmm+softmax fallback.
+    # Head dim >= 384 exceeds FlashAttention/cuDNN limits (256). For N > 4096, tile K/V in 4096-col L2-resident blocks
+    # with 1-pass Triton online softmax + cuBLAS bmm (avoids streaming N*N scores through HBM); <=4096 uses 1-pass.
     b, c, h, w = q.shape
     n, scale = h * w, c ** -0.5
     budget = 256 << 20
@@ -1125,11 +1164,18 @@ def _bmm_attention(q, k, v):
                 scores_buf = s = None
                 return None
 
+    def _disable_triton(e):
+        global _triton_softmax
+        with _triton_lock:
+            _triton_softmax = False
+        logger.debug(f"Triton VAE attention softmax unavailable ({e}); falling back to PyTorch.")
+        raise _TritonFailed() from None
+
     q_prescaled = False
     _await_prewarm()
     kernels = _get_triton_softmax()
     if kernels is not None:
-        triton_mod, k1, k2 = kernels
+        triton_mod, k1, online_sm, acc_upd = kernels
         # BF16 has FP32 exponent range so scale fuses into Triton; FP16 pre-scales q in-place before bmm.
         if q.dtype == torch.bfloat16:
             q_mat, k_scale_log2 = q.reshape(b, c, n).transpose(1, 2), scale * _LOG2E
@@ -1137,31 +1183,94 @@ def _bmm_attention(q, k, v):
             q.mul_(scale)
             q_prescaled = True
             q_mat, k_scale_log2 = q.reshape(b, c, n).transpose(1, 2), _LOG2E
-        # Cap 1-pass Triton softmax at BLOCK_N<=4096 so 1024px+ shares the fast-compiling 2-pass BLOCK_N=4096 kernel.
-        one_pass_bn = max(16, triton_mod.next_power_of_2(n)) if n <= 4096 else 0
-        one_pass_nw = 8 if one_pass_bn >= 4096 else 4
 
-        def triton_step(s, dst):
-            rows = s.shape[1]
-            try:
-                if one_pass_bn:
-                    k1[(rows, b)](s, s.stride(0), s.stride(1), n, k_scale_log2, BLOCK_N=one_pass_bn, num_warps=one_pass_nw)
-                else:
-                    k2[(rows, b)](s, s.stride(0), s.stride(1), n, k_scale_log2, BLOCK_N=4096, num_warps=8)
-            except torch.cuda.OutOfMemoryError:
-                raise
-            except Exception as e:
-                global _triton_softmax
-                with _triton_lock:
-                    _triton_softmax = False
-                logger.debug(f"Triton VAE attention softmax unavailable ({e}); falling back to PyTorch.")
-                raise _TritonFailed() from None
-            torch.bmm(v_mat, s.transpose(1, 2), out=dst)
+        if n <= 4096:
+            one_pass_bn = max(16, triton_mod.next_power_of_2(n))
+            one_pass_nw = 8 if one_pass_bn >= 4096 else 4
 
-        with common.on_device(q.device):
-            res = run_chunked(1, q_mat, triton_step)
-        if res is not None:
-            return res
+            def triton_1pass(s, dst):
+                try:
+                    k1[(s.shape[1], b)](s, s.stride(0), s.stride(1), n, k_scale_log2, BLOCK_N=one_pass_bn, num_warps=one_pass_nw)
+                except torch.cuda.OutOfMemoryError:
+                    raise
+                except Exception as e:
+                    _disable_triton(e)
+                torch.bmm(v_mat, s.transpose(1, 2), out=dst)
+
+            with common.on_device(q.device):
+                res = run_chunked(1, q_mat, triton_1pass)
+            if res is not None:
+                return res
+        else:
+            kc = 4096
+            row_bytes = b * (kc * q.element_size() + c * (4 + q.element_size()) + 16)
+            raw_q = budget // max(1, row_bytes)
+            q_chunk = min(2048, n, (raw_q // 64 * 64) if raw_q >= 64 else max(1, raw_q))
+            tries = list(dict.fromkeys(min(q_chunk, x) for x in (q_chunk, 1024, 512, 256, 64, 16, 4, 1)))
+            n_kblocks = (n + kc - 1) // kc
+            res = None
+            with common.on_device(q.device):
+                for idx, qc in enumerate(tries):
+                    s_buf = acc_buf = tmp_buf = m_buf = l_buf = alpha_buf = beta_buf = None
+                    try:
+                        s_buf = torch.empty((b, qc, kc), device=q.device, dtype=q.dtype)
+                        acc_buf = torch.empty((b, c, qc), device=q.device, dtype=torch.float32)
+                        tmp_buf = torch.empty((b, c, qc), device=q.device, dtype=q.dtype)
+                        m_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
+                        l_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
+                        alpha_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
+                        beta_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
+                        for i in range(0, n, qc):
+                            j = min(i + qc, n)
+                            rows = j - i
+                            qi, oi = q_mat[:, i:j], out[:, :, i:j]
+                            acc, tmp = acc_buf[:, :, :rows], tmp_buf[:, :, :rows]
+                            grid_acc = (triton_mod.cdiv(rows, 256), c, b)
+                            for bi_k, k0 in enumerate(range(0, n, kc)):
+                                k1_end = min(k0 + kc, n)
+                                cols = k1_end - k0
+                                s = s_buf[:, :rows, :cols]
+                                torch.bmm(qi, k_mat[:, :, k0:k1_end], out=s)
+                                is_first = bi_k == 0
+                                is_last = bi_k == n_kblocks - 1
+                                try:
+                                    online_sm[(rows, b)](
+                                        s, s.stride(0), s.stride(1),
+                                        m_buf, l_buf, alpha_buf, beta_buf, m_buf.stride(0),
+                                        cols, k_scale_log2,
+                                        IS_FIRST=is_first, BLOCK_N=kc, num_warps=8,
+                                    )
+                                except torch.cuda.OutOfMemoryError:
+                                    raise
+                                except Exception as e:
+                                    _disable_triton(e)
+                                torch.bmm(v_mat[:, :, k0:k1_end], s.transpose(1, 2), out=tmp)
+                                try:
+                                    acc_upd[grid_acc](
+                                        acc, tmp, alpha_buf, beta_buf,
+                                        acc.stride(0), acc.stride(1), acc.stride(2), alpha_buf.stride(0),
+                                        rows,
+                                        IS_FIRST=is_first, IS_LAST=is_last, L=l_buf, Out=oi,
+                                        osb=oi.stride(0), osc=oi.stride(1), osr=oi.stride(2),
+                                        BLOCK_R=256, num_warps=4,
+                                    )
+                                except torch.cuda.OutOfMemoryError:
+                                    raise
+                                except Exception as e:
+                                    _disable_triton(e)
+                        res = out.reshape(b, c, h, w)
+                        break
+                    except torch.cuda.OutOfMemoryError as e:
+                        s_buf = acc_buf = tmp_buf = m_buf = l_buf = alpha_buf = beta_buf = None
+                        if idx == len(tries) - 1:
+                            raise
+                        common.clear_traceback(e)
+                        torch.cuda.empty_cache()
+                    except _TritonFailed:
+                        s_buf = acc_buf = tmp_buf = m_buf = l_buf = alpha_buf = beta_buf = None
+                        break
+            if res is not None:
+                return res
 
     q_scaled = (q if q_prescaled else q.mul_(scale)).reshape(b, c, n).transpose(1, 2)
     return run_chunked(2, q_scaled, lambda s, dst: torch.bmm(v_mat, s.softmax(dim=-1).transpose(1, 2), out=dst))
@@ -1182,11 +1291,129 @@ def _attention(model: VaeModel, vae, q, k, v, encoding: bool = False, out_scale:
     return (out.float() * out_scale).to(model.record.dtype) if out_scale != 1.0 else out.to(model.record.dtype)
 
 
+_FINISH_CHUNK_BYTES = 16 << 20
+
+
+def _hint_hugepage(t: torch.Tensor):
+    if not os.name == "posix" or not t.is_cpu:
+        return
+    with contextlib.suppress(Exception):
+        from ..engine import refits
+
+        if not hasattr(refits._libc(), "madvise"):
+            return
+        ptr, nbytes, page = t.data_ptr(), t.numel() * t.element_size(), refits.PAGE
+        start = (ptr + page - 1) & ~(page - 1)
+        end = (ptr + nbytes) & ~(page - 1)
+        if end > start:
+            refits._libc().madvise(start, end - start, refits._MADV_HUGEPAGE)
+
+
+def _finish_output_pipelined(vae, image, device, out_dev, out):
+    # Double-buffered pinned D2H + 2-thread CPU copy overlaps GPU process_output/PCIe DMA with Linux page-fault+memcpy
+    # while bounding GPU temp VRAM to one ~16 MiB chunk (~5.6x faster at 2048x2944: 56 ms -> 10 ms).
+    b, c, h, w = image.shape
+    row_bytes = b * w * c * 4
+    total_bytes = h * row_bytes
+    chunk_rows = min(h, max(1, _FINISH_CHUNK_BYTES // max(1, row_bytes)))
+    chunk_elems = b * chunk_rows * w * c
+    need = chunk_elems * (12 if image.dtype == torch.float32 else 16) + (64 << 20)
+    if common.free(device, at_least=need) < need:
+        return None
+    slot_bytes = chunk_elems * 4
+    n_slots = 2 if chunk_rows < h else 1
+    slab = strips._host_slab(n_slots * slot_bytes)
+    if strips._pinned.get("kind") == "pageable":
+        return None
+    if out is not None:
+        if tuple(out.shape) != (b, h, w, c) or out.dtype != torch.float32:
+            return None
+        dst = out
+    else:
+        dst = torch.empty((b, h, w, c), device=out_dev, dtype=torch.float32)
+        if total_bytes >= (8 << 20):
+            _hint_hugepage(dst)
+    slots = [slab[i * slot_bytes : (i + 1) * slot_bytes].view(torch.float32) for i in range(n_slots)]
+    chunks = [(r0, min(r0 + chunk_rows, h)) for r0 in range(0, h, chunk_rows)]
+    compute_stream = torch.cuda.current_stream(device)
+    copy_stream = _copy_stream(device)
+    pool = None
+    if total_bytes >= (16 << 20):
+        from ..engine import refits
+
+        pool = refits._work_pool()
+    events = [None, None]
+    prev_fut = None
+
+    def launch(k: int) -> bool:
+        r0, r1 = chunks[k]
+        nr = r1 - r0
+        slot = k & 1 if n_slots > 1 else 0
+        g = vae.process_output(image[:, :, r0:r1, :].float()).movedim(1, -1).contiguous()
+        if k == 0 and (tuple(g.shape) != (b, nr, w, c) or g.dtype != torch.float32):
+            return False
+        pin = slots[slot][: b * nr * w * c].view(b, nr, w, c)
+        ev_g = torch.cuda.Event()
+        ev_g.record(compute_stream)
+        with torch.cuda.stream(copy_stream):
+            copy_stream.wait_event(ev_g)
+            pin.copy_(g, non_blocking=True)
+            g.record_stream(copy_stream)
+            ev_d = torch.cuda.Event()
+            ev_d.record(copy_stream)
+        events[slot] = (ev_d, pin, r0, r1)
+        return True
+
+    in_inf = torch.is_inference_mode_enabled()
+
+    def _copy_worker(pin_t, base: int, end: int):
+        with torch.inference_mode(in_inf):
+            dst[:, base:end].copy_(pin_t[:, : end - base])
+
+    ok = False
+    try:
+        if not launch(0):
+            return None
+        for k in range(len(chunks)):
+            slot = k & 1 if n_slots > 1 else 0
+            ev_d, pin, r0, r1 = events[slot]
+            ev_d.synchronize()
+            if prev_fut is not None:
+                prev_fut.result()
+                prev_fut = None
+            if k + 1 < len(chunks):
+                launch(k + 1)
+            nr = r1 - r0
+            if pool is not None and nr >= 2:
+                mid = nr // 2
+                prev_fut = pool.submit(_copy_worker, pin, r0, r0 + mid)
+                dst[:, r0 + mid : r1].copy_(pin[:, mid:nr])
+            else:
+                dst[:, r0:r1].copy_(pin)
+        if prev_fut is not None:
+            prev_fut.result()
+            prev_fut = None
+        ok = True
+        return dst
+    finally:
+        if prev_fut is not None:
+            with contextlib.suppress(Exception):
+                prev_fut.result()
+        if not ok:
+            with contextlib.suppress(Exception):
+                copy_stream.synchronize()
+
+
 def _finish_output(vae, image, device, *, out=None):
     out_dev = torch.device(vae.output_device)
+    if out_dev.type == "cpu" and image.is_cuda and image.ndim == 4 and image.numel() * 4 >= (4 << 20):
+        with contextlib.suppress(torch.cuda.OutOfMemoryError):
+            piped = _finish_output_pipelined(vae, image, device, out_dev, out)
+            if piped is not None:
+                return piped
     if out_dev.type != "cuda" and image.is_cuda:
         need = image.numel() * (12 if image.dtype == torch.float32 else 16) + (128 << 20)
-        if common.free(device, trim=False) >= need:
+        if common.free(device, at_least=need) >= need:
             with contextlib.suppress(torch.cuda.OutOfMemoryError):
                 gpu_out = vae.process_output(image.float()).movedim(1, -1).contiguous()
                 if out is not None:
@@ -1209,6 +1436,75 @@ def _finish_encode_latent(vae, fsm, raw):
     return compat.vae_from_latent(vae, reg.to(out_dev).float())
 
 
+def _encode_in_pipelined(vae, chunk, device, dtype, wscale: float):
+    b, c, h, w = chunk.shape
+    bhwc = chunk.movedim(1, -1)
+    if not bhwc.is_contiguous():
+        return None
+    elem_bytes = chunk.element_size()
+    row_bytes = b * w * c * elem_bytes
+    chunk_rows = min(h, max(1, _FINISH_CHUNK_BYTES // max(1, row_bytes)))
+    slot_bytes = b * chunk_rows * w * c * elem_bytes
+    n_slots = 2 if chunk_rows < h else 1
+    slab = strips._host_slab(n_slots * slot_bytes)
+    if strips._pinned.get("kind") == "pageable":
+        return None
+    slots = [slab[i * slot_bytes : (i + 1) * slot_bytes].view(chunk.dtype) for i in range(n_slots)]
+    dst = torch.empty((b, c, h, w), device=device, dtype=dtype)
+    copy_stream = _copy_stream(device)
+    compute_stream = torch.cuda.current_stream(device)
+    g_bufs = [torch.empty((b, chunk_rows, w, c), device=device, dtype=chunk.dtype) for _ in range(n_slots)]
+    ev_h2d = [None, None]
+    ev_used = [None, None]
+    try:
+        for k, r0 in enumerate(range(0, h, chunk_rows)):
+            r1 = min(r0 + chunk_rows, h)
+            nr = r1 - r0
+            slot = k & 1 if n_slots > 1 else 0
+            if ev_h2d[slot] is not None:
+                ev_h2d[slot].synchronize()
+            pin = slots[slot][: b * nr * w * c].view(b, nr, w, c)
+            pin.copy_(bhwc[:, r0:r1])
+            g_tmp = g_bufs[slot][:, :nr]
+            with torch.cuda.stream(copy_stream):
+                if ev_used[slot] is not None:
+                    copy_stream.wait_event(ev_used[slot])
+                g_tmp.copy_(pin, non_blocking=True)
+                ev = torch.cuda.Event()
+                ev.record(copy_stream)
+                ev_h2d[slot] = ev
+            compute_stream.wait_event(ev)
+            p_gpu = vae.process_input(g_tmp.movedim(-1, 1))
+            if k == 0 and (tuple(p_gpu.shape) != (b, c, nr, w) or not p_gpu.is_cuda):
+                return None
+            if wscale != 1.0:
+                p_gpu = p_gpu.float() * wscale
+            dst[:, :, r0:r1, :].copy_(p_gpu.to(dtype))
+            ev_u = torch.cuda.Event()
+            ev_u.record(compute_stream)
+            ev_used[slot] = ev_u
+        return dst
+    finally:
+        # Drain copy_stream reads of strips._host_slab before callers (e.g. _encode_strips) reuse the shared slab.
+        for ev in ev_h2d:
+            if ev is not None:
+                with contextlib.suppress(Exception):
+                    ev.synchronize()
+
+
+def _encode_in(vae, chunk, device, dtype, wscale: float):
+    if device.type == "cuda" and chunk.is_cpu and chunk.ndim == 4 and chunk.numel() * chunk.element_size() >= (1 << 20):
+        with contextlib.suppress(torch.cuda.OutOfMemoryError, RuntimeError, TypeError):
+            piped = _encode_in_pipelined(vae, chunk, device, dtype, wscale)
+            if piped is not None:
+                return piped
+    if device.type == "cuda" and chunk.is_cuda:
+        with contextlib.suppress(RuntimeError, TypeError):
+            p = vae.process_input(chunk)
+            return (p.float() * wscale).to(dtype) if wscale != 1.0 else p.to(dtype)
+    return _scale_in(vae.process_input(chunk), device, dtype, wscale)
+
+
 def _run_whole(model: VaeModel, vae, encoding: bool, data, n: int):
     side, record = (model.encoder, model.record) if encoding else (model.decoder, model.record)
     dtype, device, wscale = record.dtype, model.load_device, record.whole_scale
@@ -1218,7 +1514,7 @@ def _run_whole(model: VaeModel, vae, encoding: bool, data, n: int):
     b, buf = data.shape[0], None
     for start in range(0, b, n):
         chunk = data[start:start + n]
-        inp = _scale_in(vae.process_input(chunk) if encoding else chunk, device, dtype, wscale)
+        inp = _encode_in(vae, chunk, device, dtype, wscale) if encoding else _scale_in(chunk, device, dtype, wscale)
         mid = pre.infer({in_name: inp}, 0, stream)
         del inp
         h = _attention(model, vae, mid.pop("q"), mid.pop("k"), mid.pop("v"), encoding=encoding, out_scale=wscale)
@@ -1344,7 +1640,7 @@ def _encode_strips(model: VaeModel, vae, pixels, engines: bool):
     for i in range(b):
         if not _ensure_room(model, i, image_room, release=True):
             return _NO_ROOM
-        image = vae.process_input(pixels[i:i + 1]).to(device=device, dtype=dtype)
+        image = _encode_in(vae, pixels[i:i + 1], device, dtype, 1.0)
         plan = _plan_or_trim(model, encoder, plan, mh, mw, beside, engines)
         if plan is None:
             return _NO_ROOM
@@ -1476,6 +1772,8 @@ def _run_wan_decode_strips(model: VaeModel, vae, samples_in, out_gpu: bool, engi
         model.arena.get(s_act)
         if pixels is None:
             pixels = torch.empty((b, h * s, w * s, out_ch), device=vae.output_device, dtype=torch.float32)
+            if pixels.numel() * 4 >= (8 << 20):
+                _hint_hugepage(pixels)
         all_fin = None
         with _Peak() as peak:
             for a, b_row, lo, hi in slices:
@@ -1538,7 +1836,7 @@ def _run_wan_encode_strips(model: VaeModel, vae, pixels, engines: bool):
         model.arena.get(s_act)
         with _Peak() as peak:
             for a, b_row, lo, hi in slices:
-                inp = _scale_in(vae.process_input(pixels[i:i + 1, :, lo * s : hi * s, :]), device, dtype, wscale)
+                inp = _encode_in(vae, pixels[i:i + 1, :, lo * s : hi * s, :], device, dtype, wscale)
                 mid = encode_pre.infer({"image": inp}, 0, stream)
                 del inp
                 sl = slice(a - lo, b_row - lo)

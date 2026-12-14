@@ -311,11 +311,13 @@ def _moss_hidden_dim(module) -> int:
 
 def _moss_engine_extra(arch, profile, module, batch) -> dict:
     rh, n_layers, hidden_dim = _head_dim_moss(module) // 2, _moss_layers(module), _moss_hidden_dim(module)
+    max_ref = _max_ref_tokens(profile)
+    # Non-zero kOPT (16, multiple of 16 for FMHA tiling) prevents TRT 11.5 Myelin zero-extent stride assertion on FP8 QDQ while kMIN=0 keeps standard runs zero-cost.
     return {
         "rope_img": _rope6(profile.height, profile.width, rh),
         "rope_txt": _rope5(profile.tokens, rh),
         "skip": [[n_layers] for _ in range(3)],
-        "ref_kv": [[1, n_layers, 2, 0, hidden_dim], [1, n_layers, 2, 0, hidden_dim], [batch[2], n_layers, 2, _max_ref_tokens(profile), hidden_dim]],
+        "ref_kv": [[1, n_layers, 2, 0, hidden_dim], [1, n_layers, 2, min(16, max_ref), hidden_dim], [batch[2], n_layers, 2, max_ref, hidden_dim]],
     }
 
 

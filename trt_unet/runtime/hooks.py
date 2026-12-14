@@ -81,12 +81,23 @@ def _begin(records, hacks, patcher, x, prepare):
     with torch.inference_mode():
         torch_fallback.unload_torch_unet(patcher)
         prev_state = mm.vram_state
-        # reForge's sampling_prepare applies the UNet's patches; NO_VRAM keeps its weights in RAM while it does
+        # sampling_prepare applies object_patches and pre_run hooks; stubbing patcher.load avoids weight loops,
+        # Forge Neo --pin-shared-memory cudaHostRegister stalls, and reForge DynamicVRAM VBAR/CUDA uploads.
         mm.vram_state = mm.VRAMState.NO_VRAM
+        skip_load = hasattr(patcher, "__dict__") and callable(getattr(patcher, "load", None))
+        had_load = skip_load and "load" in patcher.__dict__
+        prev_load = patcher.__dict__.get("load") if had_load else None
+        if skip_load:
+            patcher.load = lambda *a, **kw: None
         with trt_model.suppress_free():
             try:
                 prepare(patcher, x)
             finally:
+                if skip_load:
+                    if had_load:
+                        patcher.load = prev_load
+                    else:
+                        patcher.__dict__.pop("load", None)
                 mm.vram_state = prev_state
         cnet_models = guards.controlnet_models(patcher)
         if cnet_models:

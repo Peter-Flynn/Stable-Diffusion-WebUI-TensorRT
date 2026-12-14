@@ -65,8 +65,8 @@ class FeedBuilder:
         self._ctrl_supported_out = frozenset(idx for _, kind, idx, _, _ in self.ctrl_slots if kind == "output")
         self._ctrl_has_mid = any(kind == "middle" for _, kind, _, _, _ in self.ctrl_slots)
         self._ctrl_zero_slab = None
-        self._ctrl_zero_cache = None
-        self._ctrl_dims_cache = None
+        self._ctrl_zero_cache = {}
+        self._ctrl_dims_cache = {}
         self._rope_cache = {}
         self._ctx_rep_cache = None
         self._skip_masks = {}
@@ -77,8 +77,8 @@ class FeedBuilder:
         self._rope_cache.clear()
         self._skip_masks.clear()
         self._ctrl_zero_slab = None
-        self._ctrl_zero_cache = None
-        self._ctrl_dims_cache = None
+        self._ctrl_zero_cache.clear()
+        self._ctrl_dims_cache.clear()
         self._ctx_rep_cache = None
         self._moss_ref_kv_cache = None
         self._moss_dyn_kv_cache = None
@@ -157,7 +157,7 @@ class FeedBuilder:
         slab = self._ctrl_zero_slab
         if slab is None or slab.device != dev or slab.numel() < need:
             self._ctrl_zero_slab = None
-            self._ctrl_zero_cache = None
+            self._ctrl_zero_cache.clear()
             slab = torch.zeros((need,), dtype=torch.uint8, device=dev)
             self._ctrl_zero_slab = slab
         return slab
@@ -179,14 +179,14 @@ class FeedBuilder:
         dtype = model.model_dtype()
         if control is None:
             ckey = (model.record.key, profile, padded, h, w, dev, dtype)
-            zc = self._ctrl_zero_cache
-            if zc is not None and zc[0] == ckey:
-                feed.update(zc[1])
+            zc = self._ctrl_zero_cache.get(ckey)
+            if zc is not None:
+                feed.update(zc)
                 return
         dkey = (model.record.key, profile, padded, h, w)
-        dc = self._ctrl_dims_cache
-        if dc is not None and dc[0] == dkey:
-            slot_dims, max_elems = dc[1], dc[2]
+        dc = self._ctrl_dims_cache.get(dkey)
+        if dc is not None:
+            slot_dims, max_elems = dc
         else:
             prof_shapes = model.record.profile_shapes[profile]
             slot_dims = []
@@ -204,12 +204,16 @@ class FeedBuilder:
                 elems = padded * ch * th * tw
                 if elems > max_elems:
                     max_elems = elems
-            self._ctrl_dims_cache = (dkey, slot_dims, max_elems)
+            if len(self._ctrl_dims_cache) >= 16:
+                self._ctrl_dims_cache.clear()
+            self._ctrl_dims_cache[dkey] = (slot_dims, max_elems)
         itemsize = dtype.itemsize
         if control is None:
             slab = self._ensure_ctrl_zero_slab(max_elems * itemsize, dev)
             zeros = {cname: self._ctrl_zero_view(slab, padded, ch, th, tw, dtype) for cname, _, _, ch, th, tw in slot_dims}
-            self._ctrl_zero_cache = (ckey, zeros)
+            if len(self._ctrl_zero_cache) >= 16:
+                self._ctrl_zero_cache.clear()
+            self._ctrl_zero_cache[ckey] = zeros
             feed.update(zeros)
             return
         if not isinstance(control, dict):

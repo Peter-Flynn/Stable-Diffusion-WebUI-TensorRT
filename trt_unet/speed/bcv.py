@@ -149,9 +149,8 @@ def sssi_stein_midhf(
         return y_chord
     r_ratio = sigma_down / sigma_cur
     idx, idx_flat, pw_2d, proj_t, dof = _sssi_rings(h, w, n_rings, y4.device)
-    fx = torch.fft.rfft2(x4, norm="ortho")
-    fdc = torch.fft.rfft2(dc4, norm="ortho")
-    fy = torch.fft.rfft2(y4, norm="ortho")
+    fall = torch.fft.rfft2(torch.cat((x4, dc4, y4), dim=0), norm="ortho")
+    fx, fdc, fy = fall[:b], fall[b : 2 * b], fall[2 * b :]
     fref = r_ratio * fx + (1.0 - r_ratio) * fdc
     cross = (fx.real * fdc.real + fx.imag * fdc.imag).sum(dim=1).reshape(b, -1)
     y_pow = (fy.real.square() + fy.imag.square()).sum(dim=1).reshape(b, -1)
