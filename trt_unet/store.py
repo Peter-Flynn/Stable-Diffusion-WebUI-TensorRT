@@ -23,7 +23,7 @@ from .profiles import Profile
 PER_PROFILE, MERGED = "per_profile", "merged"
 SHALLOW = ".shallow.plan"
 MODES = (PER_PROFILE, MERGED)
-ENGINE_VERSION = 7
+ENGINE_VERSION = 8
 _SETTINGS_LOCK = threading.Lock()
 
 

@@ -455,7 +455,7 @@ class EffectiveWeights:
         self._native_act_cache[kind] = scales
         return scales
 
-    def act_scale(self, name: str, dtype: torch.dtype, kind: str = quant.INT8) -> torch.Tensor:
+    def act_scale(self, name: str, dtype: torch.dtype, kind: str = quant.FP8) -> torch.Tensor:
         min_scale = staging.min_scale_for(dtype)
         if quant.is_fmha_scale_weight(name):
             scales = self._act_scales.get(quant.FP8)
@@ -714,7 +714,7 @@ class EffectiveWeights:
             w_fp32, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, transposed=quant.is_transposed_weight(name), in_place=can_inplace,
         )
 
-    def tensor(self, name: str, device="cpu", dtype=torch.float16, *, kind: str = quant.INT8) -> torch.Tensor:
+    def tensor(self, name: str, device="cpu", dtype=torch.float16, *, kind: str = quant.FP8) -> torch.Tensor:
         if quant.is_act_scale_weight(name):
             t = self.act_scale(name, dtype, kind=kind)
             return t if device is None else t.to(device)

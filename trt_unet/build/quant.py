@@ -8,6 +8,7 @@ import functools
 import math
 import os
 import struct
+import sys
 import types
 
 import torch
@@ -53,6 +54,13 @@ FUSED_SEP = "||"
 INT4_BLOCK_SIZE = 64
 FP4_BLOCK_SIZE = 16
 MXFP8_BLOCK_SIZE = 32
+# INT8 engines are ConvRot W8A8 matching comfy-kitchen's TensorWiseINT8Layout(convrot=True): weights and activations
+# are rotated along K by a block-diagonal 256x256 regular Hadamard, with dynamic per-row activation quantization.
+CONVROT_GROUP = 256
+# INT8 GEMMs write FP16 with weights dequantized by 2^-14 so every integer sum |n| <= K*127^2 stays inside FP16's
+# normal range (2^-14 for |n| = 1, <= 65504 for K <= 66,540) with 11 significant bits.
+CONVROT_GEMM_SHIFT = 14
+CONVROT_MAX_K = 65536
 # Smallest strictly positive float8_e4m3fn subnormal (2^-9) so NVFP4 block scales never underflow to 0.
 _FP8_MIN_POS = 2.0**-9
 # Headroom left beyond engine weights for activations, CUDA context, and sampler state when auto-selecting precision.
@@ -62,23 +70,6 @@ MIN_QUANT_DIM = 512
 _FP8_SMALL_PATTERNS = (
     "cross_attn.k_proj", "cross_attn.v_proj", "cross_attn.output_proj", "text_embedder.",
     "attn2.to_out.0",
-)
-_INT8_ROLE_FALLBACKS = (
-    ("cross_attn.output_proj", 0.01),
-    ("cross_attn.k_proj", 0.02),
-    ("cross_attn.v_proj", 0.02),
-    ("text_embedder.blocks.", 0.15),
-    ("cross_attn.q_proj", 2.0),
-    ("self_attn.output_proj", 0.6),
-    ("self_attn.", 2.0),
-    (".proj.o", 1.0),
-    (".proj.q", 1.8),
-    (".proj.k", 1.8),
-    (".proj.v", 1.8),
-    ("ffn_up_gate", 0.3),
-    ("ffn_down", 0.8),
-    ("mlp.layer1", 0.5),
-    ("mlp.layer2", 1.0),
 )
 # Bounded LRU list of (cache_key, amax_dict) using exact == equality (supports weakref _Same patch keys).
 _act_amax_cache = []
@@ -150,6 +141,33 @@ def transposed_weight_name(name: str) -> str:
     return name if name.endswith(TRANSPOSE_SUFFIX) else name + TRANSPOSE_SUFFIX
 
 
+_ONNX_TYPE_SINCE = {"FLOAT8E4M3FN": (1, 14), "FLOAT4E2M1": (1, 18)}  # onnx release adding each TensorProto type
+
+
+def _onnx_has_type(attr: str) -> bool:
+    # Importing onnx costs ~0.3 s on the first pass when nothing else needs it; check installed metadata first.
+    mod = sys.modules.get("onnx")
+    if mod is not None:
+        return getattr(mod.TensorProto, attr, None) is not None
+    since = _ONNX_TYPE_SINCE.get(attr)
+    if since is not None:
+        try:
+            from importlib.metadata import PackageNotFoundError, version
+
+            major_minor = tuple(int(p) for p in version("onnx").split(".")[:2])
+            return major_minor >= since
+        except PackageNotFoundError:
+            return True
+        except Exception:
+            pass
+    try:
+        import onnx
+
+        return getattr(onnx.TensorProto, attr, None) is not None
+    except ImportError:
+        return True
+
+
 @functools.lru_cache(maxsize=None)
 def _has_quant_runtime(trt_attrs: tuple, onnx_attr: str) -> bool:
     try:
@@ -159,14 +177,7 @@ def _has_quant_runtime(trt_attrs: tuple, onnx_attr: str) -> bool:
             return False
     except ImportError:
         pass
-    try:
-        import onnx
-
-        if getattr(onnx.TensorProto, onnx_attr, None) is None:
-            return False
-    except ImportError:
-        pass
-    return True
+    return _onnx_has_type(onnx_attr)
 
 
 def _fp4_available() -> bool:
@@ -267,7 +278,7 @@ class CheckpointQuantInfo:
         return next((p for p in (FP4, MXFP8, FP8, INT8) if self.is_native_passthrough(p)), None)
 
     def is_non_native_quantized_for(self, precision: str) -> bool:
-        return self.dominant is not None and self.dominant != precision and not self.is_native_passthrough(precision)
+        return self.dominant is not None and (self.dominant != precision or precision == INT8) and not self.is_native_passthrough(precision)
 
 
 @functools.lru_cache(maxsize=1)
@@ -392,15 +403,20 @@ def _compute_checkpoint_quant_info(dm, backup: dict, arch=None) -> tuple:
         if fmt is not None and lbl and fmt not in labels:
             labels[fmt] = lbl
         is_gguf = getattr(w, "gguf_cls", None) is not None
+        w_params = getattr(w, "_params", None)
         elig = (
-            (FP4, not _fp4_uses_fp8_fallback(w_name, arch=arch) and shape[1] % FP4_BLOCK_SIZE == 0, not is_gguf or shape[1] % 64 == 0),
-            (MXFP8, shape[1] % MXFP8_BLOCK_SIZE == 0, True),
-            (INT8, not int8_skips or not any(s in w_name for s in int8_skips), True),
+            (FP4, FP4, not _fp4_uses_fp8_fallback(w_name, arch=arch) and shape[1] % FP4_BLOCK_SIZE == 0, not is_gguf or shape[1] % 64 == 0),
+            (MXFP8, MXFP8, shape[1] % MXFP8_BLOCK_SIZE == 0, True),
+            (
+                INT8, "convrot_int8",
+                shape[1] % CONVROT_GROUP == 0 and shape[1] <= CONVROT_MAX_K and (not int8_skips or not any(s in w_name for s in int8_skips)),
+                getattr(w_params, "convrot_groupsize", None) == CONVROT_GROUP and not getattr(w_params, "tiled", False),
+            ),
         )
-        for p, ok, can_pass in elig:
+        for p, native_fmt, ok, can_pass in elig:
             if ok:
                 native_counts[p][1] += 1
-                if fmt == p and can_pass:
+                if fmt == native_fmt and can_pass:
                     native_counts[p][0] += 1
     return (
         CheckpointQuantInfo(
@@ -434,8 +450,8 @@ def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, 
                 return q8
         return FP16
     full_16 = BF16 if BF16 in allowed else FP16
-    # Match native NVFP4/MXFP8/FP8 checkpoints on supported GPUs when they fit; otherwise upcast cleanly.
-    if native in (FP4, MXFP8, FP8) and native in allowed and fits(native):
+    # Match native NVFP4/MXFP8/FP8/ConvRot-INT8 checkpoints on supported GPUs when they fit; otherwise upcast cleanly.
+    if native in (FP4, MXFP8, FP8, INT8) and native in allowed and fits(native):
         return native
     if fits(full_16):
         return full_16
@@ -487,6 +503,25 @@ def _fp4_uses_fp8_fallback(name: str, arch=None) -> bool:
     return bool(suffixes) and name.endswith(suffixes)
 
 
+@functools.lru_cache(maxsize=2)
+def hadamard(size: int = CONVROT_GROUP) -> torch.Tensor:
+    # Exact match to comfy-kitchen's _build_hadamard (normalized Kronecker powers of the symmetric 4x4 regular
+    # Hadamard) so ConvRot INT8 checkpoint weights pass straight through at refit.
+    h4 = torch.tensor([[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]], dtype=torch.float32)
+    h = h4
+    while h.shape[0] < size:
+        h = torch.kron(h, h4)
+    return h / math.sqrt(size)
+
+
+def convrot_rotate(w: torch.Tensor) -> torch.Tensor:
+    rows, cols = w.shape
+    if cols % CONVROT_GROUP != 0:
+        raise ValueError(f"Weight width {cols} is not divisible by ConvRot group size {CONVROT_GROUP}")
+    h = hadamard().to(device=w.device, dtype=w.dtype)
+    return (w.reshape(rows, cols // CONVROT_GROUP, CONVROT_GROUP) @ h).reshape(rows, cols)
+
+
 def _eligible_weight(name: str, dims: list, precision: str, arch=None) -> bool:
     parts = split_fused_weight_name(name)
     if parts is not None:
@@ -506,10 +541,13 @@ def _eligible_weight(name: str, dims: list, precision: str, arch=None) -> bool:
             return False
     elif len(dims) != 2 or dims[0] < MIN_QUANT_DIM or dims[1] < MIN_QUANT_DIM:
         return False
-    int8_skips = _arch_opt(arch, "int8_skip_substrings")
-    if precision == INT8 and int8_skips and any(s in name for s in int8_skips):
-        return False
-    block = {INT4: INT4_BLOCK_SIZE, MXFP8: MXFP8_BLOCK_SIZE}.get(precision)
+    if precision == INT8:
+        if dims[1] > CONVROT_MAX_K:
+            return False
+        int8_skips = _arch_opt(arch, "int8_skip_substrings")
+        if int8_skips and any(s in name for s in int8_skips):
+            return False
+    block = {INT4: INT4_BLOCK_SIZE, MXFP8: MXFP8_BLOCK_SIZE, INT8: CONVROT_GROUP}.get(precision)
     if block is None and precision == FP4 and not _fp4_uses_fp8_fallback(name, arch=arch):
         block = FP4_BLOCK_SIZE
     return block is None or dims[1] % block == 0
@@ -529,16 +567,12 @@ def _fp8_act_scale_for(weight_name: str) -> float:
     return 0.25 if any(p in weight_name for p in _FP8_SMALL_PATTERNS) else 2.0
 
 
-def fallback_act_scale(weight_name: str, kind: str = INT8) -> float:
+def fallback_act_scale(weight_name: str, kind: str = FP8) -> float:
     parts = split_fused_weight_name(weight_name)
     if parts is not None:
         return max(fallback_act_scale(p, kind) for p in parts)
-    base = base_weight_name(weight_name)
-    if kind == FP8:
-        return _fp8_act_scale_for(base)
-    if kind == FP4:
-        return max(1e-6, _fp8_act_scale_for(base) / 6.0)
-    return next((val for pat, val in _INT8_ROLE_FALLBACKS if pat in base), 0.5)
+    scale = _fp8_act_scale_for(base_weight_name(weight_name))
+    return max(1e-6, scale / 6.0) if kind == FP4 else scale
 
 
 _REDUCE_OPS_18 = frozenset({
@@ -591,7 +625,7 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
         return {}
 
     import onnx
-    from onnx import helper
+    from onnx import helper, numpy_helper
 
     elem_fp4 = getattr(onnx.TensorProto, "FLOAT4E2M1", None)
     if precision == FP4 and elem_fp4 is None:
@@ -620,6 +654,16 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
         new_inputs.append(helper.make_tensor_value_info(name, elem_type, dims_list))
         added_shapes[name] = dims_list
 
+    def matmul_rhs_only(name: str, seen_t: bool = False) -> bool:
+        # INT8's row and channel scales multiply the MatMul output, so skip Gemm (whose bias would also be scaled)
+        # and require a 2D Transpose so dims[0] aligns with the output-channel broadcast axis.
+        users = consumers.get(name, [])
+        return bool(users) and all(
+            matmul_rhs_only(u.output[0], True) if (not seen_t and _is_2d_transpose(u))
+            else (seen_t and u.op_type == "MatMul" and list(u.input).index(name) == 1)
+            for u in users
+        )
+
     for inp in list(graph.input):
         t = inp.type.tensor_type
         dims = [d.dim_value for d in t.shape.dim]
@@ -627,6 +671,8 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
             continue
         orig_name = inp.name
         w_kind = FP8 if (precision == FP4 and _fp4_uses_fp8_fallback(orig_name, arch=arch)) else precision
+        if w_kind == INT8 and not matmul_rhs_only(orig_name):
+            continue
         used_w_kinds.add(w_kind)
         c_nodes = consumers.get(orig_name, [])
         fold_transpose = w_kind == INT4 and len(c_nodes) == 1 and _is_2d_transpose(c_nodes[0])
@@ -666,10 +712,12 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
             else:
                 scale_dims, dq_attrs = [dims[0]], {"axis": 0}
             # TRT 11.5 refittable INT4 WoQ requires FP32 scale + Cast (BF16 scale triggers CASK non-refittable assertion).
-            scale_elem = onnx.TensorProto.FLOAT if w_kind == INT4 else act_elem
+            # INT8 keeps its FP32 per-channel scale post-GEMM so constant per-tensor FP16 DQ scales fuse into an INT8->FP16 GEMM.
+            scale_elem = onnx.TensorProto.FLOAT if w_kind in (INT4, INT8) else act_elem
             add_input(s_name, scale_elem, scale_dims)
-            dq_nodes.append(helper.make_node("DequantizeLinear", [w_name, s_name], [dq_out], name=w_name + ".dq", **dq_attrs))
-            if scale_elem != act_elem:
+            dq_scale, dq_attrs = ("__trt_convrot_wshift", {}) if w_kind == INT8 else (s_name, dq_attrs)
+            dq_nodes.append(helper.make_node("DequantizeLinear", [w_name, dq_scale], [dq_out], name=w_name + ".dq", **dq_attrs))
+            if scale_elem != act_elem and w_kind != INT8:
                 final_out = w_name + ".__trt_dq_cast__"
                 dq_nodes.append(helper.make_node("Cast", [dq_out], [final_out], name=w_name + ".dq_cast", to=act_elem))
         renames[rename_src] = final_out
@@ -712,7 +760,20 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
                 graph.initializer.append(helper.make_tensor(zp_name, q_elem_map[zp_kind], [], b"\x00", raw=True))
                 zp_names[zp_kind] = zp_name
 
-        qdq_cache, final_nodes = {}, []
+        qdq_cache, final_nodes, row_scales = {}, [], {}
+        if INT8 in used_w_kinds:
+            graph.initializer.extend((
+                numpy_helper.from_array(hadamard().numpy(), "__trt_convrot_h_f32"),
+                helper.make_tensor("__trt_convrot_rows", onnx.TensorProto.INT64, [2], [-1, CONVROT_GROUP]),
+                helper.make_tensor("__trt_convrot_axis", onnx.TensorProto.INT64, [1], [-1]),
+                helper.make_tensor("__trt_convrot_inv", onnx.TensorProto.FLOAT, [], [1.0 / 127.0]),
+                helper.make_tensor("__trt_convrot_min", onnx.TensorProto.FLOAT, [], [1e-30]),
+                helper.make_tensor("__trt_convrot_one", onnx.TensorProto.FLOAT, [], [1.0]),
+                helper.make_tensor("__trt_convrot_one_f16", onnx.TensorProto.FLOAT16, [], [1.0]),
+                helper.make_tensor("__trt_convrot_wshift", onnx.TensorProto.FLOAT16, [], [2.0 ** -CONVROT_GEMM_SHIFT]),
+                helper.make_tensor("__trt_convrot_unshift", onnx.TensorProto.FLOAT, [], [2.0 ** CONVROT_GEMM_SHIFT]),
+            ))
+            final_nodes.append(helper.make_node("Cast", ["__trt_convrot_h_f32"], ["__trt_convrot_h"], name="__trt_convrot_h", to=act_elem))
         for node in kept_nodes:
             if node.op_type in ("MatMul", "Gemm", "Conv") and len(node.input) >= 2 and node.input[1] in dq_weight_origin:
                 orig_w, w_kind = dq_weight_origin[node.input[1]]
@@ -735,6 +796,25 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
                                 name=f"__trt_act_mxfp8dq_{idx}", domain="trt", axis=-1,
                                 block_size=MXFP8_BLOCK_SIZE, output_dtype=act_elem,
                             ),
+                        ))
+                    elif w_kind == INT8:
+                        p = f"__trt_convrot_{idx}"
+                        row_scales[dq_out] = p + "_s"
+                        final_nodes.extend((
+                            helper.make_node("Shape", [act_in], [p + "_shape"], name=p + "_shape"),
+                            helper.make_node("Reshape", [act_in, "__trt_convrot_rows"], [p + "_g"], name=p + "_g"),
+                            helper.make_node("MatMul", [p + "_g", "__trt_convrot_h"], [p + "_gr"], name=p + "_rot"),
+                            helper.make_node("Reshape", [p + "_gr", p + "_shape"], [p + "_r"], name=p + "_r"),
+                            helper.make_node("Cast", [p + "_r"], [p + "_f"], name=p + "_f", to=onnx.TensorProto.FLOAT),
+                            # Reduce row max in act_elem (exact) before FP32 Cast so non-opt token counts run faster.
+                            helper.make_node("Abs", [p + "_r"], [p + "_abs"], name=p + "_abs"),
+                            helper.make_node("ReduceMax", [p + "_abs", "__trt_convrot_axis"], [p + "_amax16"], name=p + "_amax16", keepdims=1),
+                            helper.make_node("Cast", [p + "_amax16"], [p + "_amax"], name=p + "_amax", to=onnx.TensorProto.FLOAT),
+                            helper.make_node("Mul", [p + "_amax", "__trt_convrot_inv"], [p + "_s0"], name=p + "_s0"),
+                            helper.make_node("Max", [p + "_s0", "__trt_convrot_min"], [p + "_s"], name=p + "_s"),
+                            helper.make_node("Div", [p + "_f", p + "_s"], [p + "_x"], name=p + "_x"),
+                            helper.make_node("QuantizeLinear", [p + "_x", "__trt_convrot_one", zp_names[INT8]], [p + "_q"], name=p + "_q"),
+                            helper.make_node("DequantizeLinear", [p + "_q", "__trt_convrot_one_f16", zp_names[INT8]], [dq_out], name=p + "_dq"),
                         ))
                     else:
                         s_name = act_scale_weight_name(orig_w)
@@ -759,6 +839,18 @@ def quantize_onnx_graph(model, precision: str, act_dtype: torch.dtype, *, shapes
                             ))
                     qdq_cache[cache_key] = dq_out
                 node.input[0] = dq_out
+                if dq_out in row_scales:
+                    out, raw = node.output[0], node.output[0] + ".__trt_convrot_raw"
+                    node.output[0] = raw
+                    final_nodes.append(node)
+                    final_nodes.extend((
+                        helper.make_node("Cast", [raw], [raw + "_f"], name=raw + "_f", to=onnx.TensorProto.FLOAT),
+                        helper.make_node("Mul", [raw + "_f", row_scales[dq_out]], [raw + "_s"], name=raw + "_s"),
+                        helper.make_node("Mul", [raw + "_s", scale_weight_name(orig_w)], [raw + "_sw"], name=raw + "_sw"),
+                        helper.make_node("Mul", [raw + "_sw", "__trt_convrot_unshift"], [raw + "_u"], name=raw + "_u"),
+                        helper.make_node("Cast", [raw + "_u"], [out], name=raw + "_cast", to=act_elem),
+                    ))
+                    continue
             final_nodes.append(node)
         kept_nodes = final_nodes
 
@@ -1103,6 +1195,11 @@ def quantize_for_refit(
         return q_f.to(torch.float8_e4m3fn).reshape(w.shape).contiguous(), exp.to(torch.uint8).contiguous()
     if kind in (FP8, INT8):
         qmax, out_dt = (448.0, torch.float8_e4m3fn) if kind == FP8 else (127.0, torch.int8)
+        if kind == INT8:
+            if transposed:
+                raise ValueError("Transposed INT8 ConvRot quantization is not supported")
+            w = convrot_rotate(w)
+            owned = True
         scale = (_amax(w, reduce_dim) / qmax).clamp_min(min_scale).to(scale_dtype).contiguous()
         q_f = div(w, scale.float().unsqueeze(reduce_dim))
         if kind == INT8:
@@ -1457,7 +1554,7 @@ def streaming_proxy(module, source, dtype: torch.dtype, device, *, stats: dict =
         stager.release()
 
 
-def _calibrate_act_amax(arch, source, kind: str = INT8, device=None) -> dict:
+def _calibrate_act_amax(arch, source, kind: str = FP8, device=None) -> dict:
     from ..dit import specs as dit_specs
     from ..speed import unet as speed
 
@@ -1533,15 +1630,14 @@ _FP_ACT_HEADROOM = 48.0
 _ACT_SCALE_PARAMS = {
     FP8: (_FP_ACT_HEADROOM / 448.0, 1e-6),
     FP4: (_FP_ACT_HEADROOM / 2688.0, 1e-6),
-    INT8: (1.25 / 127.0, 1e-4),
 }
 
 
-def calibrate_act_scales(arch, source, kind: str = INT8, device=None) -> dict:
+def calibrate_act_scales(arch, source, kind: str = FP8, device=None) -> dict:
     amaxes = _calibrate_act_amax(arch, source, kind=kind, device=device)
     if not amaxes:
         return {}
-    mult, floor = _ACT_SCALE_PARAMS.get(kind, _ACT_SCALE_PARAMS[INT8])
+    mult, floor = _ACT_SCALE_PARAMS[kind]
     return {w_name: max(floor, mx * mult) for w_name, mx in amaxes.items()}
 
 

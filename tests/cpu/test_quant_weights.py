@@ -62,9 +62,9 @@ class TestQuantAndWeights(unittest.TestCase):
         self.assertEqual(int(packed[3].item()), (7 << 4) | 6)
 
         w = torch.randn(16, 16, dtype=torch.float32) * 0.2
-        q8, s8 = quant.quantize_for_refit(w, quant.INT8, torch.float16)
+        q8, s8 = quant.quantize_for_refit(torch.randn(16, quant.CONVROT_GROUP) * 0.2, quant.INT8, torch.float16)
         self.assertEqual(q8.dtype, torch.int8)
-        self.assertEqual(q8.shape, (16, 16))
+        self.assertEqual(q8.shape, (16, quant.CONVROT_GROUP))
         self.assertTrue(torch.isfinite(s8).all())
 
         qf8, sf8 = quant.quantize_for_refit(w, quant.FP8, torch.bfloat16)

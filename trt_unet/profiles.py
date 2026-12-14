@@ -84,13 +84,13 @@ class Profile:
         from .dit import specs as dit_specs
         from .speed import unet as speed
 
-        # Cond+uncond make 2 rows per image (min stays 1 for CFG-1 samplers); LLM/joint-attn DiTs default opt=opt
-        # because cond/uncond often have distinct lengths or CFG=1, while max=2*hi covers batched CFG.
+        # Cond+uncond make 2 rows per image (min stays 1 for CFG-1 samplers); DiTs default opt=opt when cond/uncond
+        # lengths differ (LLM encoders) or CFG=1, unless batched_cfg says the host batches them; max=2*hi covers both.
         lo, opt, hi = self.batch
         is_dit = getattr(arch, "is_dit", False)
         kind = getattr(arch, "kind", "unet")
         spec = dit_specs.spec_for(kind) if is_dit else None
-        batch = (lo, opt if is_dit else 2 * opt, 2 * hi)
+        batch = (lo, opt if is_dit and not getattr(spec, "batched_cfg", False) else 2 * opt, 2 * hi)
         down = getattr(arch, "downscale", 8)
         ctx_extra = list(getattr(arch, "context_extra", ()))
         tok_cap = (int(getattr(module, "txt_max_length", 0) or 0) or spec.max_tokens) if (spec is not None and spec.max_tokens > 0) else 0

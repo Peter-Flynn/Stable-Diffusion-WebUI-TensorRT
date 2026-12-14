@@ -112,6 +112,10 @@ class Logger(trt.ILogger):
 LOGGER = Logger()
 
 
+class RefitFailed(RuntimeError):
+    pass
+
+
 def is_oom(error, failures_before: int = None, *, failed: bool = False) -> bool:
     return (
         isinstance(error, torch.cuda.OutOfMemoryError)
@@ -288,7 +292,7 @@ class Engine:
         self.arena = arena or Arena()
         self.owner = owner
         self.use_cuda_graph = bool(use_cuda_graph)
-        self.engine = self.context = None
+        self.engine = self.context = self._refitter = None
         self.extra = 0  # VRAM TensorRT took after load (context creation, first run), added to the owner's gpu._held
         self.weight_names = ()
         self._inputs = ()
@@ -333,12 +337,13 @@ class Engine:
             alt.unload()
 
     def _teardown_native(self):
-        if self._alt is not None or self.context is not None or self.engine is not None:
+        if self._alt is not None or self.context is not None or self._refitter is not None or self.engine is not None:
             dev = common.device()
             with common.on_device(dev), gpu.owner(self.owner), gpu.synced_free(dev):
                 self._drop_alt()
                 self.context = None  # before the engine it belongs to
                 self._profiler = None
+                self._refitter = None  # py::keep_alive pins self.engine
                 self.engine = None
         if self.extra:
             gpu.unloaded(self.owner, self.extra)
@@ -368,6 +373,24 @@ class Engine:
     @property
     def loaded(self) -> bool:
         return self.engine is not None
+
+    def refitter(self):
+        # Under native allocation, one IRefitter serves the engine's lifetime with every weight unset after each refit
+        # (TensorRT re-reads weights still set), saving ~200-250 ms of construction/teardown per SDXL refit. Under
+        # PyTorch's cudaMallocAsync, a live IRefitter keeps per-weight streams that stall device synchronizes, so keep it per-refit.
+        if self._refitter is not None:
+            return self._refitter
+        r = trt.Refitter(self.engine, LOGGER)
+        for setting, value in REFITTER_SETTINGS.items():
+            try:
+                setattr(r, setting, value)
+            except (AttributeError, TypeError) as e:
+                if setting not in _unsettable:
+                    _unsettable.add(setting)
+                    logger.debug(f"Couldn't set the refitter's {setting}: {e}")
+        if gpu.backend() != "cudaMallocAsync":
+            self._refitter = r
+        return r
 
     def load(self, serialized=None) -> float:
         start = time.perf_counter()
@@ -407,7 +430,7 @@ class Engine:
                 self.weight_names = list(cached[1])
             else:
                 with gpu.owner(self.owner):
-                    self.weight_names = list(trt.Refitter(self.engine, LOGGER).get_all_weights())
+                    self.weight_names = list(self.refitter().get_all_weights())
                 if version is not None:
                     _weight_names_cache[self.plan_path] = (version, tuple(self.weight_names))
         self._last_evicted_key = None
@@ -504,9 +527,9 @@ class Engine:
         return serialized
 
     # Under --cuda-malloc, TensorRT's ~Refitter() scales super-linearly with weights per Refitter instance while each
-    # chunk pays fixed sync overhead in a stream-0-poisoned context. With pooled cudaMalloc in gpu.refit_pool(), 800
-    # minimizes total refit time across SDXL FP8 (2,733 weights, 4 chunks), SDXL FP16 (1,470, 2 chunks), and DiTs.
-    ASYNC_REFIT_CHUNK = 800
+    # chunk pays fixed sync overhead in a stream-0-poisoned context. Even with pooled cudaMalloc in gpu.refit_pool(),
+    # 600 beats 800 on both SDXL FP16 (1,470 weights, 3 chunks of 490) and SDXL FP8 (2,733 weights, 5 chunks).
+    ASYNC_REFIT_CHUNK = 600
 
     def refit(self, names, tensor_for) -> float:
         names = list(names)
@@ -918,6 +941,7 @@ class _RefitSession:
         self.quant_bases = {quant.weight_name_of_scale(n) for n in engine.weight_names if quant.is_weight_scale_weight(n)}
         self.done = set()
         self.refitter = None
+        self.bound = []
         self.keep, self.gpu_batch = [], []
         self.gpu_bytes = self.device_bytes = 0
         self.has_device = False
@@ -1009,6 +1033,7 @@ class _RefitSession:
         self.keep.append(t)
         if not self.refitter.set_named_weights(name, trt.Weights(proto.dtype, t.data_ptr(), count), loc):
             raise RuntimeError(f"TensorRT rejected weight {name}")
+        self.bound.append(name)
         if loc == trt.TensorLocation.DEVICE:
             if count_budget:
                 self.device_bytes += t.numel() * t.element_size()
@@ -1069,9 +1094,9 @@ class _RefitSession:
         if w_name not in self.weight_set:
             t_name = quant.transposed_weight_name(w_name)
             if t_name not in self.weight_set:
-                return quant.INT8
+                return quant.FP8
             w_name = t_name
-        return _quant_kind(self.refitter.get_weights_prototype(w_name).dtype) or quant.INT8
+        return _quant_kind(self.refitter.get_weights_prototype(w_name).dtype) or quant.FP8
 
     def _proto_info(self, name, override=None):
         if override is not None and override[0] == name and override[1] is not None:
@@ -1170,19 +1195,13 @@ class _RefitSession:
         self._bind_tensor(name, proto, raw)
 
     def _run_chunk(self, pos: int, max_weights: int) -> int:
-        self.keep, self.gpu_batch = [], []
+        self.keep, self.gpu_batch, self.bound = [], [], []
         self.gpu_bytes = self.device_bytes = 0
         self.has_device = False
         self.seen_in_chunk = set()
-        self.refitter = trt.Refitter(self.engine.engine, LOGGER)
+        self.refitter = self.engine.refitter()
+        ok = False
         try:
-            for setting, value in REFITTER_SETTINGS.items():
-                try:
-                    setattr(self.refitter, setting, value)
-                except (AttributeError, TypeError) as e:
-                    if setting not in _unsettable:
-                        _unsettable.add(setting)
-                        logger.debug(f"Couldn't set the refitter's {setting}: {e}")
             LOGGER.clear()
             host_items, dma_items, gpu_items = [], [], []
             est_device, dma_budget = 0, self.dma_budget
@@ -1353,11 +1372,20 @@ class _RefitSession:
                 finally:
                     self.refitter.release_refit_resources()
         finally:
+            if ok and self.refitter is self.engine._refitter:
+                try:
+                    if not all(self.refitter.unset_named_weights(name) for name in self.bound):
+                        self.engine._refitter = None
+                except Exception:
+                    self.engine._refitter = None
+            else:
+                self.engine._refitter = None
             self.refitter = None  # py::keep_alive pins self.engine if left in an exception traceback
+            self.bound.clear()
             self.gpu_batch.clear()
             self.keep.clear()  # an exception's traceback holds this frame, and with it GBs of weights
         if not ok:
-            raise RuntimeError("Refitting the engine failed" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
+            raise RefitFailed("Refitting the engine failed" + (f": {LOGGER.errors[-1]}" if LOGGER.errors else ""))
         return pos
 
     @staticmethod

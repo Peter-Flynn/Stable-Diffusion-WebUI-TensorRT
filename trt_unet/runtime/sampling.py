@@ -336,6 +336,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self.arch_id = arch.id
         self.schedule = self.tracker = self.dit_speed = None
         self._select_cache = {}
+        self._lock = None  # record.key of sole-resident engine covering a multi-size eval (kept across batches)
         self._apply_sigma = None
         if hacks and (blocked := guards.hacks_blocked_reason(arch, patcher, x)):
             logger.debug(f"Disabled TensorRT Speed Hacks while {blocked} is active.")
@@ -496,6 +497,10 @@ class Pass(torch_fallback.TorchFallbackMixin):
             )
         return call_vram(anchor_model, self.patcher, self.arch.latent_shape(ab, ah, aw, self.channels), unet_batch=ab)
 
+    def _fits_alone(self, target: TrtModel, want_shallow: bool, call_shape: tuple) -> bool:
+        need = self._need_for(target, want_shallow, call_shape, min_calls=self._anchor_act_bytes())
+        return common.obtainable(target.load_device, keep=[target, *self._cnet_models], at_least=need) >= need
+
     def _would_evict_current(self, target: TrtModel, want_shallow: bool, call_shape: tuple) -> bool:
         if target.record.key in self._evicts_anchor:
             return True
@@ -577,25 +582,32 @@ class Pass(torch_fallback.TorchFallbackMixin):
             cur_need = lambda: max(0, base_need - trt_model.arena_bytes(model)) if can_reuse_arena else base_need
             need = cur_need()
             need_room = need > 0 and (not was_loaded or common.free(model.load_device, at_least=need) < need)
-            if need_room and others:
-                while others:
-                    need = cur_need()
-                    if need <= 0 or common.obtainable(model.load_device, keep=[model, self.patcher, *self._cnet_models], engines=False, at_least=need) >= need:
-                        break
-                    victim = others.pop(0)
-                    trt_model.unload(victim, keep=victim is not discard)
-            need = cur_need()
-            if was_loaded and need_room and need > 0 and common.free(model.load_device, at_least=need) < need:
-                common.make_room(need, model.load_device, trt_model.loaded_entries(model, self.patcher, *self._cnet_models, engines=True))
-            model.weights = self.weights
-            model.want_shallow = want_shallow
-            model._keep_act_scales = self._lora_transitioned
-            sync_before = getattr(model, "_sync_seq", 0)
+            # Suppress RAM serialization for a replaced engine across both the eviction loop and any host free_all retry.
+            if discard is not None:
+                discard.keep = False
             try:
-                with torch.inference_mode(), trt_model.keeping(self.patcher, *self._cnet_models):
-                    common.register(model)
+                if need_room and others:
+                    while others:
+                        need = cur_need()
+                        if need <= 0 or common.obtainable(model.load_device, keep=[model, self.patcher, *self._cnet_models], engines=False, at_least=need) >= need:
+                            break
+                        victim = others.pop(0)
+                        trt_model.unload(victim, keep=victim.keep)
+                need = cur_need()
+                if was_loaded and need_room and need > 0 and common.free(model.load_device, at_least=need) < need:
+                    common.make_room(need, model.load_device, trt_model.loaded_entries(model, self.patcher, *self._cnet_models, engines=True))
+                model.weights = self.weights
+                model.want_shallow = want_shallow
+                model._keep_act_scales = self._lora_transitioned
+                sync_before = getattr(model, "_sync_seq", 0)
+                try:
+                    with torch.inference_mode(), trt_model.keeping(self.patcher, *self._cnet_models):
+                        common.register(model)
+                finally:
+                    model._keep_act_scales = False
             finally:
-                model._keep_act_scales = False
+                if discard is not None:
+                    discard.keep = True
             if not was_loaded and want_shallow and not model.shallow_loaded:
                 self._no_shallow.add(record.key)
             freshly_synced = getattr(model, "_sync_seq", 0) != sync_before
@@ -633,7 +645,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         loaded = {r.key for r, _ in self.slots if (m := trt_model._models.get(r.key)) is not None and m.loaded}
         if loaded:
             return {i for i, (r, _) in enumerate(self.slots) if r.key in loaded}
-        key = trt_model.last_used(self.arch_id)
+        key = trt_model.locked(self.arch_id) or trt_model.last_used(self.arch_id)
         if key is None:
             return set()
         return {i for i, (r, _) in enumerate(self.slots) if r.key == key}
@@ -719,7 +731,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self._unwrap_attr(self.patcher.model, "apply_model")
         self._hold()
         self._torch_partial = self._torch_fast_loaded = self._no_coexist = self._torch_mode = False
-        self._torch_snap = self._torch_joint_key = self._apply_sigma = None
+        self._torch_snap = self._torch_joint_key = self._apply_sigma = self._lock = None
         self._select_cache.clear()
         self._feeds.clear()
         if self.model is not None and self.model.loaded:
@@ -779,6 +791,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
         model.memory_required = memory_required
 
     def end(self):
+        if self._calls_trt > 0:
+            trt_model.set_locked(self.arch_id, self._lock)
         self._unload_torch_weights()
         self._restore()
         common.memory("after the sampling pass")
@@ -921,7 +935,15 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 if stay is not None:
                     record = prev_model.record
                     profile, padded, repeats = stay
-                elif (b * h * w <= self._anchor[4] and not self._covers_anchor(record)) or record.key in self._evicts_anchor:
+                elif (
+                    record.key not in self._evicts_anchor
+                    and self._covers_anchor(record)
+                    and self._fits_alone(target, want_shallow, (padded, h, w))
+                ):
+                    upgraded = True
+                    self._evicts_anchor.add(prev_model.record.key)
+                    self._anchor = None
+                elif b * h * w <= self._anchor[4] or record.key in self._evicts_anchor:
                     self._call_torch(f"{w * ds}x{h * ds} would evict it", cur_shape)
                 else:
                     upgraded = True
@@ -1253,6 +1275,10 @@ class Pass(torch_fallback.TorchFallbackMixin):
         if cur_shape not in self._cur_eval_shapes:
             self._cur_eval_shapes.append(cur_shape)
         record, profile, padded, repeats = self._select_and_load(x, b, h, w, ctx_len, cur_shape, edit_kw, refs, resumed_choice)
+        if self._lock is None and len({(sh, sw) for _, sh, sw, _ in self._cur_eval_shapes}) >= 2:
+            loaded_keys = {r.key for r, _ in self.slots if (m := trt_model._models.get(r.key)) is not None and m.loaded}
+            if len(loaded_keys) == 1 and (joint := self._joint_record(self._cur_eval_shapes)) is not None and joint.key in loaded_keys:
+                self._lock = joint.key
 
         if self.arch.kind == "moss_image" and refs:
             try:

@@ -17,6 +17,7 @@ from ..engine.weights import EffectiveWeights
 
 _models = {}
 _last_used = {}
+_locked = {}  # arch_id -> record.key of sole-resident multi-size engine from the last pass, kept across batches
 _use_order = {}  # record.key -> monotonic use tick for LRU eviction among resident TrtModels
 _use_tick = 0
 _unet_arenas = {}  # (device.type, device.index) -> shared Arena across co-resident UNet TrtModels
@@ -328,7 +329,9 @@ class TrtModel(common.ManagedModel):
                     self._discard()
                     if attempt:
                         raise
-                    ran_out = is_oom(e, failures)
+                    # TRT 11.5 allocates ~0.7 GiB on the first refit outside IGpuAllocator and reports OOM there as
+                    # an API usage error ("Refit + Sparsity"); retry once after freeing all VRAM.
+                    ran_out = is_oom(e, failures) or isinstance(e, engine_mod.RefitFailed)
                     if past and not ran_out and engine_mod.own_allocator(failures, self.owner, e):
                         continue
                     if gpu.attached() and not ran_out:  # didn't run out: more room won't help
@@ -565,7 +568,8 @@ class TrtModel(common.ManagedModel):
                     pt_count = getattr(weights, "passthrough_count", 0) - pt_before
                     break
                 except Exception as e:
-                    ran_out = is_oom(e, failures)
+                    oom = is_oom(e, failures)
+                    ran_out = oom or isinstance(e, engine_mod.RefitFailed)
                     if can_retry and ran_out and not attempt:
                         common.clear_traceback(e)
                         engine.release_activations()
@@ -575,7 +579,7 @@ class TrtModel(common.ManagedModel):
                         raise
                     notify(f"Couldn't refit the Speed Hacks part of the {self.name}, so it runs without Speed Hacks: {e}")
                     common.clear_traceback(e)
-                    self._drop_shallow(account=True, mark_failed=not ran_out)
+                    self._drop_shallow(account=True, mark_failed=not oom)
                     dropped = True
                     break
             if dropped:
@@ -643,6 +647,17 @@ def clear_last_used():
     _last_used.clear()
 
 
+def locked(arch_id: str):
+    return _locked.get(arch_id)
+
+
+def set_locked(arch_id: str, key):
+    if key is None:
+        _locked.pop(arch_id, None)
+    else:
+        _locked[arch_id] = key
+
+
 def release_models(clear_ram_cache: bool = True):
     from ..vae import run as vae_run
 
@@ -652,6 +667,7 @@ def release_models(clear_ram_cache: bool = True):
     release_unet_arena()
     _unet_arenas.clear()
     _last_used.clear()
+    _locked.clear()
     _use_order.clear()
     vae_run.release_all()
     if clear_ram_cache:

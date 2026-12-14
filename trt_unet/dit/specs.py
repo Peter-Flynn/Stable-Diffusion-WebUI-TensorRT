@@ -25,6 +25,8 @@ class DitSpec:
     preset_name: str = ""
     preset_portrait: tuple = (832, 1216)
     preset_tokens: tuple = (1, 256, 1024)
+    # Set when the host pads cond and uncond to a shared length so CFG runs as batch 2 and profiles put opt at 2*opt.
+    batched_cfg: bool = False
     quant_prefixes: tuple = ()
     int8_skip_substrings: tuple = ()
     fp4_fp8_fallback_suffixes: tuple = ()
@@ -782,6 +784,7 @@ SPECS = {
             bcv_corrector=True,
             preset_name="Anima",
             preset_tokens=(1, 512, 1024),
+            batched_cfg=True,  # Forge Neo pads Anima text to >=512 tokens
             quant_prefixes=("blocks.",),
             int8_skip_substrings=("mlp.layer2",),
             fp4_fp8_fallback_suffixes=(".v_proj.weight",),
@@ -805,7 +808,6 @@ SPECS = {
             preset_name="MOSS-Image",
             preset_portrait=(896, 1152),
             quant_prefixes=("layers.", "text_embedder.blocks."),
-            int8_skip_substrings=("ffn_down",),
             fp4_fp8_fallback_suffixes=(".proj.v.weight",),
             sibling_groups=(("proj", ("q", "k", "v")), ("*", ("ffn_up", "ffn_gate"))),
             calib_shape=(8, 8, 32, 2.0),

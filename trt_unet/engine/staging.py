@@ -800,7 +800,12 @@ def passthrough_quant(gpu_base, kind: str, scale_dtype: torch.dtype, *, gscale_d
             if qdata.dtype != _FP8_E4M3 or qdata.shape[1] < cols:
                 return None
             return _passthrough_per_channel(qdata[:rows, :cols], getattr(params, "scale", None), quant.FP8, scale_dtype, scale_check=orig_scale)
-        if kind == quant.INT8 and layout_s == "TensorWiseINT8Layout" and not getattr(params, "convrot", False):
+        if kind == quant.INT8 and layout_s == "TensorWiseINT8Layout":
+            # INT8 engines rotate activations by quant.hadamard(), so only matching group-256 ConvRot weights pass through.
+            if not getattr(params, "convrot", False) or getattr(params, "convrot_groupsize", None) != quant.CONVROT_GROUP:
+                return None
+            if getattr(params, "tiled", False) or cols % quant.CONVROT_GROUP != 0 or cols > quant.CONVROT_MAX_K:
+                return None
             if qdata.dtype != torch.int8 or qdata.shape[1] < cols:
                 return None
             return _passthrough_per_channel(qdata[:rows, :cols], getattr(params, "scale", None), quant.INT8, scale_dtype, scale_check=orig_scale)
