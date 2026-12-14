@@ -199,8 +199,11 @@ def _flat_ops(
     head_dim_fn: Callable,
     rope_name: str,
     unpack_fn: Callable,
+    pack_fn: Callable,
     ps_attr: str = "patch_size",
     with_txt: bool = False,
+    pack_uses_txt: bool = False,
+    pass_with_txt: bool = False,
     default_s_txt: int = 256,
     tiny_s_txt: int = 6,
     core_tokens: Callable = None,
@@ -244,6 +247,20 @@ def _flat_ops(
             items.append(("rope_txt", mk(1, s_txt, 1, rh, 2, dtype=torch.float32, device=dev), {1: "context"}))
         return _append_trace(names, tensors, axes, items)
 
+    def _feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
+        ec = extra_conds or {}
+        sample, refs = _sample_as(feed, device, dtype), ec.get("ref_latents") or ()
+        if pack_uses_txt:
+            kw = {"ref_method": ec.get("ref_latents_method")}
+            if pass_with_txt:
+                kw["with_txt"] = with_txt
+            img_all, rope_img, rope_txt = pack_fn(module, sample, refs, feed["encoder_hidden_states"].shape[1], device, rope_cache, **kw)
+            feed["sample"], feed[rope_name] = img_all, rope_img
+            if with_txt:
+                feed["rope_txt"] = rope_txt
+        else:
+            feed["sample"], feed[rope_name] = pack_fn(module, sample, refs, device, rope_cache)
+
     def _unpack(module, arch, out, h, w):
         return unpack_fn(out, h, w, int(getattr(module, ps_attr, ps) or ps), arch.out_channels or arch.in_channels)
 
@@ -251,6 +268,7 @@ def _flat_ops(
         engine_extra_shapes=_engine_extra,
         call_extra_shapes=_call_extra,
         trace_inputs=_trace_inputs,
+        runtime_extra_feed=_feed,
         unpack_output=_unpack,
         core_tokens=core_tokens or (lambda s: int(s["encoder_hidden_states"][1]) + int(s["sample"][1])),
     )
@@ -275,11 +293,6 @@ def _head_dim_anima(module) -> int:
     if module is not None and getattr(module, "blocks", None):
         return int(getattr(getattr(module.blocks[0], "self_attn", None), "head_dim", 128))
     return 128
-
-
-def _anima_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
-    refs = (extra_conds or {}).get("ref_latents") or ()
-    feed["sample"], feed["rope"] = dit.anima_pack_and_rope(module, _sample_as(feed, device, dtype), refs, device, rope_cache)
 
 
 def _detect_moss(module, config):
@@ -396,20 +409,6 @@ def _make_flux_trace_forward(with_txt: bool):
         )
 
     return _fwd
-
-
-def _flux_runtime_feed(with_txt: bool):
-    def _feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
-        ec = extra_conds or {}
-        img_all, rope_img, rope_txt = dit.flux_pack_and_rope(
-            module, _sample_as(feed, device, dtype), ec.get("ref_latents") or (), feed["encoder_hidden_states"].shape[1], device, rope_cache,
-            with_txt=with_txt, ref_method=ec.get("ref_latents_method"),
-        )
-        feed["sample"], feed["rope_img"] = img_all, rope_img
-        if with_txt:
-            feed["rope_txt"] = rope_txt
-
-    return _feed
 
 
 def _flux_extract_call(module, arch, x, timestep, context, y=None, guidance=None, control=None, transformer_options={}, **kwargs):
@@ -537,13 +536,6 @@ def _detect_qwen(module, config):
     return dict(in_channels=in_c, context_dim=int(ctx), **_out_ch_extra(in_c, int(out_ch)))
 
 
-def _qwen_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
-    ec = extra_conds or {}
-    feed["sample"], feed["rope_img"], feed["rope_txt"] = dit.qwen_pack_and_rope(
-        module, _sample_as(feed, device, dtype), ec.get("ref_latents") or (), feed["encoder_hidden_states"].shape[1], device, rope_cache, ref_method=ec.get("ref_latents_method"),
-    )
-
-
 def _detect_qwen21(module, config):
     if not getattr(module, "transformer_blocks", None):
         return None
@@ -614,11 +606,6 @@ def _detect_krea2(module, config):
     if not (common.is_int(in_ch, 1) and common.is_int(ctx, 1) and common.is_int(txt_layers, 1)):
         return None
     return dict(in_channels=int(in_ch), context_dim=int(ctx), context_extra=(int(txt_layers),))
-
-
-def _krea2_runtime_feed(arch, module, feed, h, w, rope_cache, device, extra_conds=None, *, dtype=None):
-    refs = (extra_conds or {}).get("ref_latents") or ()
-    feed["sample"], feed["rope_img"] = dit.krea2_pack_and_rope(module, _sample_as(feed, device, dtype), refs, device, rope_cache)
 
 
 def _detect_pid(module, config):
@@ -794,9 +781,8 @@ SPECS = {
             core_blocks=("blocks", 2),
             detect=_detect_anima,
             trace_forward=dit.anima_traceable_forward,
-            runtime_extra_feed=_anima_runtime_feed,
             extract_call=_make_extract_call(5, pos_names=("padding_mask",)),
-            **_flat_ops(ps=2, head_dim_fn=_head_dim_anima, rope_name="rope", unpack_fn=dit.anima_unpack, ps_attr="patch_spatial", default_s_txt=512, tiny_s_txt=8, core_tokens=lambda s: int(s["sample"][1])),
+            **_flat_ops(ps=2, head_dim_fn=_head_dim_anima, rope_name="rope", unpack_fn=dit.anima_unpack, pack_fn=dit.anima_pack_and_rope, ps_attr="patch_spatial", default_s_txt=512, tiny_s_txt=8, core_tokens=lambda s: int(s["sample"][1])),
         ),
         DitSpec(
             kind="moss_image",
@@ -841,9 +827,8 @@ SPECS = {
             core_blocks=("double_blocks", "single_blocks"),
             detect=_make_detect_flux(2, 4096, check_flux1=True),
             trace_forward=_make_flux_trace_forward(with_txt=False),
-            runtime_extra_feed=_flux_runtime_feed(with_txt=False),
             extract_call=_flux_extract_call,
-            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=dit.unpack_flat_2d, with_txt=False),
+            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=dit.unpack_flat_2d, pack_fn=dit.flux_pack_and_rope, with_txt=False, pack_uses_txt=True, pass_with_txt=True),
         ),
         DitSpec(
             kind="flux2",
@@ -863,9 +848,8 @@ SPECS = {
             core_blocks=("double_blocks", "single_blocks"),
             detect=_make_detect_flux(1, 7680),
             trace_forward=_make_flux_trace_forward(with_txt=True),
-            runtime_extra_feed=_flux_runtime_feed(with_txt=True),
             extract_call=_flux_extract_call,
-            **_flat_ops(ps=1, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=dit.unpack_flat_2d, with_txt=True),
+            **_flat_ops(ps=1, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=dit.unpack_flat_2d, pack_fn=dit.flux_pack_and_rope, with_txt=True, pack_uses_txt=True, pass_with_txt=True),
         ),
         DitSpec(
             kind="chroma",
@@ -931,9 +915,8 @@ SPECS = {
             core_blocks=("transformer_blocks", 2),
             detect=_detect_qwen,
             trace_forward=dit.qwen_traceable_forward,
-            runtime_extra_feed=_qwen_runtime_feed,
             extract_call=_make_extract_call(5, pos_names=("attention_mask", "guidance", "transformer_options", "control"), extra_keys=("ref_latents_method",)),
-            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=lambda *a: dit.unpack_flat_2d(*a, unsqueeze_t=True), with_txt=True),
+            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=lambda *a: dit.unpack_flat_2d(*a, unsqueeze_t=True), pack_fn=dit.qwen_pack_and_rope, with_txt=True, pack_uses_txt=True),
         ),
         DitSpec(
             kind="qwen21",
@@ -980,9 +963,8 @@ SPECS = {
             core_blocks=("blocks", 2),
             detect=_detect_krea2,
             trace_forward=dit.krea2_traceable_forward,
-            runtime_extra_feed=_krea2_runtime_feed,
             extract_call=_make_extract_call(5, ctx_ndim=4, pos_names=("attention_mask", "transformer_options")),
-            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=lambda *a: dit.unpack_flat_2d(*a, unsqueeze_t=True, trailing=True), ps_attr="patch"),
+            **_flat_ops(ps=2, head_dim_fn=_pe_head_dim, rope_name="rope_img", unpack_fn=lambda *a: dit.unpack_flat_2d(*a, unsqueeze_t=True, trailing=True), pack_fn=dit.krea2_pack_and_rope, ps_attr="patch"),
         ),
         DitSpec(
             kind="pid",

@@ -546,21 +546,24 @@ def _host_slab(nbytes: int):
             cand = common.device()
             if cand.type == "cuda":
                 dev = cand
-    t, kind = torch.empty(size, dtype=torch.uint8), "pageable"
-    if dev is not None:
-        with contextlib.suppress(Exception), common.on_device(dev):
-            cudart = torch.cuda.cudart()
-            if int(cudart.cudaHostRegister(t.data_ptr(), t.numel(), 1)) == 0:  # cudaHostRegisterPortable
-                kind = "registered"
-            else:
-                cudart.cudaGetLastError()
-        if kind == "pageable":
-            del t
-            try:
-                with common.on_device(dev):
-                    t, kind = torch.empty(size, dtype=torch.uint8, pin_memory=True), "pinned"
-            except Exception:
-                t, dev = torch.empty(size, dtype=torch.uint8), None
+    with torch.inference_mode(False):
+        t, kind = torch.empty(size, dtype=torch.uint8), "pageable"
+        if dev is not None:
+            from ..engine import gpu
+
+            with contextlib.suppress(Exception), common.on_device(dev):
+                cudart = torch.cuda.cudart()
+                if int(cudart.cudaHostRegister(t.data_ptr(), t.numel(), 1)) == 0:  # cudaHostRegisterPortable
+                    kind = "registered"
+                else:
+                    gpu.clear_cuda_error(dev)
+            if kind == "pageable":
+                del t
+                try:
+                    with common.on_device(dev):
+                        t, kind = torch.empty(size, dtype=torch.uint8, pin_memory=True), "pinned"
+                except Exception:
+                    t, dev = torch.empty(size, dtype=torch.uint8), None
     _pinned.update(tensor=t, kind=kind, used=True, device=dev, high_water=nbytes)
     return t
 
@@ -569,10 +572,13 @@ def release_pinned():
     t = _pinned["tensor"]
     if t is not None and _pinned["kind"] == "registered":
         with contextlib.suppress(Exception):
+            from ..engine import gpu
+
             dev = _pinned["device"] or common.device()
             with common.on_device(dev):
                 torch.cuda.synchronize(dev)
-                torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
+                if int(torch.cuda.cudart().cudaHostUnregister(t.data_ptr())) != 0:
+                    gpu.clear_cuda_error(dev)
     _pinned.update(tensor=None, kind=None, used=False, device=None, high_water=0)
 
 
@@ -904,6 +910,8 @@ class Decode:
             held[key] = Held(base[offset:offset + nbytes].view(self.dtype).view(shape), key in plan.host)
         fill(held)
         io = torch.empty(max(max(plan.io), 1), dtype=torch.uint8, device=self.device)
+        if plan.host and self.copy_stream is not None:
+            _record_stream(self.copy_stream, io)
         if self.arena is not None:
             self.arena.get(plan.act)  # sized once to max stage activation so no engine rebinds
         stats_last = {key: n for n, st in enumerate(found) for _, key in st.norms}
@@ -977,6 +985,10 @@ class Decode:
         compute = torch.cuda.current_stream(self.device) if copy is not None else None
         if copy is not None:
             copy.wait_stream(compute)  # previous stage is done with working slab
+            load_evs = [torch.cuda.Event(), torch.cuda.Event()]
+            consumed_evs = [torch.cuda.Event(), torch.cuda.Event()]
+            ready_evs = [torch.cuda.Event(), torch.cuda.Event()]
+            stored_evs = [torch.cuda.Event(), torch.cuda.Event()]
         loaded, consumed, stored = {}, [None, None], [None, None]
 
         def load(k):
@@ -1001,7 +1013,7 @@ class Decode:
                     views[name] = view
                 event = None
                 if copy is not None:
-                    event = torch.cuda.Event()
+                    event = load_evs[slot]
                     event.record(copy)
             loaded[k] = (views, event)
 
@@ -1025,12 +1037,12 @@ class Decode:
             if copy is None:
                 out.t[a:b].copy_(staging)
                 return
-            ready = torch.cuda.Event()
+            ready = ready_evs[slot]
             ready.record(compute)
             with torch.cuda.stream(copy):
                 copy.wait_event(ready)
                 out.t[a:b].copy_(staging, non_blocking=True)
-                stored[slot] = torch.cuda.Event()
+                stored[slot] = stored_evs[slot]
                 stored[slot].record(copy)
 
         try:
@@ -1062,7 +1074,7 @@ class Decode:
                         rv[0].copy_(res.t[a:b].permute(1, 0, 2))
                     feed["res"] = rv
                 if staged and compute is not None:
-                    done = torch.cuda.Event()
+                    done = consumed_evs[k % 2]
                     done.record(compute)
                     consumed[k % 2] = done
                 if pending is not None:

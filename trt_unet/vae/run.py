@@ -4,7 +4,6 @@ import contextlib
 import gc
 import math
 import os
-import sys
 import threading
 import time
 import traceback
@@ -432,14 +431,18 @@ def _fit(model: VaeModel, top: int, need_for, engines: bool, load) -> tuple:
             return 0, *need_for(1), can
         if not loaded and not load():
             break
-    need, act = need_for(n)
-    model.beside = not engines or n > 1
-    free = model.make_room(room_for(n))
-    if free < room_for(n):
+    while True:
+        need, act = need_for(n)
+        model.beside = not engines or n > 1
+        free = model.make_room(room_for(n))
+        if free >= room_for(n):
+            model.arena.get(act)
+            return n, need, act, can
+        if n > 1:
+            n = next((m for m in range(n - 1, 1, -1) if room_for(m) <= free), 1)
+            continue
         logger.debug(f"Freeing {common.gib(room_for(n))} of VRAM left only {common.gib(free)}: the models loaded held more than reForge counts.")
         return 0, need, act, can
-    model.arena.get(act)
-    return n, need, act, can
 
 
 PLANNINGS = 8
@@ -519,9 +522,10 @@ _copy_streams = {}
 
 
 def _copy_stream(device):
-    if device not in _copy_streams:
-        _copy_streams[device] = torch.cuda.Stream(device=device)
-    return _copy_streams[device]
+    idx = common.device_index(device)
+    if idx not in _copy_streams:
+        _copy_streams[idx] = torch.cuda.Stream(device=device)
+    return _copy_streams[idx]
 
 
 def _whole_label(record: Record) -> str:
@@ -1144,29 +1148,33 @@ def _bmm_attention(q, k, v):
     out = torch.empty((b, c, n), device=q.device, dtype=q.dtype)
     k_mat, v_mat = k.reshape(b, c, n), v.reshape(b, c, n)
 
-    def run_chunked(mult: int, q_mat, step_fn):
-        raw_q = budget // max(1, mult * b * n * q.element_size())
-        q_chunk = min(1024, n, (raw_q // 64 * 64) if raw_q >= 64 else max(1, raw_q))
-        tries = list(dict.fromkeys(min(q_chunk, x) for x in (q_chunk, 256, 64, 16, 4, 1)))
+    def _try_q_chunks(tries, body):
         for idx, qc in enumerate(tries):
-            scores_buf = s = None
             try:
-                scores_buf = torch.empty((b, qc, n), device=q.device, dtype=q.dtype)
-                for i in range(0, n, qc):
-                    j = min(i + qc, n)
-                    s = scores_buf[:, :j - i]
-                    torch.bmm(q_mat[:, i:j], k_mat, out=s)
-                    step_fn(s, out[:, :, i:j])
-                return out.reshape(b, c, h, w)
+                return body(qc)
             except torch.cuda.OutOfMemoryError as e:
-                scores_buf = s = None
                 if idx == len(tries) - 1:
                     raise
                 common.clear_traceback(e)
                 torch.cuda.empty_cache()
             except _TritonFailed:
-                scores_buf = s = None
                 return None
+
+    def run_chunked(mult: int, q_mat, step_fn):
+        raw_q = budget // max(1, mult * b * n * q.element_size())
+        q_chunk = min(1024, n, (raw_q // 64 * 64) if raw_q >= 64 else max(1, raw_q))
+        tries = list(dict.fromkeys(min(q_chunk, x) for x in (q_chunk, 256, 64, 16, 4, 1)))
+
+        def _body(qc):
+            scores_buf = torch.empty((b, qc, n), device=q.device, dtype=q.dtype)
+            for i in range(0, n, qc):
+                j = min(i + qc, n)
+                s = scores_buf[:, :j - i]
+                torch.bmm(q_mat[:, i:j], k_mat, out=s)
+                step_fn(s, out[:, :, i:j])
+            return out.reshape(b, c, h, w)
+
+        return _try_q_chunks(tries, _body)
 
     def _triton_call(kernel, grid, *args, **kw):
         try:
@@ -1212,59 +1220,49 @@ def _bmm_attention(q, k, v):
             q_chunk = min(2048, n, (raw_q // 64 * 64) if raw_q >= 64 else max(1, raw_q))
             tries = list(dict.fromkeys(min(q_chunk, x) for x in (q_chunk, 1024, 512, 256, 64, 16, 4, 1)))
             n_kblocks = (n + kc - 1) // kc
-            res = None
+
+            def _online_body(qc):
+                s_buf = torch.empty((b, qc, kc), device=q.device, dtype=q.dtype)
+                acc_buf = torch.empty((b, c, qc), device=q.device, dtype=torch.float32)
+                tmp_buf = torch.empty((b, c, qc), device=q.device, dtype=q.dtype)
+                m_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
+                l_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
+                alpha_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
+                beta_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
+                for i in range(0, n, qc):
+                    j = min(i + qc, n)
+                    rows = j - i
+                    qi, oi = q_mat[:, i:j], out[:, :, i:j]
+                    acc, tmp = acc_buf[:, :, :rows], tmp_buf[:, :, :rows]
+                    grid_acc = (triton_mod.cdiv(rows, 256), c, b)
+                    for bi_k, k0 in enumerate(range(0, n, kc)):
+                        k1_end = min(k0 + kc, n)
+                        cols = k1_end - k0
+                        s = s_buf[:, :rows, :cols]
+                        torch.bmm(qi, k_mat[:, :, k0:k1_end], out=s)
+                        is_first = bi_k == 0
+                        is_last = bi_k == n_kblocks - 1
+                        _triton_call(
+                            online_sm, (rows, b),
+                            s, s.stride(0), s.stride(1),
+                            m_buf, l_buf, alpha_buf, beta_buf, m_buf.stride(0),
+                            cols, k_scale_log2,
+                            IS_FIRST=is_first, BLOCK_N=kc, num_warps=8,
+                        )
+                        torch.bmm(v_mat[:, :, k0:k1_end], s.transpose(1, 2), out=tmp)
+                        _triton_call(
+                            acc_upd, grid_acc,
+                            acc, tmp, alpha_buf, beta_buf,
+                            acc.stride(0), acc.stride(1), acc.stride(2), alpha_buf.stride(0),
+                            rows,
+                            IS_FIRST=is_first, IS_LAST=is_last, L=l_buf, Out=oi,
+                            osb=oi.stride(0), osc=oi.stride(1), osr=oi.stride(2),
+                            BLOCK_R=256, num_warps=4,
+                        )
+                return out.reshape(b, c, h, w)
+
             with common.on_device(q.device):
-                for idx, qc in enumerate(tries):
-                    s_buf = acc_buf = tmp_buf = m_buf = l_buf = alpha_buf = beta_buf = None
-                    try:
-                        s_buf = torch.empty((b, qc, kc), device=q.device, dtype=q.dtype)
-                        acc_buf = torch.empty((b, c, qc), device=q.device, dtype=torch.float32)
-                        tmp_buf = torch.empty((b, c, qc), device=q.device, dtype=q.dtype)
-                        m_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
-                        l_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
-                        alpha_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
-                        beta_buf = torch.empty((b, qc), device=q.device, dtype=torch.float32)
-                        for i in range(0, n, qc):
-                            j = min(i + qc, n)
-                            rows = j - i
-                            qi, oi = q_mat[:, i:j], out[:, :, i:j]
-                            acc, tmp = acc_buf[:, :, :rows], tmp_buf[:, :, :rows]
-                            grid_acc = (triton_mod.cdiv(rows, 256), c, b)
-                            for bi_k, k0 in enumerate(range(0, n, kc)):
-                                k1_end = min(k0 + kc, n)
-                                cols = k1_end - k0
-                                s = s_buf[:, :rows, :cols]
-                                torch.bmm(qi, k_mat[:, :, k0:k1_end], out=s)
-                                is_first = bi_k == 0
-                                is_last = bi_k == n_kblocks - 1
-                                _triton_call(
-                                    online_sm, (rows, b),
-                                    s, s.stride(0), s.stride(1),
-                                    m_buf, l_buf, alpha_buf, beta_buf, m_buf.stride(0),
-                                    cols, k_scale_log2,
-                                    IS_FIRST=is_first, BLOCK_N=kc, num_warps=8,
-                                )
-                                torch.bmm(v_mat[:, :, k0:k1_end], s.transpose(1, 2), out=tmp)
-                                _triton_call(
-                                    acc_upd, grid_acc,
-                                    acc, tmp, alpha_buf, beta_buf,
-                                    acc.stride(0), acc.stride(1), acc.stride(2), alpha_buf.stride(0),
-                                    rows,
-                                    IS_FIRST=is_first, IS_LAST=is_last, L=l_buf, Out=oi,
-                                    osb=oi.stride(0), osc=oi.stride(1), osr=oi.stride(2),
-                                    BLOCK_R=256, num_warps=4,
-                                )
-                        res = out.reshape(b, c, h, w)
-                        break
-                    except torch.cuda.OutOfMemoryError as e:
-                        s_buf = acc_buf = tmp_buf = m_buf = l_buf = alpha_buf = beta_buf = None
-                        if idx == len(tries) - 1:
-                            raise
-                        common.clear_traceback(e)
-                        torch.cuda.empty_cache()
-                    except _TritonFailed:
-                        s_buf = acc_buf = tmp_buf = m_buf = l_buf = alpha_buf = beta_buf = None
-                        break
+                res = _try_q_chunks(tries, _online_body)
             if res is not None:
                 return res
 
@@ -1290,21 +1288,6 @@ def _attention(model: VaeModel, vae, q, k, v, encoding: bool = False, out_scale:
 _FINISH_CHUNK_BYTES = 16 << 20
 
 
-def _hint_hugepage(t: torch.Tensor):
-    if sys.platform != "linux" or not t.is_cpu:
-        return
-    with contextlib.suppress(Exception):
-        from ..engine import refits
-
-        if not hasattr(refits._libc(), "madvise"):
-            return
-        ptr, nbytes, page = t.data_ptr(), t.numel() * t.element_size(), refits.PAGE
-        start = (ptr + page - 1) & ~(page - 1)
-        end = (ptr + nbytes) & ~(page - 1)
-        if end > start:
-            refits._libc().madvise(start, end - start, refits._MADV_HUGEPAGE)
-
-
 def _pinned_row_slots(b: int, c: int, h: int, w: int, dtype: torch.dtype, *, vram_need=None, device=None):
     row_bytes = b * w * c * dtype.itemsize
     chunk_rows = min(h, max(1, _FINISH_CHUNK_BYTES // max(1, row_bytes)))
@@ -1324,6 +1307,8 @@ def _pinned_row_slots(b: int, c: int, h: int, w: int, dtype: torch.dtype, *, vra
 def _finish_output_pipelined(vae, image, device, out_dev, out):
     # Double-buffered pinned D2H + 2-thread CPU copy overlaps GPU process_output/PCIe DMA with Linux page-fault+memcpy
     # while bounding GPU temp VRAM to one ~16 MiB chunk (~5.6x faster at 2048x2944: 56 ms -> 10 ms).
+    from ..engine import refits
+
     b, c, h, w = image.shape
     total_bytes = b * h * w * c * 4
     mult = 12 if image.dtype == torch.float32 else 16
@@ -1338,15 +1323,13 @@ def _finish_output_pipelined(vae, image, device, out_dev, out):
     else:
         dst = torch.empty((b, h, w, c), device=out_dev, dtype=torch.float32)
         if total_bytes >= (8 << 20):
-            _hint_hugepage(dst)
+            refits.hint_hugepage(dst)
     chunks = [(r0, min(r0 + chunk_rows, h)) for r0 in range(0, h, chunk_rows)]
     compute_stream = torch.cuda.current_stream(device)
     copy_stream = _copy_stream(device)
-    pool = None
-    if total_bytes >= (16 << 20):
-        from ..engine import refits
-
-        pool = refits._work_pool()
+    pool = refits.work_pool() if total_bytes >= (16 << 20) else None
+    ev_gs = [torch.cuda.Event() for _ in range(n_slots)]
+    ev_ds = [torch.cuda.Event() for _ in range(n_slots)]
     events = [None, None]
     prev_fut = None
 
@@ -1358,13 +1341,12 @@ def _finish_output_pipelined(vae, image, device, out_dev, out):
         if k == 0 and (tuple(g.shape) != (b, nr, w, c) or g.dtype != torch.float32):
             return False
         pin = slots[slot][: b * nr * w * c].view(b, nr, w, c)
-        ev_g = torch.cuda.Event()
+        ev_g, ev_d = ev_gs[slot], ev_ds[slot]
         ev_g.record(compute_stream)
         with torch.cuda.stream(copy_stream):
             copy_stream.wait_event(ev_g)
             pin.copy_(g, non_blocking=True)
             g.record_stream(copy_stream)
-            ev_d = torch.cuda.Event()
             ev_d.record(copy_stream)
         events[slot] = (ev_d, pin, r0, r1)
         return True
@@ -1458,6 +1440,8 @@ def _encode_in_pipelined(vae, chunk, device, dtype, wscale: float):
     copy_stream.wait_stream(compute_stream)
     for g in g_bufs:
         g.record_stream(copy_stream)
+    h2d_pool = [torch.cuda.Event() for _ in range(n_slots)]
+    used_pool = [torch.cuda.Event() for _ in range(n_slots)]
     ev_h2d = [None, None]
     ev_used = [None, None]
     try:
@@ -1470,11 +1454,11 @@ def _encode_in_pipelined(vae, chunk, device, dtype, wscale: float):
             pin = slots[slot][: b * nr * w * c].view(b, nr, w, c)
             pin.copy_(bhwc[:, r0:r1])
             g_tmp = g_bufs[slot][:, :nr]
+            ev = h2d_pool[slot]
             with torch.cuda.stream(copy_stream):
                 if ev_used[slot] is not None:
                     copy_stream.wait_event(ev_used[slot])
                 g_tmp.copy_(pin, non_blocking=True)
-                ev = torch.cuda.Event()
                 ev.record(copy_stream)
                 ev_h2d[slot] = ev
             compute_stream.wait_event(ev)
@@ -1484,7 +1468,7 @@ def _encode_in_pipelined(vae, chunk, device, dtype, wscale: float):
             if wscale != 1.0:
                 p_gpu = p_gpu.float() * wscale
             dst[:, :, r0:r1, :].copy_(p_gpu.to(dtype))
-            ev_u = torch.cuda.Event()
+            ev_u = used_pool[slot]
             ev_u.record(compute_stream)
             ev_used[slot] = ev_u
         return dst

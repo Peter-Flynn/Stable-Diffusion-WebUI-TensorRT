@@ -31,10 +31,33 @@ def padded_hw(arch, h: int, w: int) -> tuple:
 
 
 def is_nonempty_dm_wrappers(wrappers) -> bool:
-    dm = (wrappers or {}).get("diffusion_model")
+    if not wrappers:
+        return False
+    if not isinstance(wrappers, dict):
+        return True
+    dm = wrappers.get("diffusion_model")
     if not dm:
         return False
     return any(bool(v) for v in dm.values()) if isinstance(dm, dict) else True
+
+
+def _nonempty_patch_group(val) -> bool:
+    return (isinstance(val, dict) and any(val.values())) or (bool(val) and not isinstance(val, dict))
+
+
+def _patch_group_keys(options: dict) -> list:
+    keys = set()
+    for group in ("patches", "patches_replace"):
+        val = options.get(group)
+        if isinstance(val, dict):
+            keys.update(k for k, v in val.items() if v)
+        elif val:
+            keys.add(group)
+    return sorted(keys)
+
+
+def _has_extra_options(options: dict) -> bool:
+    return any(options.get(k) for k in EXTRA_TRANSFORMER_OPTIONS)
 
 
 def is_spectrum_wrapper(patcher) -> bool:
@@ -127,17 +150,15 @@ def skips_block(fn) -> bool:
 
 
 def skipped_blocks(p, transformer_options: dict):
-    # Returns a sorted tuple of block indices to skip when every patch in transformer_options is a
-    # supported Skip Layer Guidance bypass for this engine, or None if any unsupported patch is present.
     spec = p._dit_spec
     if spec is None or not spec.skip_blocks or p.skip_count <= 0:
         return None
-    if any(transformer_options.get(k) for k in EXTRA_TRANSFORMER_OPTIONS) or is_nonempty_dm_wrappers(transformer_options.get("wrappers")):
+    if (
+        _has_extra_options(transformer_options)
+        or is_nonempty_dm_wrappers(transformer_options.get("wrappers"))
+        or _nonempty_patch_group(transformer_options.get("patches"))
+    ):
         return None
-    patches = transformer_options.get("patches")
-    if patches:
-        if not isinstance(patches, dict) or any(patches.values()):
-            return None
     pr = transformer_options.get("patches_replace")
     if not pr:
         return ()
@@ -288,10 +309,7 @@ def unsupported(patcher, arch=None, records=(), *, x=None, sigmas=None) -> str:
         if paddings:
             return "tiling (circular padding)" if paddings == {"circular"} else f"non-zero conv padding ({', '.join(sorted(paddings))})"
     options = model_options.get("transformer_options") or {}
-    kinds = sorted({k for group in ("patches", "patches_replace") for k, v in (options.get(group) or {}).items() if v})
-    for extra in EXTRA_TRANSFORMER_OPTIONS:
-        if options.get(extra):
-            kinds.append(extra)
+    kinds = _patch_group_keys(options) + [k for k in EXTRA_TRANSFORMER_OPTIONS if options.get(k)]
     if is_nonempty_dm_wrappers(options.get("wrappers")) or is_nonempty_dm_wrappers(getattr(patcher, "wrappers", None)):
         kinds.append("UNet wrappers")
     if any(k.startswith("diffusion_model.") for k in getattr(patcher, "object_patches", {})):
@@ -319,11 +337,11 @@ def check_transformer_options(p, transformer_options: dict, kind: str = "model")
         skipped = skipped_blocks(p, transformer_options)
         if skipped is not None:
             return skipped
-    patches = transformer_options.get("patches")
-    pr = transformer_options.get("patches_replace")
-    has_patches = (isinstance(patches, dict) and any(patches.values())) or (bool(patches) and not isinstance(patches, dict))
-    has_pr = (isinstance(pr, dict) and any(pr.values())) or (bool(pr) and not isinstance(pr, dict))
-    if has_patches or has_pr or any(transformer_options.get(k) for k in EXTRA_TRANSFORMER_OPTIONS):
+    if (
+        _nonempty_patch_group(transformer_options.get("patches"))
+        or _nonempty_patch_group(transformer_options.get("patches_replace"))
+        or _has_extra_options(transformer_options)
+    ):
         p.fall_back(f"TensorRT engines can't apply {kind} patches")
     if is_nonempty_dm_wrappers(transformer_options.get("wrappers")):
         p.fall_back(f"TensorRT engines can't apply {kind} wrappers")

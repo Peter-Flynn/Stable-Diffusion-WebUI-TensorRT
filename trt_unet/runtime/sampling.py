@@ -151,7 +151,7 @@ def _drop_shallow_for_vram(model: TrtModel, p: "Pass" = None):
     model._drop_shallow(account=True, mark_failed=False)
     common.mm().soft_empty_cache(force=True)
     if p is not None:
-        p._no_shallow.add(model.record.key)
+        p._disable_shallow(model.record.key)
         if p.dit_speed is not None:
             p.dit_speed.set_has_shallow(False)
 
@@ -174,7 +174,7 @@ def fits(model: TrtModel, p: "Pass", x, unet_batch: int = None):
             full_load = trt_model.load_bytes(model, False, p.weights)
             need_full = held + common.padded(full_load + calls)
             if need_full <= room:
-                p._no_shallow.add(model.record.key)
+                p._disable_shallow(model.record.key)
                 logger.info(
                     f"Skipping the Speed Hacks shallow engine for the {model.name} at {sizes(x, arch)} to fit VRAM "
                     f"({common.gib(need_full)} full vs {common.gib(room)} available)."
@@ -240,8 +240,7 @@ def engine_records(patcher, x, *, sigmas=None):
     def _fallback(category: str, why: str, msg: str = None):
         if msg:
             notify(msg)
-        diagnostics.new_pass_diag(arch, x, backend="pytorch", fallback_stage="preflight", fallback_category=category, fallback_reason=why)
-        diagnostics.write_infotext_pass(mode="PyTorch fallback", fallback=why)
+        diagnostics.record_fallback("preflight", category, why, arch=arch, x=x, create=True)
         return None, False
 
     records = []
@@ -250,7 +249,8 @@ def engine_records(patcher, x, *, sigmas=None):
         records, saved, prec, _ = store.resolve_runtime_engines(arch, patcher, precision_override=diagnostics.precision_override())
         if not records and saved != quant.AUTO:
             prec_note = f" ({quant.LABELS.get(prec, prec)})"
-    if not records:  # with "Automatic" that's normal (e.g. a refiner of another architecture), so no warning
+    # Under "Automatic", missing engines are normal (e.g. a refiner of another architecture), so suppress warnings.
+    if not records:
         if arch is None:
             return _fallback(
                 "no_engine", "unsupported architecture",
@@ -282,9 +282,6 @@ def engine_records(patcher, x, *, sigmas=None):
             f"No {arch.name} profile covers {w * ds}x{h * ds} at batch size {b}{ref_note}, so this pass runs on PyTorch. Add one in the TensorRT tab.",
         )
     hacks = chosen == diagnostics.SPEED_HACKS and any(r.supports_speed_hacks for r in records)
-    if hacks and (blocked := guards.hacks_blocked_reason(arch, patcher, x)):
-        logger.debug(f"Disabled TensorRT Speed Hacks while {blocked} is active.")
-        hacks = False
     if chosen == diagnostics.SPEED_HACKS and (failed := sum(not r.supports_speed_hacks for r in records)):
         retry = " Building them again in the TensorRT tab retries once." if any(r.retry_speed_hacks for r in records) else ""
         notify(f"Speed Hacks couldn't be built for {failed} of the {arch.name} engines, so they run without them.{retry}")
@@ -359,8 +356,10 @@ class Pass(torch_fallback.TorchFallbackMixin):
                         logger.debug(f"Disabled TensorRT Speed Hacks for {arch.name} (in_channels != out_channels).")
                         hacks = False
                 else:
-                    self.tracker = fresh.Tracker(compat.model_sampling(model), common.device(), model.diffusion_model.out_channels)
-                    self.schedule = speed.Schedule(*diagnostics.speed_settings())
+                    sched = speed.Schedule(*diagnostics.speed_settings())
+                    self.schedule = sched
+                    if not bcv.wants_bcv_rts(False, sched.quality):
+                        self.tracker = fresh.Tracker(compat.model_sampling(model), common.device(), model.diffusion_model.out_channels)
             except Exception as e:
                 notify(f"Speed Hacks failed ({e}), so this pass runs without them.", e)
                 self.tracker = self.schedule = self.dit_speed = None
@@ -422,7 +421,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         if not options.get("tiled_diffusion"):
             self._hint_batching()
         self.started = self.dit_speed if arch.is_dit else self.schedule  # for end()'s report once Speed Hacks turn off mid-pass
-        if hacks:
+        if self.tracker is not None or self.dit_speed is not None:
             self._watch_apply_model(model)
 
     def note_bcv_stats(self, b2: int, b1: int, corr: int, sssi: int):
@@ -463,6 +462,25 @@ class Pass(torch_fallback.TorchFallbackMixin):
             self._select_cache[ckey] = choice
         return choice
 
+    def _recent_models(self, *, exclude=None, include=None) -> list:
+        return [
+            m for m in trt_model.loaded_models()
+            if m is not exclude and (m is include or (self._eval_id - self._engine_eval.get(m.record.key, -99)) <= 2)
+        ]
+
+    def _disable_shallow(self, key):
+        self._no_shallow.add(key)
+        if self.tracker is None:
+            return
+        for r, _ in self.slots:
+            if r.speed_hacks is None or r.key in self._no_shallow:
+                continue
+            m = trt_model.get_model(r.key)
+            if m is None or not m.shallow_failed:
+                return
+        self.tracker.release()
+        self.tracker = None
+
     def _joint_record(self, shapes: list):
         if not shapes:
             return None
@@ -479,7 +497,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             return None
         hb, hh, hw, hctx = max(shapes, key=lambda t: t[0] * t[1] * t[2])
         subset = [self.shapes[i] for i in valid]
-        pref = {k for k, i in enumerate(valid) if (m := trt_model._models.get(self.slots[i][0].key)) is not None and m.loaded}
+        pref = {k for k, i in enumerate(valid) if (m := trt_model.get_model(self.slots[i][0].key)) is not None and m.loaded}
         choice = profiles.select(subset, hb, hh, hw, hctx, prefer=pref, allow_context_repeat=allow, **self._edit_dims(hh, hw, refs))
         return self.slots[valid[choice[0]]][0] if choice is not None else None
 
@@ -501,7 +519,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         else:
             slot_keys = {r.key for r, _ in self.slots}
             anchor_model = next(
-                (m for m in trt_model._models.values() if m.loaded and m.record.key in slot_keys and self._covers_anchor(m.record)),
+                (m for m in trt_model.loaded_models() if m.record.key in slot_keys and self._covers_anchor(m.record)),
                 self.model,
             )
         return call_vram(anchor_model, self.patcher, self.arch.latent_shape(ab, ah, aw, self.channels), unet_batch=ab)
@@ -516,8 +534,8 @@ class Pass(torch_fallback.TorchFallbackMixin):
         need = self._need_for(target, want_shallow, call_shape, min_calls=self._anchor_act_bytes())
         active = {k for k, ev in self._engine_eval.items() if (self._eval_id - ev) <= 2} | {self.model.record.key}
         other_engines = sum(
-            other.loaded_size() for other in trt_model._models.values()
-            if other is not target and other.record.key not in active and other.loaded and common.same_device(other.load_device, target.load_device)
+            other.loaded_size() for other in trt_model.loaded_models(target.load_device)
+            if other is not target and other.record.key not in active
         )
         act_bytes = trt_model.arena_bytes(self.model)
         avail = common.obtainable(target.load_device, keep=[target, *self._cnet_models], engines=False, at_least=need - other_engines - act_bytes) + other_engines + act_bytes
@@ -548,7 +566,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             with self._hold_only(model, self.patcher, *self._cnet_models):
                 model.sync(keep_act_scales=self._lora_transitioned, refresh_params=not fresh)
         if had_shallow and not model.shallow_loaded:
-            self._no_shallow.add(model.record.key)
+            self._disable_shallow(model.record.key)
         uuid = getattr(self.patcher, "patches_uuid", None)
         if uuid is not None:
             self._synced[model.record.key] = (uuid, model.shallow_loaded)
@@ -582,11 +600,11 @@ class Pass(torch_fallback.TorchFallbackMixin):
             self._hold()
             if discard is not None and discard is not model and discard.loaded:
                 trt_model.unload(discard, keep=False)
-            for other in list(trt_model._models.values()):
-                if other is not model and other.opened and not other.loaded:
+            for other in trt_model.loaded_models(opened_only=True):
+                if other is not model and not other.loaded:
                     trt_model.unload(other, keep=False)
             others = sorted(
-                (other for other in trt_model._models.values() if other is not model and other.loaded),
+                (other for other in trt_model.loaded_models() if other is not model),
                 key=lambda m: trt_model.use_order(m.record.key),
             )
             base_need = self._need_for(model, want_shallow, call_shape) if (others or was_loaded) else 0
@@ -614,7 +632,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             finally:
                 model._keep_act_scales = False
             if not was_loaded and want_shallow and not model.shallow_loaded:
-                self._no_shallow.add(record.key)
+                self._disable_shallow(record.key)
             freshly_synced = getattr(model, "_sync_seq", 0) != sync_before
             if was_loaded and not trt_model.is_most_recent(record.key):
                 refits.used(record.key)
@@ -636,7 +654,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 with torch.inference_mode(), self._hold_only(model, self.patcher, *self._cnet_models):
                     model.load_shallow(keep_act_scales=self._lora_transitioned)
             except Exception as e:
-                self._no_shallow.add(record.key)
+                self._disable_shallow(record.key)
                 notify(f"Couldn't load the Speed Hacks part of the {model.name}, so it runs without Speed Hacks: {e}")
             else:
                 if uuid is not None and model.shallow_loaded:
@@ -646,7 +664,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         return model
 
     def preferred(self) -> set:
-        loaded = {r.key for r, _ in self.slots if (m := trt_model._models.get(r.key)) is not None and m.loaded}
+        loaded = {r.key for r, _ in self.slots if (m := trt_model.get_model(r.key)) is not None and m.loaded}
         if loaded:
             return {i for i, (r, _) in enumerate(self.slots) if r.key in loaded}
         key = trt_model.locked(self.arch_id) or trt_model.last_used(self.arch_id)
@@ -660,7 +678,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
     def _refresh_hold(self):
         if self.model is None:
             return
-        held = [m for m in dict.fromkeys(trt_model._models.get(r.key) for r, _ in self.slots) if m is not None and m.loaded]
+        held = [m for m in dict.fromkeys(trt_model.get_model(r.key) for r, _ in self.slots) if m is not None and m.loaded]
         self._hold(*(held or (self.model,)), self.patcher, *self._cnet_models)
 
     @contextlib.contextmanager
@@ -710,7 +728,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
     def _speed_hacks(self, rethrow_oom: bool = False):
         from ..engine import runner as engine_mod
 
-        # Speed Hacks' own work: an error in it turns them off for the rest of the pass, and the engine keeps running
         engine_mod.LOGGER.clear()
         failures = gpu.failures()
         try:
@@ -731,19 +748,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
         notify(f"{reason}, so the rest of this pass runs without them.", error)
         self._release_speed_hacks()
 
-    @staticmethod
-    def _put_attr(obj, name: str, value):
-        if value is None:
-            obj.__dict__.pop(name, None)
-        else:
-            setattr(obj, name, value)
-
-    @classmethod
-    def _unwrap_attr(cls, obj, name: str):
-        cur = obj.__dict__.get(name)
-        if hasattr(cur, "_trt_before"):
-            cls._put_attr(obj, name, cur._trt_before)
-
     def _restore(self):
         self._unwrap_attr(self.patcher.model, "memory_required")
         self._unwrap_attr(self.patcher.model, "apply_model")
@@ -757,9 +761,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
         else:
             trt_model.release_unet_arena(common.device())
         self._release_speed_hacks()
-        for model in trt_model._models.values():
-            if model.weights is self.weights:
-                model.weights = None  # don't keep this checkpoint alive
+        trt_model.clear_weights(self.weights)
         if self.weights is not None:
             self.weights.params.clear()
 
@@ -866,17 +868,14 @@ class Pass(torch_fallback.TorchFallbackMixin):
 
     def fall_back(self, reason: str, error: Exception = None):
         self.fallback = reason
-        if self._diag_entry is not None:
-            diagnostics.update_pass_diag(
-                self._diag_entry,
-                backend="mixed" if self._calls_trt > 0 else "pytorch",
-                calls_trt=self._calls_trt,
-                calls_torch=self._calls_torch,
-                fallback_stage="runtime",
-                fallback_category="oom" if "vram" in reason.lower() else "runtime",
-                fallback_reason=reason,
-            )
-        diagnostics.write_infotext_pass(mode="PyTorch fallback", fallback=reason)
+        diagnostics.record_fallback(
+            "runtime",
+            "oom" if "vram" in reason.lower() else "runtime",
+            reason,
+            entry=self._diag_entry,
+            calls_trt=self._calls_trt,
+            calls_torch=self._calls_torch,
+        )
         notify(f"{reason}, so the rest of this pass runs on PyTorch.", error)
         if self._torch_fast_loaded:
             self._unload_torch_weights()
@@ -966,10 +965,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     self._call_torch(f"{w * ds}x{h * ds} would evict it", cur_shape)
             if stay is None:
                 need_load = not target.loaded or (want_shallow and not target.shallow_loaded)
-                active_before = {
-                    m.record.key: m for m in trt_model._models.values()
-                    if m.loaded and (m is prev_model or (self._eval_id - self._engine_eval.get(m.record.key, -99)) <= 2)
-                }
+                active_before = {m.record.key: m for m in self._recent_models(include=prev_model)}
                 try:
                     if need_load and prev_model is not None and prev_model.loaded:
                         load_need = common.padded(trt_model.load_bytes(target, want_shallow, self.weights))
@@ -1005,7 +1001,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
 
     @staticmethod
     def _tensor_sig(t: torch.Tensor) -> tuple:
-        return (tuple(t.shape), t.data_ptr(), common.tensor_version(t))
+        return (tuple(t.shape), tuple(t.stride()), t.dtype, t.device, t.data_ptr(), common.tensor_version(t))
 
     def _unpack(self, out_t, h: int, w: int, limit: int):
         spec = self._dit_spec
@@ -1205,7 +1201,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             self.schedule.deep.clear()
             self.schedule.full_calls += 1
             return None
-        if not (self.schedule is not None and not self.schedule.idle and self.model.shallow_loaded):
+        if not (self.schedule is not None and self.tracker is not None and not self.schedule.idle and self.model.shallow_loaded):
             return None
         if self.schedule.done:
             self.schedule.full_calls += 1
@@ -1291,7 +1287,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             self._cur_eval_shapes.append(cur_shape)
         record, profile, padded, repeats = self._select_and_load(x, b, h, w, ctx_len, cur_shape, edit_kw, refs, resumed_choice)
         if len(self._cur_eval_shapes) >= 2 and len({(sh, sw) for _, sh, sw, _ in self._cur_eval_shapes}) >= 2:
-            loaded_keys = {r.key for r, _ in self.slots if (m := trt_model._models.get(r.key)) is not None and m.loaded}
+            loaded_keys = {r.key for r, _ in self.slots if (m := trt_model.get_model(r.key)) is not None and m.loaded}
             if len(loaded_keys) == 1 and (joint := self._joint_record(self._cur_eval_shapes)) is not None and joint.key in loaded_keys:
                 self._lock = joint.key
             elif self._lock is not None and (len(loaded_keys) != 1 or self._lock not in loaded_keys):
@@ -1367,11 +1363,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             before_free = common.free(dev)
             self.model.engine.release_activations()
             unloaded_torch = self._drop_coexist_torch()
-            active_other = [
-                m for m in trt_model._models.values()
-                if m is not self.model and m.loaded and (self._eval_id - self._engine_eval.get(m.record.key, -99)) <= 2
-            ]
-            # Evict non-engine models (CLIP/VAE) and stale engines first while keeping active engines of this pass resident.
+            active_other = self._recent_models(exclude=self.model)
             if active_other:
                 with self._hold_only(self.model, self.patcher, *self._cnet_models, *active_other):
                     freed = common.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models, *active_other), soft=True)
@@ -1396,8 +1388,6 @@ class Pass(torch_fallback.TorchFallbackMixin):
                         _drop_shallow_for_vram(self.model, self)
                     self.drop_speed_hacks("Speed Hacks ran out of VRAM")
                     return None
-                if hack and hack[2] is not None and self.schedule is not None and self.started is not None:
-                    self.started.ran_full()
                 if hack:
                     hack.clear()
                 if self.model is not None and self.model.shallow_loaded:

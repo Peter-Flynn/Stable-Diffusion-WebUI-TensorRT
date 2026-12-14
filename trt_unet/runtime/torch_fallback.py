@@ -177,7 +177,8 @@ class TorchFallbackMixin:
         model = self.patcher.model
         off = torch.device(self.patcher.offload_device)
         patches = getattr(self.patcher, "patches", None) or {}
-        self.weights.refresh()
+        if patches:
+            self.weights.refresh(keep_act_scales=self._lora_transitioned)
         use_lora = bool(patches) and self.weights.patches is patches and self.weights.module is getattr(model, "diffusion_model", None)
         prefix_dm = "diffusion_model."
         align256, align16 = lambda n: (n + 255) & ~255, staging.align16
@@ -470,27 +471,41 @@ class TorchFallbackMixin:
         with contextlib.suppress(Exception):
             common.mm().soft_empty_cache(force=True)
 
+    @staticmethod
+    def _put_attr(obj, name: str, value):
+        if value is None:
+            obj.__dict__.pop(name, None)
+        else:
+            setattr(obj, name, value)
+
+    @classmethod
+    def _unwrap_attr(cls, obj, name: str):
+        cur = obj.__dict__.get(name)
+        if hasattr(cur, "_trt_before"):
+            cls._put_attr(obj, name, cur._trt_before)
+
+    @classmethod
+    @contextlib.contextmanager
+    def _raw_attr(cls, obj, name: str):
+        saved = obj.__dict__.get(name, _MISSING)
+        raw = saved
+        while hasattr(raw, "_trt_before"):
+            raw = raw._trt_before
+        if raw is not saved:
+            cls._put_attr(obj, name, raw)
+        try:
+            yield
+        finally:
+            if raw is not saved:
+                obj.__dict__[name] = saved
+
     def _torch_act_bytes(self, shape: tuple) -> int:
         sb, sh, sw, _ = shape
         prec = self.model.record.precision if self.model is not None else None
         est = working.call_bytes(self.arch, self.patcher, sb, sw * self.arch.downscale, sh * self.arch.downscale, precision=prec)
         full_shape = list(self.arch.latent_shape(sb, sh, sw, self.channels))
-        with contextlib.suppress(Exception):
-            model = self.patcher.model
-            saved = model.__dict__.get("memory_required", _MISSING)
-            raw = saved
-            while hasattr(raw, "_trt_before"):
-                raw = raw._trt_before
-            if raw is not saved:
-                if raw is None:
-                    model.__dict__.pop("memory_required", None)
-                else:
-                    model.__dict__["memory_required"] = raw
-            try:
-                pt = self.patcher.memory_required(full_shape)
-            finally:
-                if raw is not saved:
-                    model.__dict__["memory_required"] = saved
+        with contextlib.suppress(Exception), self._raw_attr(self.patcher.model, "memory_required"):
+            pt = self.patcher.memory_required(full_shape)
             if pt and pt != float("inf"):
                 est = max(est, int(pt))
         return est
@@ -556,11 +571,12 @@ class TorchFallbackMixin:
             logger.info(f"Pausing the {name} for PyTorch while mixed sizes run ({why}); TensorRT will resume once sizes settle.")
         if self._sched is not None:
             self._sched.release()
+        if self.tracker is not None:
+            self.tracker.check = None
         self._feeds.clear()
         self._hold(self.patcher, *self._cnet_models)
-        for m in list(trt_model._models.values()):
-            if m.opened:
-                trt_model.unload(m, keep=m.loaded)
+        for m in trt_model.loaded_models(opened_only=True):
+            trt_model.unload(m, keep=m.loaded)
         self.model = None
         self._synced.clear()
         self._torch_mode = True

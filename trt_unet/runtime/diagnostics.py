@@ -234,6 +234,44 @@ def write_infotext_pass(*, mode: str = None, precision: str = None, fallback: st
         params["TensorRT fallback"] = _sanitize_infotext(fallback)
 
 
+def record_fallback(
+    stage: str,
+    category: str,
+    reason: str,
+    *,
+    entry: dict = None,
+    arch=None,
+    x=None,
+    calls_trt: int = None,
+    calls_torch: int = None,
+    create: bool = False,
+):
+    backend = "mixed" if (calls_trt and calls_trt > 0) else "pytorch"
+    if entry is None:
+        if create:
+            new_pass_diag(
+                arch,
+                x,
+                backend=backend,
+                fallback_stage=stage,
+                fallback_category=category,
+                fallback_reason=reason,
+            )
+    else:
+        fields = {
+            "backend": backend,
+            "fallback_stage": stage,
+            "fallback_category": category,
+            "fallback_reason": reason,
+        }
+        if calls_trt is not None:
+            fields["calls_trt"] = calls_trt
+        if calls_torch is not None:
+            fields["calls_torch"] = calls_torch
+        update_pass_diag(entry, **fields)
+    write_infotext_pass(mode="PyTorch fallback", fallback=reason)
+
+
 def record_vae_event(
     op: str,
     mode: str,

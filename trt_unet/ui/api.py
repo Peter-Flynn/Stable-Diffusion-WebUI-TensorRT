@@ -3,6 +3,7 @@
 import base64
 import contextlib
 import hmac
+import json
 import threading
 import time
 
@@ -17,7 +18,7 @@ from ..profiles import Profile, default_profiles
 BUILDING = threading.Event()
 BUILD_LOCK = threading.Lock()
 _BUILD_STATE_LOCK = threading.Lock()
-_pending_until = 0.0
+_pending_build = False
 _ui_epoch = 0
 _quant_warn_cache = (None, None)
 _build_state = {
@@ -40,29 +41,50 @@ def bump_ui_epoch():
     _quant_warn_cache = (None, None)
 
 
-def _begin_build_state(*, stage: str, vae_only: bool, force: bool, check_cancel=None) -> bool:
+def _acquire_build(*, stage: str, vae_only: bool, force: bool, clear_cancel: bool, allow_pending: bool) -> tuple:
+    global _pending_build
+    from ..build import export
+
+    if (not allow_pending and is_busy()) or not BUILD_LOCK.acquire(blocking=False):
+        if allow_pending:
+            with _BUILD_STATE_LOCK:
+                _pending_build = False
+        return False, build_state_snapshot()
+    busy_now = False
     with _BUILD_STATE_LOCK:
-        cancelling = bool(check_cancel is not None and check_cancel.is_set())
-        _build_state.update(
-            building=True,
-            cancelling=cancelling,
-            fraction=0.0,
-            stage="cancelling" if cancelling else stage,
-            started_at=time.time(),
-            finished_at=None,
-            vae_only=bool(vae_only),
-            force=bool(force),
-        )
-        return cancelling
+        if BUILDING.is_set() or (not allow_pending and _pending_build):
+            busy_now = True
+            snap = dict(_build_state)
+        else:
+            if clear_cancel:
+                export.CANCEL.clear()
+            BUILDING.set()
+            _pending_build = False
+            cancelling = export.CANCEL.is_set()
+            _build_state.update(
+                building=True,
+                cancelling=cancelling,
+                fraction=0.0,
+                stage="cancelling" if cancelling else stage,
+                started_at=time.time(),
+                finished_at=None,
+                vae_only=bool(vae_only),
+                force=bool(force),
+            )
+            snap = dict(_build_state)
+    if busy_now:
+        BUILD_LOCK.release()
+        return False, snap
+    return True, snap
 
 
 def _finish_build_state(export_mod=None, **updates):
-    global _pending_until
+    global _pending_build
     with _BUILD_STATE_LOCK:
         if export_mod is not None:
             export_mod.CANCEL.clear()
         BUILDING.clear()
-        _pending_until = 0.0
+        _pending_build = False
         _build_state.update(building=False, cancelling=False, finished_at=time.time(), **updates)
 
 
@@ -98,38 +120,27 @@ def precision_visible(arch) -> bool:
     return bool(arch is not None and len(quant.supported_precisions_for(arch)) > 1)
 
 
-def mark_pending_build(ttl: float = 15.0) -> bool:
-    global _pending_until
+def mark_pending_build() -> bool:
+    global _pending_build
     from ..build import export
 
     with _BUILD_STATE_LOCK:
         if BUILDING.is_set() or BUILD_LOCK.locked():
             return False
         export.CANCEL.clear()
-        _pending_until = time.monotonic() + float(ttl)
+        _pending_build = True
         return True
-
-
-def clear_pending_build():
-    global _pending_until
-    with _BUILD_STATE_LOCK:
-        _pending_until = 0.0
 
 
 def is_busy() -> bool:
     if BUILDING.is_set():
         return True
     with _BUILD_STATE_LOCK:
-        return time.monotonic() < _pending_until
+        return _pending_build
 
 
 @contextlib.contextmanager
-def _try_exclusive(
-    *,
-    need_queue: bool = True,
-    busy_build: str = "A TensorRT build is currently running.",
-    busy_queue: str = "A generation or model operation is currently running.",
-):
+def _try_exclusive(*, need_queue: bool = True, busy_build: str = "A TensorRT build is currently running."):
     if is_busy() or not BUILD_LOCK.acquire(blocking=False):
         yield busy_build
         return
@@ -142,7 +153,7 @@ def _try_exclusive(
 
             # Forge/reForge FIFOLock supports acquire(blocking=False) but NOT .locked() or timeout=.
             if not queue_lock.acquire(blocking=False):
-                yield busy_queue
+                yield "A generation or model operation is currently running."
                 return
             try:
                 yield None
@@ -165,9 +176,7 @@ def precision_choices(arch, patcher=None, *, ckpt_info=None) -> tuple:
 
 
 def current():
-    sd_model = arch_mod.loaded_model()
-    patcher = arch_mod.unet_patcher(sd_model)
-    arch = arch_mod.detect(patcher) if patcher is not None else None
+    sd_model, patcher, arch = arch_mod.current()
     precision = store.active_precision(arch, patcher) if arch is not None else None
     records = []
     if arch is not None:
@@ -313,7 +322,6 @@ def fourbit_ckpt_advice(*, markdown: bool = False) -> str:
 
 
 def quant_warning_state(*, sm: tuple = None, total_vram: int = None) -> dict:
-    # State for GET /trt/quant-warning (global top-of-UI banner, visible only for active on-the-fly 4-bit execution).
     global _quant_warn_cache
     hidden = {"visible": False, "title": "", "tooltip": "", "reason": ""}
     try:
@@ -322,12 +330,8 @@ def quant_warning_state(*, sm: tuple = None, total_vram: int = None) -> dict:
         setting = runtime.setting()
         if setting not in (runtime.AUTOMATIC, runtime.SPEED_HACKS):
             return hidden
-        sd_model = arch_mod.loaded_model()
-        if sd_model is None:
-            return hidden
-        patcher = arch_mod.unet_patcher(sd_model)
-        arch = arch_mod.detect(patcher) if patcher is not None else None
-        if arch is None:
+        sd_model, patcher, arch = arch_mod.current()
+        if sd_model is None or arch is None:
             return hidden
         cache_key = None
         if sm is None and total_vram is None:
@@ -422,9 +426,7 @@ def delete_engine_group(choice: str, groups_fn) -> dict:
 def status_snapshot() -> dict:
     from ..runtime import hooks as runtime
 
-    sd_model = arch_mod.loaded_model()
-    patcher = arch_mod.unet_patcher(sd_model)
-    arch = arch_mod.detect(patcher) if patcher is not None else None
+    sd_model, patcher, arch = arch_mod.current()
     precision = store.active_precision(arch, patcher) if arch is not None else None
     trt_ver = None
     with contextlib.suppress(Exception):
@@ -460,7 +462,7 @@ def status_snapshot() -> dict:
         "gpu_sm": list(common.gpu_sm()),
         "sd_unet": runtime.setting(),
         "mode": store.mode(all_records),
-        "checkpoint": getattr(getattr(sd_model, "sd_checkpoint_info", None), "model_name", None) if compat.is_loaded_sd_model(sd_model) else None,
+        "checkpoint": getattr(getattr(sd_model, "sd_checkpoint_info", None), "model_name", None) if sd_model is not None else None,
         "arch": {
             "id": arch.id,
             "name": arch.name,
@@ -571,12 +573,9 @@ def run_build_locked(
 
         from ..build import export
 
-        cancelling = _begin_build_state(
-            stage="waiting for queue",
-            vae_only=vae_only,
-            force=force_rebuild,
-            check_cancel=export.CANCEL,
-        )
+        cancelling = export.CANCEL.is_set()
+        with _BUILD_STATE_LOCK:
+            _build_state.update(cancelling=cancelling, stage="cancelling" if cancelling else "waiting for queue")
 
         def _on_progress(frac: float, stage: str):
             with _BUILD_STATE_LOCK:
@@ -594,68 +593,72 @@ def run_build_locked(
             summary.update(ok=False, error="cancelled")
         else:
             with queue_lock:
-                _, patcher, arch, records, prec = current()
-                if arch is None:
-                    raise RuntimeError("Load a checkpoint TensorRT engines can run first.")
-                if precision_override is not None:
-                    if precision_override != quant.AUTO and precision_override not in quant.supported_precisions_for(arch):
-                        raise RuntimeError(f"Precision {precision_override!r} is not supported for {arch.label} on this GPU.")
-                    prec = store.active_precision(arch, patcher, requested=precision_override)
-                    records = store.engines(arch.id, precision=prec)
-                if check_arch and arch.id != draft_arch:
-                    message, draft = "### Nothing built\nThe loaded checkpoint has another architecture now. Check its profiles, then build.", None
-                    summary.update(ok=False, error="architecture changed")
+                if export.CANCEL.is_set():
+                    message = "### Build cancelled\nThe engines are unchanged."
+                    summary.update(ok=False, error="cancelled")
                 else:
-                    if draft is None:
-                        draft = baseline_draft(arch, records)
-                    if not draft:
-                        raise RuntimeError("Add at least one profile.")
-                    mode = store.mode()
-                    raw_validated = [(Profile.from_dict(d) if isinstance(d, dict) else d).validated_for(arch) for d in draft]
-                    profile_list = list({store.profile_key(p): p for p in raw_validated}.values())
-                    draft = [p.to_dict() for p in profile_list]
-                    todo, extra = ([], 0) if vae_only else plan(profile_list, records, mode, precision=prec, force=bool(force_rebuild))
-                    prune_other = 0 if vae_only else other_precision_count(arch, prec)
-                    vpart = vae_part(profile_list, arch, force=bool(force_rebuild))
-                    if export.CANCEL.is_set():
-                        result = {"ok": False, "error": "cancelled", "records": []}
-                    elif vae_only and not vpart:
-                        why = vae_mod.unavailable_reason(arch)
-                        result = {"ok": False, "error": f"{why[0].upper()}{why[1:]}.", "records": []} if why else {"ok": True, "records": []}
+                    _, patcher, arch, records, prec = current()
+                    if arch is None:
+                        raise RuntimeError("Load a checkpoint TensorRT engines can run first.")
+                    if precision_override is not None:
+                        if precision_override != quant.AUTO and precision_override not in quant.supported_precisions_for(arch):
+                            raise RuntimeError(f"Precision {precision_override!r} is not supported for {arch.label} on this GPU.")
+                        prec = store.active_precision(arch, patcher, requested=precision_override)
+                        records = store.engines(arch.id, precision=prec)
+                    if check_arch and arch.id != draft_arch:
+                        message, draft = "### Nothing built\nThe loaded checkpoint has another architecture now. Check its profiles, then build.", None
+                        summary.update(ok=False, error="architecture changed")
                     else:
-                        result = {"ok": True, "records": []}
-                        if todo or vpart:
-                            release_engines()
-                            result = export.build(
-                                arch, patcher, [(i, profile_list[i]) for i in todo], int(optimization_level),
-                                _on_progress, mode, profiles=profile_list, precision=prec,
-                                force=bool(force_rebuild), vae_only=bool(vae_only),
+                        if draft is None:
+                            draft = baseline_draft(arch, records)
+                        if not draft:
+                            raise RuntimeError("Add at least one profile.")
+                        mode = store.mode()
+                        raw_validated = [(Profile.from_dict(d) if isinstance(d, dict) else d).validated_for(arch) for d in draft]
+                        profile_list = list({store.profile_key(p): p for p in raw_validated}.values())
+                        draft = [p.to_dict() for p in profile_list]
+                        todo, extra = ([], 0) if vae_only else plan(profile_list, records, mode, precision=prec, force=bool(force_rebuild))
+                        prune_other = 0 if vae_only else other_precision_count(arch, prec)
+                        vpart = vae_part(profile_list, arch, force=bool(force_rebuild))
+                        if export.CANCEL.is_set():
+                            result = {"ok": False, "error": "cancelled", "records": []}
+                        elif vae_only and not vpart:
+                            why = vae_mod.unavailable_reason(arch)
+                            result = {"ok": False, "error": f"{why[0].upper()}{why[1:]}.", "records": []} if why else {"ok": True, "records": []}
+                        else:
+                            result = {"ok": True, "records": []}
+                            if todo or vpart:
+                                release_engines()
+                                result = export.build(
+                                    arch, patcher, [(i, profile_list[i]) for i in todo], int(optimization_level),
+                                    _on_progress, mode, profiles=profile_list, precision=prec,
+                                    force=bool(force_rebuild), vae_only=bool(vae_only),
+                                )
+                            elif extra or prune_other:
+                                release_engines()
+                        deleted = 0
+                        if vae_only:
+                            if result["ok"] and result.get("vae") is None and result.get("vae_error"):
+                                result = {**result, "ok": False, "error": result["vae_error"]}
+                            # Never clear unsaved drafts or prune UNet/DiT engines when rebuilding VAE only.
+                        elif result["ok"]:
+                            store.clear_draft(arch.id)
+                            deleted = store.keep_only(
+                                arch.id, profile_list, mode, precision=prec, keep_other_precisions=store.keep_precisions(),
                             )
-                        elif extra or prune_other:
-                            release_engines()
-                    deleted = 0
-                    if vae_only:
-                        if result["ok"] and result.get("vae") is None and result.get("vae_error"):
-                            result = {**result, "ok": False, "error": result["vae_error"]}
-                        # Never clear unsaved drafts or prune UNet/DiT engines when rebuilding VAE only.
-                    elif result["ok"]:
-                        store.clear_draft(arch.id)
-                        deleted = store.keep_only(
-                            arch.id, profile_list, mode, precision=prec, keep_other_precisions=store.keep_precisions(),
+                        else:
+                            store.save_draft(arch.id, profile_list)
+                        message = outcome(arch, len(todo), deleted, result, mode, vae_only=vae_only)
+                        summary.update(
+                            ok=bool(result["ok"]),
+                            error=result.get("error"),
+                            built_count=len(result.get("records") or ()),
+                            deleted_count=int(deleted),
+                            vae_built=result.get("vae") is not None,
+                            vae_error=result.get("vae_error"),
+                            precision=prec,
+                            mode=mode,
                         )
-                    else:
-                        store.save_draft(arch.id, profile_list)
-                    message = outcome(arch, len(todo), deleted, result, mode, vae_only=vae_only)
-                    summary.update(
-                        ok=bool(result["ok"]),
-                        error=result.get("error"),
-                        built_count=len(result.get("records") or ()),
-                        deleted_count=int(deleted),
-                        vae_built=result.get("vae") is not None,
-                        vae_error=result.get("vae_error"),
-                        precision=prec,
-                        mode=mode,
-                    )
     except Exception as e:
         if not vae_only and arch is not None and profile_list:
             with contextlib.suppress(OSError):
@@ -676,31 +679,17 @@ def run_build_locked(
 
 
 def run_ui_build(draft, draft_arch, optimization_level, *, force_rebuild: bool, vae_only: bool, progress_cb=None):
-    global _pending_until
-    if not BUILD_LOCK.acquire(blocking=False):
-        clear_pending_build()
+    opt_level = int(optimization_level)
+    acquired, _ = _acquire_build(stage="waiting for queue", vae_only=vae_only, force=force_rebuild, clear_cancel=False, allow_pending=True)
+    if not acquired:
         return "### A build is already running\nWait for it to finish or cancel it.", draft
-    handed_off = False
-    try:
-        opt_level = int(optimization_level)
-        with _BUILD_STATE_LOCK:
-            BUILDING.set()
-            _pending_until = 0.0
-        handed_off = True
-        msg, out_draft, _ = run_build_locked(
-            draft, draft_arch, opt_level, force_rebuild=force_rebuild, vae_only=vae_only, progress_cb=progress_cb, check_arch=True,
-        )
-        return msg, out_draft
-    finally:
-        if not handed_off:
-            with _BUILD_STATE_LOCK:
-                BUILDING.clear()
-                _pending_until = 0.0
-            BUILD_LOCK.release()
+    msg, out_draft, _ = run_build_locked(
+        draft, draft_arch, opt_level, force_rebuild=force_rebuild, vae_only=vae_only, progress_cb=progress_cb, check_arch=True,
+    )
+    return msg, out_draft
 
 
 def start_api_build(data: dict) -> tuple:
-    global _pending_until
     from ..build import export
 
     opt_level = data.get("optimization_level", 3)
@@ -734,28 +723,8 @@ def start_api_build(data: dict) -> tuple:
     force = vae_only if data.get("force") is None else bool(data["force"])
     wait = bool(data.get("wait", False))
 
-    if is_busy() or not BUILD_LOCK.acquire(blocking=False):
-        return {"ok": False, "busy": True, "error": "A build is already running.", "build": build_state_snapshot()}, 409
-    with _BUILD_STATE_LOCK:
-        busy_now = BUILDING.is_set() or time.monotonic() < _pending_until
-        if busy_now:
-            snap = dict(_build_state)
-        else:
-            export.CANCEL.clear()
-            BUILDING.set()
-            _pending_until = 0.0
-            _build_state.update(
-                building=True,
-                cancelling=False,
-                fraction=0.0,
-                stage="starting",
-                started_at=time.time(),
-                finished_at=None,
-                vae_only=vae_only,
-                force=force,
-            )
-    if busy_now:
-        BUILD_LOCK.release()
+    acquired, snap = _acquire_build(stage="starting", vae_only=vae_only, force=force, clear_cancel=True, allow_pending=False)
+    if not acquired:
         return {"ok": False, "busy": True, "error": "A build is already running.", "build": snap}, 409
     handed_off = False
     try:
@@ -774,17 +743,17 @@ def start_api_build(data: dict) -> tuple:
 
 
 def cancel_build():
-    global _pending_until
+    global _pending_build
     from ..build import export
 
     with _BUILD_STATE_LOCK:
-        if not (BUILDING.is_set() or time.monotonic() < _pending_until):
+        if not (BUILDING.is_set() or _pending_build):
             return
         export.CANCEL.set()
         if BUILDING.is_set():
             _build_state.update(cancelling=True, stage="cancelling")
         else:
-            _pending_until = 0.0
+            _pending_build = False
     common.logger.info("Cancelling the build.")
 
 
@@ -798,7 +767,6 @@ def clear_timing_cache() -> dict:
 
 
 def _check_api_auth(request):
-    # Honors WebUI --api-auth (or --gradio-auth fallback) HTTP Basic user:pass[,user2:pass2] on /trt/* endpoints.
     opts = getattr(shared, "cmd_opts", None)
     raw_auth = getattr(opts, "api_auth", None) or getattr(opts, "gradio_auth", None)
     if not raw_auth:
@@ -831,47 +799,42 @@ def on_app_started(demo, app):
         # Intentionally unauthenticated so the browser UI banner works when --api-auth is set without --gradio-auth.
         app.add_api_route("/trt/quant-warning", lambda: quant_warning_state(), methods=["GET"])
     try:
-        from fastapi import Body, Request
+        from fastapi import Request
+        from starlette.concurrency import run_in_threadpool
         from starlette.responses import JSONResponse
     except ImportError:
         return
 
-    if "/trt/status" not in existing:
-        def _status_ep(request: Request):
-            denied = _check_api_auth(request)
-            return denied if denied is not None else JSONResponse(status_snapshot())
-        app.add_api_route("/trt/status", _status_ep, methods=["GET"])
-
-    def _add_post(path: str, handler, *, with_payload: bool = False):
+    def _add_route(method: str, path: str, handler, *, with_payload: bool = False):
         if path in existing:
             return
-        if with_payload:
-            def _ep(request: Request, payload: dict = Body(default=None)):
-                denied = _check_api_auth(request)
-                return denied if denied is not None else handler(payload if isinstance(payload, dict) else {})
-        else:
-            def _ep(request: Request):
-                denied = _check_api_auth(request)
-                return denied if denied is not None else handler()
-        app.add_api_route(path, _ep, methods=["POST"])
 
-    def _unload(data):
-        res = unload_memory(clear_ram_cache=bool(data.get("clear_ram_cache", True)))
-        return JSONResponse(res, status_code=409 if res.get("busy") else 200)
+        async def _ep(request: Request):
+            # Auth runs before reading/parsing the body so unauthenticated malformed POSTs get 401, not 400/422.
+            denied = _check_api_auth(request)
+            if denied is not None:
+                return denied
+            if with_payload:
+                raw = await request.body()
+                if raw:
+                    try:
+                        data = json.loads(raw)
+                    except ValueError:
+                        return JSONResponse({"detail": "Invalid JSON body"}, status_code=400)
+                    if data is not None and not isinstance(data, dict):
+                        return JSONResponse({"detail": "JSON body must be an object"}, status_code=400)
+                else:
+                    data = None
+                res = await run_in_threadpool(handler, data or {})
+            else:
+                res = await run_in_threadpool(handler)
+            body, code = res if isinstance(res, tuple) else (res, 409 if res.get("busy") else 200)
+            return JSONResponse(body, status_code=code)
 
-    def _build(data):
-        res, code = start_api_build(data)
-        return JSONResponse(res, status_code=code)
+        app.add_api_route(path, _ep, methods=[method])
 
-    def _cancel():
-        cancel_build()
-        return JSONResponse({"ok": True, "build": build_state_snapshot()})
-
-    def _clear_tc():
-        res = clear_timing_cache()
-        return JSONResponse(res, status_code=409 if res.get("busy") else 200)
-
-    _add_post("/trt/unload", _unload, with_payload=True)
-    _add_post("/trt/build", _build, with_payload=True)
-    _add_post("/trt/build/cancel", _cancel)
-    _add_post("/trt/timing-cache/clear", _clear_tc)
+    _add_route("GET", "/trt/status", status_snapshot)
+    _add_route("POST", "/trt/unload", lambda d: unload_memory(clear_ram_cache=bool(d.get("clear_ram_cache", True))), with_payload=True)
+    _add_route("POST", "/trt/build", start_api_build, with_payload=True)
+    _add_route("POST", "/trt/build/cancel", lambda: (cancel_build(), {"ok": True, "build": build_state_snapshot()})[1])
+    _add_route("POST", "/trt/timing-cache/clear", clear_timing_cache)

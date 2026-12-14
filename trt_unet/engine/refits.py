@@ -21,7 +21,7 @@ from ..common import gib, logger
 
 FLOOR = 0.05
 READS = 5  # retries reading OS memory counts before keeping anyway
-INTERVAL = 2.0  # seconds between commit-limit checks while engines are kept
+INTERVAL = 2.0
 PAGE = mmap.PAGESIZE
 CHUNK = 64 << 20  # Linux releases each CHUNK via MADV_FREE as it's copied
 _FILL_SUB = 8 << 20  # L3-friendly sub-chunk for parallel memcpy + page-marking
@@ -39,7 +39,7 @@ _WORK_POOL = None
 _WORK_POOL_LOCK = threading.Lock()
 
 
-def _work_pool():
+def work_pool():
     global _WORK_POOL
     if _WORK_POOL is None:
         with _WORK_POOL_LOCK:
@@ -53,7 +53,7 @@ def _work_pool():
 def _run_spans(start: int, end: int, step: int, fn, *, parallel: bool, on_finally=None) -> bool:
     if not parallel:
         return fn((start, end)) is not False
-    pool = _work_pool()
+    pool = work_pool()
     fs = []
     try:
         for a in range(start, end, step):
@@ -176,7 +176,6 @@ class _Memory:
                 _schedule_give(self)
 
     def free(self):
-        # Memory that's open, filling, or giving is freed when that operation exits.
         with self._state:
             if self._open or not self._fill_done.is_set() or not self._give_done.is_set():
                 self._doomed = True
@@ -435,6 +434,20 @@ def _libc():
     libc = ctypes.CDLL(None)
     libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
     return libc
+
+
+def hint_hugepage(t):
+    if sys.platform != "linux" or not t.is_cpu:
+        return
+    with contextlib.suppress(Exception):
+        libc = _libc()
+        if not hasattr(libc, "madvise"):
+            return
+        ptr, nbytes = t.data_ptr(), t.numel() * t.element_size()
+        start = (ptr + PAGE - 1) & ~(PAGE - 1)
+        end = (ptr + nbytes) & ~(PAGE - 1)
+        if end > start:
+            libc.madvise(start, end - start, _MADV_HUGEPAGE)
 
 
 @functools.lru_cache(maxsize=1)

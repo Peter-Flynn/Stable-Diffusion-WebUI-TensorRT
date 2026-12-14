@@ -78,6 +78,7 @@ def _cudart_candidates():
 
     major = (getattr(torch.version, "cuda", None) or "").split(".")[0]
     torch_dir = os.path.dirname(torch.__file__)
+    majors = [m for m in (major, "13", "12") if m]
     seen = set()
 
     def _emit(items):
@@ -87,22 +88,20 @@ def _cudart_candidates():
                 yield x
 
     if os.name == "nt":
-        majors = [m for m in (major, "13", "12") if m]
-        pat = f"cudart64_{major}.dll" if major else "cudart64_*.dll"
-        yield from _emit(glob.glob(os.path.join(torch_dir, "lib", pat)))
-        yield from _emit(glob.glob(os.path.join(torch_dir, "..", "nvidia", "*", "lib", pat)))
-        yield from _emit(f"cudart64_{m}.dll" for m in majors)
-        yield from _emit(glob.glob(os.path.join(torch_dir, "lib", "cudart64_*.dll")))
-        yield from _emit(glob.glob(os.path.join(torch_dir, "..", "nvidia", "*", "lib", "cudart64_*.dll")))
+        # Windows NVIDIA wheels place DLLs in nvidia/*/bin/ or nvidia/*/bin/x86_64/ (lib/ holds import .lib files).
+        nv_dirs = [os.path.join(torch_dir, "..", "nvidia", "*", d) for d in ("bin", os.path.join("bin", "*"), "lib")]
+        pats = ([f"cudart64_{major}.dll"] if major else []) + ["cudart64_*.dll"]
+        names = [f"cudart64_{m}.dll" for m in majors]
     else:
         yield None
-        pat = f"libcudart.so.{major}*" if major else "libcudart.so*"
-        yield from _emit(glob.glob(os.path.join(torch_dir, "lib", pat)))
-        yield from _emit(glob.glob(os.path.join(torch_dir, "..", "nvidia", "*", "lib", pat)))
-        majors = [m for m in (major, "13", "12") if m]
-        yield from _emit([*(f"libcudart.so.{m}" for m in majors), "libcudart.so"])
-        yield from _emit(glob.glob(os.path.join(torch_dir, "lib", "libcudart.so*")))
-        yield from _emit(glob.glob(os.path.join(torch_dir, "..", "nvidia", "*", "lib", "libcudart.so*")))
+        nv_dirs = [os.path.join(torch_dir, "..", "nvidia", "*", "lib")]
+        pats = ([f"libcudart.so.{major}*"] if major else []) + ["libcudart.so*"]
+        names = [*(f"libcudart.so.{m}" for m in majors), "libcudart.so"]
+    dirs = [os.path.join(torch_dir, "lib"), *nv_dirs]
+    yield from _emit(p for d in dirs for p in glob.glob(os.path.join(d, pats[0])))
+    yield from _emit(names)
+    if len(pats) > 1:
+        yield from _emit(p for d in dirs for p in glob.glob(os.path.join(d, pats[1])))
 
 
 def _cudart():
@@ -128,6 +127,14 @@ def _cudart():
                 continue
         _cudart_api = False
         return None
+
+
+def clear_cuda_error(dev=None):
+    api = _cudart()
+    if api is None:
+        return
+    with common.on_device(dev if dev is not None else common.device()):
+        api[3]()
 
 
 def _raw_alloc(req: int, dev):
@@ -157,13 +164,13 @@ def _raw_free(base: int, dev) -> bool:
     return True
 
 
-def _delete_one(base, size: int, dev=None, warn: bool = True, raw: bool = False, raw_dev=None) -> bool:
+def _delete_one(base, size: int, dev, *, sync: bool = False, warn: bool = True, raw: bool = False) -> bool:
     for again in (False, True):
         try:
-            if dev is not None:
+            if sync and dev is not None:
                 torch.cuda.synchronize(dev)  # TensorRT may still use it on its own stream
             if raw:
-                if _raw_free(base, raw_dev if raw_dev is not None else (dev if dev is not None else common.device())):
+                if _raw_free(base, dev if dev is not None else common.device()):
                     return True
                 if again and warn:
                     logger.warning(f"Couldn't free {gib(size)} of TensorRT's VRAM via cudaFree")
@@ -177,7 +184,7 @@ def _delete_one(base, size: int, dev=None, warn: bool = True, raw: bool = False,
 
 
 def _delete_blocks(blocks):
-    freed = [(owner, size) for base, size, owner, d, raw in blocks if _delete_one(base, size, raw=raw, raw_dev=d)]
+    freed = [(owner, size) for base, size, owner, d, raw in blocks if _delete_one(base, size, d, raw=raw)]
     if freed:
         with _lock:
             for owner, size in freed:
@@ -463,7 +470,7 @@ def _free(memory) -> bool:
             promote_pool(trim_to)
         return True
     base, size, owner, dev, raw = entry
-    if not _delete_one(base, size, None if skip_sync else dev, raw=raw, raw_dev=dev):
+    if not _delete_one(base, size, dev, sync=not skip_sync, raw=raw):
         with _lock:
             _live[address] = entry
         return False
@@ -560,8 +567,10 @@ def retire():
         if _allocator is not None:
             _retired.append(_allocator)
             _allocator = None
+    for d in {common.device_index(e[3]): e[3] for e in entries}.values():
+        _sync_device(d)
     for base, size, _, dev, raw in entries:
-        _delete_one(base, size, dev, warn=False, raw=raw, raw_dev=dev)
+        _delete_one(base, size, dev, warn=False, raw=raw)
 
 
 # Global stack, not per-thread: TRT allocates on internal threads and loads run sequentially.

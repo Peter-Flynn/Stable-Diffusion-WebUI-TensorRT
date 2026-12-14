@@ -142,9 +142,11 @@ class FeedBuilder:
                     conv = rkv.to(device=dev, dtype=dtype).contiguous()
                     self._moss_dyn_kv_cache = (rkv, cver, dev, dtype, conv)
                     rkv = conv
+            else:
+                self._moss_dyn_kv_cache = None
         else:
             self._moss_dyn_kv_cache = None
-            ref_sig = tuple((tuple(r.shape), r.data_ptr(), common.tensor_version(r)) for r in refs)
+            ref_sig = tuple((tuple(r.shape), tuple(r.stride()), r.dtype, r.device, r.data_ptr(), common.tensor_version(r)) for r in refs)
             cached = self._moss_ref_kv_cache
             # Retain `refs` alongside `ref_sig` so freed inference tensors cannot ABA-reuse the same data_ptr.
             if cached is not None and cached[0] == ref_sig and cached[1] == dev and cached[2] == dtype:
@@ -291,8 +293,13 @@ class FeedBuilder:
         if y is not None and self.takes_y:
             feed["y"] = y if y.shape[0] == b else y.expand(b, *y.shape[1:])
         if self.takes_guidance and extra_conds and extra_conds.get("guidance") is not None:
-            g = extra_conds["guidance"].reshape(-1).float()
-            feed["guidance"] = g if g.shape[0] == b else g.expand(b)
+            raw_g = extra_conds["guidance"]
+            if not isinstance(raw_g, torch.Tensor) or raw_g.numel() == 0 or (raw_g.numel() != b and b % raw_g.numel() != 0):
+                raise FeedError(
+                    f"The model was given guidance of shape {tuple(raw_g.shape) if isinstance(raw_g, torch.Tensor) else type(raw_g).__name__}, "
+                    f"which doesn't match batch size {b}"
+                )
+            feed["guidance"] = dit.match_batch(raw_g.reshape(-1).float(), b)
         spec = self.dit_spec
         if spec is not None and spec.runtime_extra_feed is not None:
             spec.runtime_extra_feed(

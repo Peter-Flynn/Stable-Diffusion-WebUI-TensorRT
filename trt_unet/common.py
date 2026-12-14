@@ -266,7 +266,7 @@ def write_json(path: str, data, indent=1):
 
 
 class DummyModel:
-    # Placeholder .model stub for ManagedModel subclasses (TrtModel, VaeModel).
+    # gguf_baked = True stops reForge's GGUF loader from treating ManagedModel stubs as unbaked GGUF models.
     gguf_baked = True
 
     def parameters(self):
@@ -378,7 +378,7 @@ def _free_now(device, trim_cache: bool = True, at_least: int = None) -> int:
                     driver = int(torch.cuda.mem_get_info(device)[0])
                     if not trim_cache or driver >= at_least:
                         return driver
-                trim()
+                torch.cuda.empty_cache()
                 return int(torch.cuda.mem_get_info(device)[0])
             driver = int(torch.cuda.mem_get_info(device)[0])
             if at_least is not None and driver >= at_least:
@@ -461,8 +461,8 @@ def unregister(model):
 
 
 def free_all(device, keep_loaded=(), *, soft: bool = False):
-    with evictable():
-        freed = inference_mode(mm().free_memory)(sys.maxsize // 2, device, keep_loaded=list(keep_loaded))
+    with evictable(), torch.inference_mode():
+        freed = mm().free_memory(sys.maxsize // 2, device, keep_loaded=list(keep_loaded))
     if soft:
         mm().soft_empty_cache(force=True)
     else:

@@ -154,8 +154,11 @@ def active_precision(arch: Arch, patcher=None, requested: str = None, *, ckpt_in
 
 def resolve_runtime_engines(arch: Arch, patcher=None, *, sm: tuple = None, total_vram: int = None, precision_override: str = None) -> tuple:
     # Shared by runtime and UI banner so both always resolve the exact same effective precision.
+    explicit_override = precision_override in quant.EXPLICIT_PRECISIONS
     saved = precision_override if precision_override in quant.ALL_PRECISIONS else saved_precision(arch.id)
     supported = quant.supported_precisions_for(arch, sm)
+    if explicit_override and saved not in supported:
+        return [], saved, saved, saved
     effective_saved = saved if (saved == quant.AUTO or saved in supported) else quant.AUTO
     target = quant.resolve_precision(arch, patcher, requested=effective_saved, sm=sm, total_vram=total_vram)
     by_prec = {}
@@ -391,6 +394,9 @@ def _read(meta_path: str):
     if sig is not None:
         with _READ_LOCK:
             cached = _read_cache.get(meta_path)
+            if cached is not None and cached[0] == sig:
+                _read_cache.pop(meta_path, None)
+                _read_cache[meta_path] = cached
         if cached is not None and cached[0] == sig:
             rec = cached[1]
             if rec.shallow_plan is None or os.path.isfile(rec.shallow_plan):
@@ -439,8 +445,9 @@ def _read(meta_path: str):
                     raise ValueError("invalid shallow weight_bytes")
         if sig is not None and _file_stat(meta_path) == sig:
             with _READ_LOCK:
-                if len(_read_cache) >= 256:
-                    _read_cache.clear()
+                _read_cache.pop(meta_path, None)
+                while len(_read_cache) >= 256:
+                    _read_cache.pop(next(iter(_read_cache)))
                 _read_cache[meta_path] = (sig, record)
         return record
     except Exception as e:
@@ -538,8 +545,7 @@ def save_draft(arch_id: str, profiles: list):
 
 def load_draft(arch_id: str):
     try:
-        with open(_draft_path(arch_id), encoding="utf-8") as f:
-            data = json.load(f)
+        data = common.read_json(_draft_path(arch_id))
         return [Profile.from_dict(d) for d in data] if isinstance(data, list) and data else None
     except (OSError, ValueError, KeyError, TypeError):
         return None

@@ -105,6 +105,12 @@ def _check_side(fsm, sub, dim_mult: list, base_dim, encoding: bool) -> str:
     return ""
 
 
+def _base_dim(fsm, sub):
+    if _is_wan22(fsm):
+        return getattr(sub, "dim", getattr(fsm, "dim", None))
+    return getattr(fsm, "dim", None) if _is_3d(fsm) else getattr(fsm, "base_dim", None)
+
+
 def unsupported(vae) -> str:
     fsm = getattr(vae, "first_stage_model", None)
     if fsm is None or type(fsm).__name__ not in _WAN_CLASSES:
@@ -118,7 +124,7 @@ def unsupported(vae) -> str:
     d = getattr(fsm, "decoder", None)
     if d is None or _has_norm_bias(d):
         return "an unusual decoder"
-    base_dim = getattr(d, "dim", getattr(fsm, "dim", None)) if is_w22 else (getattr(fsm, "dim", None) if _is_3d(fsm) else getattr(fsm, "base_dim", None))
+    base_dim = _base_dim(fsm, d)
     if not (common.is_int(base_dim, 1) and common.is_int(getattr(fsm, "z_dim", None), 1) and common.is_int(getattr(fsm, "num_res_blocks", None), 1)):
         return "an unusual Wan/Qwen VAE"
     if any(k for k, v in (getattr(getattr(vae, "patcher", None), "patches", None) or {}).items() if v):
@@ -138,7 +144,7 @@ def encoder_unsupported(vae) -> str:
         return "an unusual encoder"
     if _padding_map(fsm, encoding=True, ignore_circular=True):
         return "non-zero conv padding"
-    base_dim = getattr(e, "dim", getattr(fsm, "dim", None)) if _is_wan22(fsm) else None
+    base_dim = _base_dim(fsm, e) if _is_wan22(fsm) else None
     if _is_wan22(fsm) and not common.is_int(base_dim, 1):
         return "an unusual encoder"
     return _check_side(fsm, e, list(fsm.dim_mult), base_dim, encoding=True)
@@ -149,9 +155,10 @@ def _config(vae, encoding: bool = False) -> dict:
     sub = fsm.encoder if encoding else fsm.decoder
     ch_mult = [int(x) for x in fsm.dim_mult]
     z_dim = int(fsm.z_dim)
-    is_w22, is_3d = _is_wan22(fsm), _is_3d(fsm)
+    is_w22 = _is_wan22(fsm)
+    is_3d = _is_3d(fsm)
     ps = int(getattr(fsm, "patch_size", 1)) if is_w22 else 1
-    base_dim = int(getattr(sub, "dim", getattr(fsm, "dim", None))) if is_w22 else int(fsm.dim if is_3d else fsm.base_dim)
+    base_dim = int(_base_dim(fsm, sub))
     cfg = {
         "kind": "wan22" if is_w22 else "wan2d",
         "ch": base_dim,

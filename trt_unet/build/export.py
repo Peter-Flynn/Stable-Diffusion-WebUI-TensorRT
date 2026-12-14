@@ -218,7 +218,6 @@ def _export_onnx_mem(model, args, **kwargs):
 
 
 def _scale_fill_and_prefix(elem_type: int, s_idx: int) -> tuple:
-    # Returns (1.0 element bytes, unique strictly-positive-normal prefix bytes) for an ONNX scale elem_type.
     import onnx
 
     if elem_type == onnx.TensorProto.UINT8:
@@ -271,6 +270,15 @@ def _weightless_graph(
     wrong = [k for k, s in shapes.items() if any(other.get(k) != s for other in agree_with)]
     if wrong:
         raise RuntimeError(f"{len(wrong)} exported weights don't match the loaded model's (e.g. {wrong[0]})")
+    # Rewrite trt_ext opset-23 ops to standard domain before graph.tidy() so ONNX shape inference propagates past them.
+    if any(n.domain == "trt_ext" for n in graph.node):
+        for n in graph.node:
+            if n.domain == "trt_ext":
+                n.domain = ""
+        kept_ops = [imp for imp in model.opset_import if imp.domain != "trt_ext"]
+        del model.opset_import[:]
+        model.opset_import.extend(kept_ops)
+        quant.ensure_opset(model, 23, 11)
     start = time.time()
     backup = model.SerializeToString()
     shapes_backup = dict(shapes)
@@ -296,15 +304,6 @@ def _weightless_graph(
     if len(kept_inputs) != len(graph.input):
         del graph.input[:]
         graph.input.extend(kept_inputs)
-
-    if any(n.domain == "trt_ext" for n in graph.node):
-        for n in graph.node:
-            if n.domain == "trt_ext":
-                n.domain = ""
-        kept_ops = [imp for imp in model.opset_import if imp.domain != "trt_ext"]
-        del model.opset_import[:]
-        model.opset_import.extend(kept_ops)
-        quant.ensure_opset(model, 23, 11)
 
     if quantize_precision and quant.is_quantized_precision(quantize_precision):
         quant.quantize_onnx_graph(model, quantize_precision, act_dtype or torch.bfloat16, shapes=shapes, arch=arch)
@@ -1010,7 +1009,6 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
         owned.append(w0)
         workers.append(w0)
     for _ in range(1, n_workers):
-        # Load existing timing cache read-only and skip saving so extra workers reuse timings without write contention.
         extra = _BuilderWorker(cache_path)
         owned.append(extra)
         workers.append(extra)
@@ -1024,6 +1022,7 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
         sub_base = {k: v for k, v in batch_job.items() if k not in ("jobs", "parallel")}
         sub_base["quiet_progress"] = True
         if idx > 0:
+            # Extra workers load the timing cache read-only to avoid concurrent write contention.
             sub_base["save_timing_cache"] = False
         sub_job = {**sub_base, "jobs": shard}
 
@@ -1046,14 +1045,7 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
                     w._kill()
                     w._start()
         with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="trt-strip-build") as ex:
-            fs = []
-            try:
-                for i in range(n_workers):
-                    fs.append(ex.submit(_run_shard, i))
-                shard_results = [f.result() for f in fs]
-            finally:
-                if fs:
-                    concurrent.futures.wait(fs)
+            shard_results = [f.result() for f in [ex.submit(_run_shard, i) for i in range(n_workers)]]
     finally:
         for w in owned:
             with contextlib.suppress(Exception):

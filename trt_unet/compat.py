@@ -191,15 +191,24 @@ def materialize_shared(model: torch.nn.Module, device) -> torch.nn.Module:
     return model.eval()
 
 
+def _construct_model(make_meta, device, dtype, *, shared: bool = False, make_direct=None):
+    is_meta = torch.device(device).type == "meta"
+    if is_meta or shared or make_direct is None:
+        try:
+            with torch.device("meta"):
+                model = make_meta()
+            model = model.to(dtype=dtype)
+            if is_meta:
+                return model.eval()
+            return materialize_shared(model, device) if shared else model.to_empty(device=device).eval()
+        except Exception:
+            if is_meta or make_direct is None:
+                raise
+    return make_direct()
+
+
 def _build_meta(cls, cfg: dict, device, dtype, *, shared: bool = False):
-    with torch.device("meta"):
-        model = cls(**cfg)
-    model = model.to(dtype=dtype)
-    if torch.device(device).type != "meta":
-        if shared:
-            return materialize_shared(model, device)
-        model = model.to_empty(device=device)
-    return model.eval()
+    return _construct_model(lambda: cls(**cfg), device, dtype, shared=shared)
 
 
 @contextlib.contextmanager
@@ -225,13 +234,11 @@ def fresh_unet(config: dict, device, dtype=torch.float16, *, shared: bool = Fals
     from ldm_patched.ldm.modules.diffusionmodules.openaimodel import UNetModel
 
     with _without_aimdo():
-        if shared and torch.device(device).type != "meta":
-            try:
-                m = UNetModel(**config, dtype=dtype, device="meta", operations=ops.disable_weight_init)
-                return materialize_shared(m, device)
-            except Exception:
-                pass
-        return UNetModel(**config, dtype=dtype, device=device, operations=ops.disable_weight_init).eval()
+        return _construct_model(
+            lambda: UNetModel(**config, dtype=dtype, device="meta", operations=ops.disable_weight_init),
+            device, dtype, shared=shared,
+            make_direct=lambda: UNetModel(**config, dtype=dtype, device=device, operations=ops.disable_weight_init).eval(),
+        )
 
 
 _FRESH_DIT_SKIP = frozenset({"image_model", "allow_fp16", "nunchaku"})
@@ -350,14 +357,10 @@ def fresh_vae(cfg: dict, device, dtype, encoding: bool = False, *, shared: bool 
         return module
 
     with _without_aimdo():
-        if shared and torch.device(device).type != "meta":
-            try:
-                with torch.device("meta"):
-                    module = _construct()
-                return materialize_shared(module.to(dtype=dtype), device)
-            except Exception:
-                pass
-        return _construct().to(device=device, dtype=dtype).eval()
+        return _construct_model(
+            _construct, device, dtype, shared=shared,
+            make_direct=lambda: _construct().to(device=device, dtype=dtype).eval(),
+        )
 
 
 def module_params(module) -> dict:

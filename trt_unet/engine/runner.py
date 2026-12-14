@@ -683,42 +683,44 @@ class Engine:
         try:
             caller_s = torch.cuda.current_stream(dev)
             # Graphs on one Engine run sequentially, so all cached shapes share one aligned I/O slab and one zero slab.
-            if grow_io or grow_z:
-                self._graphs.clear()
-                if grow_io:
-                    self._graph_io_slab = None
-                if grow_z:
-                    self._graph_zero_slab = None
-                for trimmed in (False, True):
-                    try:
-                        if grow_io and self._graph_io_slab is None:
-                            self._graph_io_slab = torch.empty((new_io,), dtype=torch.uint8, device=dev)
-                        if grow_z and self._graph_zero_slab is None:
-                            self._graph_zero_slab = torch.zeros((new_z,), dtype=torch.uint8, device=dev)
-                        break
-                    except torch.cuda.OutOfMemoryError:
-                        if trimmed or not common.pooled():
-                            raise
-                        common.trim()
-            io_slab = self._graph_io_slab
-            zslab = self._graph_zero_slab
-            sin, sout, off = {}, {}, 0
-            for name, dtype in self._inputs:
-                nbytes = math.prod(shapes[name]) * dtype.itemsize
-                if not nbytes:
-                    sin[name] = torch.empty(shapes[name], dtype=dtype, device=dev)
-                elif name in static_zeros and zslab is not None:
-                    sin[name] = zslab[:nbytes].view(dtype).view(shapes[name])
-                else:
-                    sin[name] = io_slab[off : off + nbytes].view(dtype).view(shapes[name])
-                    off += _align_graph(nbytes)
-            for name, dtype in self._outputs:
-                nbytes = math.prod(out_shapes[name]) * dtype.itemsize
-                if not nbytes:
-                    sout[name] = torch.empty(out_shapes[name], dtype=dtype, device=dev)
-                else:
-                    sout[name] = io_slab[off : off + nbytes].view(dtype).view(out_shapes[name])
-                    off += _align_graph(nbytes)
+            # Cached slabs and views must not be inference tensors; inference_mode(False) keeps them writable under no_grad().
+            with torch.inference_mode(False), torch.no_grad():
+                if grow_io or grow_z:
+                    self._graphs.clear()
+                    if grow_io:
+                        self._graph_io_slab = None
+                    if grow_z:
+                        self._graph_zero_slab = None
+                    for trimmed in (False, True):
+                        try:
+                            if grow_io and self._graph_io_slab is None:
+                                self._graph_io_slab = torch.empty((new_io,), dtype=torch.uint8, device=dev)
+                            if grow_z and self._graph_zero_slab is None:
+                                self._graph_zero_slab = torch.zeros((new_z,), dtype=torch.uint8, device=dev)
+                            break
+                        except torch.cuda.OutOfMemoryError:
+                            if trimmed or not common.pooled():
+                                raise
+                            common.trim()
+                io_slab = self._graph_io_slab
+                zslab = self._graph_zero_slab
+                sin, sout, off = {}, {}, 0
+                for name, dtype in self._inputs:
+                    nbytes = math.prod(shapes[name]) * dtype.itemsize
+                    if not nbytes:
+                        sin[name] = torch.empty(shapes[name], dtype=dtype, device=dev)
+                    elif name in static_zeros and zslab is not None:
+                        sin[name] = zslab[:nbytes].view(dtype).view(shapes[name])
+                    else:
+                        sin[name] = io_slab[off : off + nbytes].view(dtype).view(shapes[name])
+                        off += _align_graph(nbytes)
+                for name, dtype in self._outputs:
+                    nbytes = math.prod(out_shapes[name]) * dtype.itemsize
+                    if not nbytes:
+                        sout[name] = torch.empty(out_shapes[name], dtype=dtype, device=dev)
+                    else:
+                        sout[name] = io_slab[off : off + nbytes].view(dtype).view(out_shapes[name])
+                        off += _align_graph(nbytes)
             for name, _ in self._inputs:
                 if sin[name].numel() and name not in static_zeros:
                     sin[name].copy_(feed[name])
@@ -962,6 +964,7 @@ class _RefitSession:
         self.device_budget = max(0, (free_b - (512 << 20)) // 2)
         self.dma_budget = min(self.device_budget, 8 << 30)
         self.use_device = self.device_budget >= (128 << 20)
+        self._chunk_budget, self._chunk_use_device = self.device_budget, self.use_device
         self.fast_map, gpu_buf_size, pin_size, self.use_dma, self._dma_no_split = {}, 0, 0, False, False
         if not self.can_pipe:
             return staging.WeightStager(self.dev, 0, 0, dual_gpu=True)
@@ -1074,7 +1077,7 @@ class _RefitSession:
     def _bind_tensor(self, name, proto, t, allow_device: bool = True):
         if t.is_cuda:
             nb = t.numel() * t.element_size()
-            if allow_device and self.use_device and self.device_bytes + nb <= self.device_budget:
+            if allow_device and self._chunk_use_device and self.device_bytes + nb <= self._chunk_budget:
                 self._bind(name, proto, t, trt.TensorLocation.DEVICE)
             else:
                 if self.gpu_batch and self.gpu_bytes + nb > self.BATCH_LIMIT:
@@ -1199,18 +1202,25 @@ class _RefitSession:
         try:
             LOGGER.clear()
             host_items, dma_items, gpu_items = [], [], []
-            est_device, dma_budget = 0, self.dma_budget
+            est_device = 0
+            chunk_budget, dma_budget = self.device_budget, self.dma_budget
             if self.use_device and pos > 0:
                 with contextlib.suppress(Exception):
                     free_b = max(0, common.free(self.dev, trim=False))
-                    self.device_budget = min(self.device_budget, max(0, (free_b - (512 << 20)) // 2))
-                    dma_budget = min(dma_budget, self.device_budget, max(0, (free_b - (768 << 20)) // 2))
+                    if free_b < (768 << 20) and common.pooled():
+                        common.trim()
+                        free_b = max(0, common.free(self.dev, trim=False))
+                    chunk_budget = min(chunk_budget, max(0, (free_b - (512 << 20)) // 2))
+                    dma_budget = min(dma_budget, chunk_budget, max(0, (free_b - (768 << 20)) // 2))
+            self._chunk_budget = chunk_budget
+            self._chunk_use_device = self.use_device and chunk_budget >= (128 << 20)
+            chunk_use_dma = self.use_dma and dma_budget >= (128 << 20)
 
             def _take_device(nb: int) -> bool:
                 nonlocal est_device
-                if not self.use_device:
+                if not self._chunk_use_device:
                     return True
-                if est_device > 0 and est_device + nb > self.device_budget:
+                if est_device > 0 and est_device + nb > self._chunk_budget:
                     return False
                 est_device += nb
                 return True
@@ -1264,7 +1274,7 @@ class _RefitSession:
                         break
                     gpu_items.append((name, proto, dt, None, None))
                 elif (
-                    self.use_dma
+                    chunk_use_dma
                     and self.can_pipe
                     and (1 << 20) <= nb <= dma_budget
                     and isinstance(b := self.source.base(name), torch.Tensor)

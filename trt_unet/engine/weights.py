@@ -482,6 +482,8 @@ class EffectiveWeights:
     def fast_lora(self, name: str):
         # Standard LoRA (up @ down) can stage alongside base in pinned memory for in-place FP32 addmm_; unusual patches return None.
         # Fused Linear weights encode the constituent part index in meta as (part_idx, scale) so WeightStager stays agnostic.
+        if not self.patches and not self.wrappers:
+            return None
         parts = quant.split_fused_weight_name(name)
         if parts is not None:
             fused_items, tail = [], None

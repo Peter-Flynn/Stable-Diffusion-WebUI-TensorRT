@@ -64,13 +64,14 @@ _BINARY_NP = {
 def tidy(model, weights, *, fuse_linears: bool = False, quantize_precision: str = None, arch=None) -> tuple:
     graph = model.graph
     start = len(graph.node)
+    # Clear TorchScript's per-node value_info before folding so infer_shapes unifies dynamic dim_param names (e.g. "batch").
+    del graph.value_info[:]
     _unsqueezed_weights(graph, set(weights))
     for _ in range(4):  # each pass makes more shapes constant, which lets the next fold more
         if not _fold(model, graph):
             break
     if fuse_linears and isinstance(weights, dict):
         fuse_horizontal_linears(model, weights, quantize_precision=quantize_precision, arch=arch)
-    del graph.value_info[:]
     return start, len(graph.node)
 
 

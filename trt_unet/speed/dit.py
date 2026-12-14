@@ -73,6 +73,10 @@ def _skey_of(bkey: tuple) -> tuple:
     return (bkey[1], bkey[2], bkey[3], bkey[5])
 
 
+def _tensor_key(t: torch.Tensor) -> tuple:
+    return (t.data_ptr(), tuple(t.stride()), tuple(t.shape), t.dtype, t.device, tensor_version(t))
+
+
 def _same_latent(a: torch.Tensor, b: torch.Tensor, cache: dict = None) -> bool:
     if a is b:
         return True
@@ -81,9 +85,8 @@ def _same_latent(a: torch.Tensor, b: torch.Tensor, cache: dict = None) -> bool:
     if a.data_ptr() == b.data_ptr() and a.stride() == b.stride():
         return True
     if cache is not None:
-        va, vb = tensor_version(a), tensor_version(b)
-        pa, pb = a.data_ptr(), b.data_ptr()
-        key = (pa, a.stride(), va, pb, b.stride(), vb, a.shape) if pa <= pb else (pb, b.stride(), vb, pa, a.stride(), va, a.shape)
+        ka, kb = _tensor_key(a), _tensor_key(b)
+        key = (ka, kb) if ka[:2] <= kb[:2] else (kb, ka)
         hit = cache.get(key)
         if hit is not None:
             return hit[0]
@@ -128,8 +131,8 @@ class _CfgCache:
         self.dd_lams = {}       # skey -> list[float] (len <= 2) of lam_coord for Clean-x0 BCV-SG
         self.dd_vals = {}       # skey -> list[Tensor] (len <= 2) of (u - c)*vs in clean x0 space
         self.delta_kf = {}      # skey -> (rate_est, variance)
-        self.delta_consec = {}  # skey -> consecutive FasterCache reuses
-        self.cos = {}           # skey -> cos(c, u)
+        self.delta_consec = {}
+        self.cos = {}
         self.guide_weight = {}  # skey -> spatial guidance-share weight (mean ~ 1.0)
         self.prev_dd = {}       # skey -> previous x0 guidance delta dc - du (FP32)
         self.tail_ready = {}    # skey -> bool: guidance converged below TAIL_DD_* thresholds
@@ -379,6 +382,9 @@ class DiTSchedule:
         return self._cfg_shortcuts_allowed() and self.tail_uncond_drop > 0.0
 
     def begin(self, index: int, total, steps, step, sigma, cond_scale=None):
+        if self.quality > 1.0 + 1e-6:
+            self.idle, self.region, self._undecided = True, False, None
+            return
         if self._tag_counts:
             c_cnt, u_cnt = self._tag_counts.get(0, 0), self._tag_counts.get(1, 0)
             if c_cnt > 0 and u_cnt > 0:
@@ -530,7 +536,6 @@ class DiTSchedule:
                     st.reset()
                     self._cfg.clear_skey(skey)
                 elif (st.hist_indices and st.hist_indices[0] <= origin) or (st.cd_indices and st.cd_indices[0] <= origin):
-                    # Prune history entries computed under the pre-move prompt while keeping newer steps intact.
                     keep_from = next((i for i, hi in enumerate(st.hist_indices) if hi > origin), len(st.hist_indices))
                     ck = next((i for i, hi in enumerate(st.cd_indices) if hi > origin), len(st.cd_indices))
                     if keep_from >= len(st.hist_indices) and ck >= len(st.cd_indices):
@@ -559,7 +564,6 @@ class DiTSchedule:
         states = [st]
         if bkey is not None:
             states.extend(other for _, other in self._active_branches(gkey=self._group_key(bkey), exclude=(bkey,)))
-        # Pick VDE only when ALL active CFG siblings are VDE-ready and jointly match/beat FreqCa.
         if all(len(s.vde_us) >= 2 and s.vde_dir is not None and s.kf_vde is not None for s in states):
             pri_vals = [s.kf_primary for s in states if s.kf_primary is not None]
             if len(pri_vals) < len(states) or sum(s.kf_vde for s in states) <= sum(pri_vals) * 1.02:
@@ -578,25 +582,23 @@ class DiTSchedule:
         return None
 
     def _wiener_spec(self, x_slice: torch.Tensor, u_now: float, *, need_norm: bool = False) -> tuple:
-        ver = tensor_version(x_slice)
-        key = (x_slice.data_ptr(), x_slice.stride(), tuple(x_slice.shape), x_slice.dtype, x_slice.device, u_now)
+        key = (_tensor_key(x_slice), u_now)
         hit = self._step_wiener.get(key)
-        if hit is not None and hit[1] == ver:
-            spec, w_dim, norm = hit[2], hit[3], hit[4]
+        if hit is not None:
+            spec, w_dim, norm = hit[1], hit[2], hit[3]
             if need_norm and norm is None:
                 norm = wiener_spec_norm(spec, w_dim).clamp_min(1e-6)
-                self._step_wiener[key] = (x_slice, ver, spec, w_dim, norm)
+                self._step_wiener[key] = (x_slice, spec, w_dim, norm)
             return spec, w_dim, norm
         spec, w_dim = wiener_rfft_latent(x_slice, u_now)
         norm = wiener_spec_norm(spec, w_dim).clamp_min(1e-6) if need_norm else None
-        self._step_wiener[key] = (x_slice, ver, spec, w_dim, norm)
+        self._step_wiener[key] = (x_slice, spec, w_dim, norm)
         return spec, w_dim, norm
 
     def _wiener_ok(self, st: _BranchState, x_slice: torch.Tensor, u_now: float) -> bool:
         if self.wiener_thresh == math.inf or st.wiener_x is None or st.wiener_norm is None or st.wiener_shape != tuple(x_slice.shape):
             return True
-        ver = tensor_version(x_slice)
-        ckey = (id(st.wiener_x), id(st.wiener_norm), x_slice.data_ptr(), x_slice.stride(), tuple(x_slice.shape), x_slice.dtype, x_slice.device, ver, u_now)
+        ckey = (id(st.wiener_x), id(st.wiener_norm), _tensor_key(x_slice), u_now)
         if ckey in self._step_wiener_ok:
             return self._step_wiener_ok[ckey][0]
         spec, w_dim, _ = self._wiener_spec(x_slice, u_now, need_norm=False)
@@ -785,8 +787,7 @@ class DiTSchedule:
     ) -> dict:
         if self.index is None:
             return {"mode": "full", "groups": [], "u": 0.0, "skey": None, "batched_1to1": False, "same_latent": False}
-        sver = tensor_version(sigma) if isinstance(sigma, torch.Tensor) else None
-        skey_t = (sigma.data_ptr(), sigma.dtype, sigma.device, sver) if isinstance(sigma, torch.Tensor) else None
+        skey_t = _tensor_key(sigma) if isinstance(sigma, torch.Tensor) else None
         if skey_t is not None and self._step_sigma is not None and self._step_sigma[1] == skey_t:
             u_now = self._step_u
         else:
@@ -948,7 +949,7 @@ class DiTSchedule:
                         cd = last.float().mul(1.0 + s).sub_(st.cd_vals[-2].float(), alpha=s)
             if cd.dtype != dtype:
                 if dtype == torch.float16:
-                    cd = torch.where(cd.abs() > 65504.0, torch.sign(cd) * 65504.0, cd)
+                    cd = cd.clamp_(-65504.0, 65504.0) if cd is not last else cd.clamp(-65504.0, 65504.0)
                 cd = cd.to(dtype)
             parts.append(cd)
         return (parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)).contiguous()

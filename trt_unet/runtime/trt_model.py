@@ -205,7 +205,8 @@ class TrtModel(common.ManagedModel):
 
     def __init__(self, record: store.Record):
         self.record = record
-        self.owner = f"{record.arch.label} {record.label} ({record.engine_key})"  # key into gpu.py's per-owner accounting: must be unique
+        # Key into gpu.py's per-owner accounting; must be unique per engine record.
+        self.owner = f"{record.arch.label} {record.label} ({record.engine_key})"
         self.name = f"{record.arch.name} {record.label}"
         self.hacks = record.speed_hacks
         self.model = common.DummyModel()
@@ -293,7 +294,8 @@ class TrtModel(common.ManagedModel):
         if self.loaded:
             return 0
         temp_weights = self.weights is None
-        if temp_weights:  # loaded by reForge outside a sampling pass: use the loaded checkpoint's weights
+        # Loaded by reForge outside a sampling pass: borrow the loaded checkpoint's weights temporarily.
+        if temp_weights:
             patcher = arch_mod.unet_patcher()
             if patcher is None:
                 raise RuntimeError("no checkpoint to take the engine's weights from")
@@ -334,7 +336,7 @@ class TrtModel(common.ManagedModel):
                     ran_out = is_oom(e, failures) or isinstance(e, engine_mod.RefitFailed)
                     if past and not ran_out and engine_mod.own_allocator(failures, self.owner, e):
                         continue
-                    if gpu.attached() and not ran_out:  # didn't run out: more room won't help
+                    if gpu.attached() and not ran_out:
                         raise
                     logger.info(f"Loading the {self.name} ran out of VRAM with {common.gib(need)} freed ({e}); freeing all there is and trying again.")
             refits.used(self.record.key)
@@ -397,7 +399,8 @@ class TrtModel(common.ManagedModel):
                     except Exception as e:
                         engine.unload()
                         if is_oom(e, failures):
-                            raise  # out of VRAM, not a bad copy: partially_load makes more room and loads it again
+                            # Out of VRAM, not a bad RAM copy: partially_load frees room and reloads it.
+                            raise
                         logger.info(f"Couldn't load the {self.name} from RAM ({e}); loading its plan and refitting it instead.")
                         refits.drop(self.record.key, role)
         return engine.load()
@@ -553,7 +556,7 @@ class TrtModel(common.ManagedModel):
                 continue
             self.applied[role] = {}
             applied_fast.pop(role, None)
-            refits.drop(self.record.key, role)  # the copy kept in RAM holds the old weights
+            refits.drop(self.record.key, role)
             torch.cuda.current_stream(self.load_device).synchronize()  # no inference in flight while the weights change
             can_retry = not gpu.counting(self.owner)
             if can_retry and len(changed) >= 16 and common.free(self.load_device, at_least=1 << 30) < (1 << 30):
@@ -615,6 +618,24 @@ def drop_unloaded(record):
     failed = _models.get(record.key)
     if failed is not None and failed.opened and not failed.loaded:
         unload(failed, keep=False)
+
+
+def get_model(key):
+    return _models.get(key)
+
+
+def loaded_models(device=None, *, opened_only: bool = False) -> list:
+    return [
+        m for m in list(_models.values())
+        if (m.opened if opened_only else m.loaded)
+        and (device is None or common.same_device(m.load_device, device))
+    ]
+
+
+def clear_weights(weights):
+    for model in list(_models.values()):
+        if model.weights is weights:
+            model.weights = None
 
 
 def model_for(record: store.Record) -> TrtModel:

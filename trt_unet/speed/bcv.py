@@ -17,11 +17,14 @@ SUPPORTED_SAMPLERS = (
 SSSI_DEFAULT_STRENGTH = 0.85
 SSSI_G_MAX = 1.15
 SSSI_RINGS = 16
-SSSI_MIN_RING = 3  # Low-frequency rings k < 3 stay strictly untouched so composition/contrast never shifts.
+# Low-frequency rings k < 3 stay untouched so composition and contrast never shift.
+SSSI_MIN_RING = 3
 MIN_BCV_STEPS = 8
-_PROJ_MAX_BINS = 65536  # Above this (e.g. PixelDiT pixel-space grids), use scatter_add_ instead of a dense proj matrix.
+# Above this bin count (e.g. PixelDiT pixel-space grids), scatter_add_ avoids allocating a dense projection matrix.
+_PROJ_MAX_BINS = 65536
 _BLOCKING_MODEL_OPTS = (
     "model_function_wrapper",
+    "tiled_diffusion",
     "sampler_calc_cond_batch_function",
     "sampler_cfg_function",
     "sampler_post_cfg_function",
@@ -231,7 +234,8 @@ def plan_bcv_schedule(
     anchors = set(range(head_end))
     anchors.update(i for i in range(head_end, mid_end) if (i - head_end) % 2 == 1)
     if tail_from is not None and mid_end > head_end and (mid_end - head_end) % 2 == 1:
-        anchors.add(mid_end - 1)  # close the final mid bridge before tail_from so no cond_only step goes unsmoothed
+        # Close the final mid bridge before tail_from so no cond_only step goes unsmoothed.
+        anchors.add(mid_end - 1)
     anchors.update(tail_anchors)
 
     corr_steps = set()
@@ -418,6 +422,11 @@ class BcvController:
         self.corr_calls = 0
         self.sssi_calls = 0
 
+    def abort_if_active(self, model):
+        if self.mode in ("anchor", "cond_only", "corrector") and not self._in_call and (self.expected_model is None or model is self.expected_model):
+            self.aborted = True
+            self.last_dc = self.last_du = None
+
     def handle_calc_cond(self, original, model, cond, uncond, x_in, timestep, model_options, *, list_return: bool = False):
         def _call(c, u):
             return original(model, [c, u], x_in, timestep, model_options) if list_return else original(model, c, u, x_in, timestep, model_options)
@@ -573,12 +582,9 @@ class BcvController:
                 d2 = (x_pred - den2) / s_down
                 yc = xv + 0.5 * (d1 + d2) * (s_down - sc)
                 dc_eff = 0.5 * (dc + dc2) if dc is not None else dc2
-            elif eff_kind == "euler_ancestral_RF":
+            else:
                 r = s_down / sc
                 yc = r * xv + (1.0 - r) * den
-                dc_eff = dc
-            else:
-                yc = xv + ((xv - den) / sc) * (s_down - sc)
                 dc_eff = dc
             if sssi_active and dc_eff is not None and s_down > 0.0:
                 yc_out = sssi_stein_midhf(yc, xv, dc_eff, sc, s_down, is_flow=sssi_flow, strength=sssi_w)
@@ -593,10 +599,10 @@ class BcvController:
 
         self.reset()
         self.expected_model = pass_obj.patcher.model
-
-        if not use_bcv:
-            c_is_one = c_scale is not None and abs(c_scale - 1.0) <= 0.01
-            try:
+        pass_obj.bcv_owns = use_bcv
+        try:
+            if not use_bcv:
+                c_is_one = c_scale is not None and abs(c_scale - 1.0) <= 0.01
                 for i in trange_fn(n, disable=disable):
                     sc, sn = sig_vals[i], sig_vals[i + 1]
                     live = is_pass_live()
@@ -604,170 +610,155 @@ class BcvController:
                     self.last_dc = None
                     den = model(x, sigmas[i] * s_in, **extra_args)
                     _emit_cb(i, den)
-                    dc = self.last_dc if self.last_dc is not None else (den.float() if c_is_one else None)
+                    dc, self.last_dc = self.last_dc, None
+                    if dc is None and live and c_is_one:
+                        dc = den.float()
                     z_i = _draw_noise(i, sc, sn)
                     x = _integrate(
                         x, den, dc, None, None, sc, sn, z_i, None, None,
                         sssi_active=live and is_pass_live(), sssi_w=sssi_str, count_sssi=True,
                     )
                 return x
-            finally:
-                if self.expected_model is pass_obj.patcher.model:
-                    pass_obj.note_bcv_stats(self.b2_calls, self.b1_calls, self.corr_calls, self.sssi_calls)
-                self.reset()
 
-        allow_tail_drop = sig_vals[-1] <= 1e-4
-        plan = plan_bcv_schedule(
-            n, warmup, tail, quality, is_dit=is_dit, allow_corrector=allow_corrector, allow_tail_drop=allow_tail_drop,
-        )
-        u_set = plan["u_anchors"]
-        tail_from = plan["tail_from"]
-        corr_set = plan["corr_steps"]
-        last_anchor = max((k for k in u_set if tail_from is None or k < tail_from), default=-1)
-        use_sssi = eff_kind != "dpmpp_2m" and plan["sssi_strength"] > 0.0
-        sssi_str = plan["sssi_strength"]
-        has_refiner = _has_active_refiner(model)
+            allow_tail_drop = sig_vals[-1] <= 1e-4
+            plan = plan_bcv_schedule(
+                n, warmup, tail, quality, is_dit=is_dit, allow_corrector=allow_corrector, allow_tail_drop=allow_tail_drop,
+            )
+            u_set = plan["u_anchors"]
+            tail_from = plan["tail_from"]
+            corr_set = plan["corr_steps"]
+            last_anchor = max((k for k in u_set if tail_from is None or k < tail_from), default=-1)
+            use_sssi = eff_kind != "dpmpp_2m" and plan["sssi_strength"] > 0.0
+            sssi_str = plan["sssi_strength"]
+            has_refiner = _has_active_refiner(model)
 
-        dd_l, dd_v = [], []
-        b_state, bridge, bridge_prompt = None, [], None
-        last_prompt, prompt_changes = None, 0
-        old_den = s_prev = None
+            dd_l, dd_v = [], []
+            b_state, bridge, bridge_prompt = None, [], None
+            last_prompt, prompt_changes = None, 0
+            old_den = s_prev = None
 
-        def _note_prompt():
-            nonlocal last_prompt, prompt_changes
-            cur = get_prompt_sig()
-            if cur is not None and last_prompt is not None and cur != last_prompt:
-                prompt_changes += 1
-                dd_l.clear()
-                dd_v.clear()
-                if prompt_changes >= 2:
-                    self.aborted = True
-            if cur is not None:
-                last_prompt = cur
-            return cur
-
-        def _corrector_call(xv, den, sc, sn, od, sp):
-            if sc <= 0.0 or sn <= 0.0:
-                return None, None
-            if eff_kind == "dpmpp_2m":
-                s2 = sn
-                x_pred = _dpm2m_step(xv, den, od, sc, sn, sp)
-            else:
-                s2, _, _, _ = _euler_step_params(eff_kind, sc, sn, eta, is_flow)
-                if s2 <= 0.0:
-                    return None, None
-                x_pred = xv + ((xv - den) / sc) * (s2 - sc)
-            self.mode = "corrector"
-            self.dd = None if not dd_l else bcv_causal(dd_l, dd_v, lam_coord(s2, is_flow=is_flow))
-            self.last_dc = None
-            saved_step = getattr(model, "step", None)
-            if saved_step is not None:
-                model.step = max(0, saved_step - 1)
-            try:
-                den2 = model(x_pred, sigmas.new_tensor(s2) * s_in, **extra_args)
-            finally:
-                if saved_step is not None:
-                    model.step = saved_step
-            return self.last_dc, den2
-
-        pass_obj.bcv_owns = True
-        try:
-            for i in trange_fn(n, disable=disable):
-                sc, sn = sig_vals[i], sig_vals[i + 1]
-                live = is_pass_live() and not self.aborted
-                if not live:
-                    bridge.clear()
+            def _clear_bridge(*, drop_history: bool = False):
+                nonlocal b_state
+                bridge.clear()
+                b_state = None
+                if drop_history:
                     dd_l.clear()
                     dd_v.clear()
-                    b_state = None
+
+            def _note_prompt():
+                nonlocal last_prompt, prompt_changes
+                cur = get_prompt_sig()
+                if cur is not None and last_prompt is not None and cur != last_prompt:
+                    prompt_changes += 1
+                    dd_l.clear()
+                    dd_v.clear()
+                    if prompt_changes >= 2:
+                        self.aborted = True
+                if cur is not None:
+                    last_prompt = cur
+                return cur
+
+            def _corrector_call(xv, den, sc, sn, od, sp):
+                if sc <= 0.0 or sn <= 0.0:
+                    return None, None
+                if eff_kind == "dpmpp_2m":
+                    s2 = sn
+                    x_pred = _dpm2m_step(xv, den, od, sc, sn, sp)
+                else:
+                    s2, _, _, _ = _euler_step_params(eff_kind, sc, sn, eta, is_flow)
+                    if s2 <= 0.0:
+                        return None, None
+                    x_pred = xv + ((xv - den) / sc) * (s2 - sc)
+                self.mode = "corrector"
+                self.dd = None if not dd_l else bcv_causal(dd_l, dd_v, lam_coord(s2, is_flow=is_flow))
+                self.last_dc = None
+                saved_step = getattr(model, "step", None)
+                if saved_step is not None:
+                    model.step = max(0, saved_step - 1)
+                try:
+                    den2 = model(x_pred, sigmas.new_tensor(s2) * s_in, **extra_args)
+                finally:
+                    if saved_step is not None:
+                        model.step = saved_step
+                dc2, self.last_dc = self.last_dc, None
+                return dc2, den2
+
+            for i in trange_fn(n, disable=disable):
+                sc, sn = sig_vals[i], sig_vals[i + 1]
+                dc = dc2 = den2 = None
+                if not (is_pass_live() and not self.aborted):
+                    _clear_bridge(drop_history=True)
                     self.mode = "off"
                     pass_obj.bcv_owns = False
                     den = model(x, sigmas[i] * s_in, **extra_args)
                     _emit_cb(i, den)
                     z_i = _draw_noise(i, sc, sn)
-                    x = _integrate(x, den, None, None, None, sc, sn, z_i, old_den, s_prev, sssi_active=False, sssi_w=0.0)
-                    old_den, s_prev = den, sc
-                    continue
-
-                li = lam_coord(sc, is_flow=is_flow)
-                is_tail = tail_from is not None and i >= tail_from
-                is_u = ((i in u_set) and not is_tail) or (not dd_l and not is_tail)
-
-                if is_u:
-                    self.mode = "anchor"
-                    self.dd = self.last_dc = self.last_du = None
-                    den = model(x, sigmas[i] * s_in, **extra_args)
-                    _emit_cb(i, den)
-                    dc, du = self.last_dc, self.last_du
-                    z_i = _draw_noise(i, sc, sn)
-                    if self.aborted or dc is None or du is None or not is_pass_live():
-                        bridge.clear()
-                        dd_l.clear()
-                        dd_v.clear()
-                        b_state = None
-                        x = _integrate(
-                            x, den, dc, None, None, sc, sn, z_i, old_den, s_prev,
-                            sssi_active=use_sssi and is_pass_live() and not self.aborted, sssi_w=sssi_str, count_sssi=True,
-                        )
-                        old_den, s_prev = den, sc
-                        continue
-                    dd = dc - du
-                    cur_prompt = _note_prompt()
-                    if not self.aborted and bridge and dd_l and cur_prompt == bridge_prompt:
-                        if eff_kind == "dpmpp_2m":
-                            xr, od_r, sp_r = b_state
-                        else:
-                            xr, od_r, sp_r = b_state, None, None
-                        for (bs, bsn, bdc, bz, bc_scale) in bridge:
-                            dd_r = bcv_rts(dd_l, dd_v, li, dd, lam_coord(bs, is_flow=is_flow))
-                            den_r = (bdc + (bc_scale - 1.0) * dd_r).to(x.dtype)
-                            xr = _integrate(xr, den_r, bdc, None, None, bs, bsn, bz, od_r, sp_r, sssi_active=use_sssi, sssi_w=sssi_str)
-                            od_r, sp_r = den_r, bs
-                        x = xr
-                        if eff_kind == "dpmpp_2m":
-                            old_den, s_prev = od_r, sp_r
-                    bridge.clear()
-                    b_state = None
-                    bridge_prompt = cur_prompt
-                    if not self.aborted:
-                        dd_l.append(li)
-                        dd_v.append(dd)
-                        if len(dd_l) > 2:
-                            dd_l.pop(0)
-                            dd_v.pop(0)
-                    dc2 = den2 = None
-                    if i in corr_set and sn > 0.0 and not has_refiner and is_pass_live() and not self.aborted:
-                        dc2, den2 = _corrector_call(x, den, sc, sn, old_den, s_prev)
-                    x = _integrate(
-                        x, den, dc, dc2, den2, sc, sn, z_i, old_den, s_prev,
-                        sssi_active=use_sssi and is_pass_live() and not self.aborted, sssi_w=sssi_str, count_sssi=True,
-                    )
-                    old_den, s_prev = den, sc
+                    sssi_on = False
                 else:
-                    can_bridge = not is_tail and i < last_anchor
-                    if not bridge and can_bridge:
-                        b_state = (x, old_den, s_prev) if eff_kind == "dpmpp_2m" else x
-                        if bridge_prompt is None:
-                            bridge_prompt = get_prompt_sig()
-                    self.mode = "cond_only"
-                    self.dd = None if (is_tail or not dd_l) else bcv_causal(dd_l, dd_v, li)
-                    self.last_dc = None
-                    den = model(x, sigmas[i] * s_in, **extra_args)
-                    _emit_cb(i, den)
-                    dc = self.last_dc
-                    z_i = _draw_noise(i, sc, sn)
-                    cur_prompt = _note_prompt()
-                    if self.aborted or cur_prompt != bridge_prompt:
-                        bridge.clear()
-                        b_state = None
-                    elif can_bridge and dc is not None and b_state is not None and is_pass_live():
-                        cfg_step = _read_effective_cfg(model, extra_args)
-                        bridge.append((sc, sn, dc, z_i, c_scale if cfg_step is None else cfg_step))
-                    x = _integrate(
-                        x, den, dc, None, None, sc, sn, z_i, old_den, s_prev,
-                        sssi_active=use_sssi and is_pass_live() and not self.aborted, sssi_w=sssi_str, count_sssi=True,
-                    )
-                    old_den, s_prev = den, sc
+                    li = lam_coord(sc, is_flow=is_flow)
+                    is_tail = tail_from is not None and i >= tail_from
+                    is_u = ((i in u_set) and not is_tail) or (not dd_l and not is_tail)
+                    if is_u:
+                        self.mode = "anchor"
+                        self.dd = self.last_dc = self.last_du = None
+                        den = model(x, sigmas[i] * s_in, **extra_args)
+                        _emit_cb(i, den)
+                        dc, du = self.last_dc, self.last_du
+                        self.last_dc = self.last_du = None
+                        z_i = _draw_noise(i, sc, sn)
+                        if self.aborted or dc is None or du is None or not is_pass_live():
+                            _clear_bridge(drop_history=True)
+                        else:
+                            dd = dc - du
+                            cur_prompt = _note_prompt()
+                            if not self.aborted and bridge and dd_l and cur_prompt == bridge_prompt:
+                                if eff_kind == "dpmpp_2m":
+                                    xr, od_r, sp_r = b_state
+                                else:
+                                    xr, od_r, sp_r = b_state, None, None
+                                for (bs, bsn, bdc, bz, bc_scale) in bridge:
+                                    dd_r = bcv_rts(dd_l, dd_v, li, dd, lam_coord(bs, is_flow=is_flow))
+                                    den_r = (bdc + (bc_scale - 1.0) * dd_r).to(x.dtype)
+                                    xr = _integrate(xr, den_r, bdc, None, None, bs, bsn, bz, od_r, sp_r, sssi_active=use_sssi, sssi_w=sssi_str)
+                                    od_r, sp_r = den_r, bs
+                                x = xr
+                                if eff_kind == "dpmpp_2m":
+                                    old_den, s_prev = od_r, sp_r
+                            _clear_bridge()
+                            bridge_prompt = cur_prompt
+                            if not self.aborted:
+                                dd_l.append(li)
+                                dd_v.append(dd)
+                                if len(dd_l) > 2:
+                                    dd_l.pop(0)
+                                    dd_v.pop(0)
+                            if i in corr_set and sn > 0.0 and not has_refiner and is_pass_live() and not self.aborted:
+                                dc2, den2 = _corrector_call(x, den, sc, sn, old_den, s_prev)
+                    else:
+                        can_bridge = not is_tail and i < last_anchor
+                        if not bridge and can_bridge:
+                            b_state = (x, old_den, s_prev) if eff_kind == "dpmpp_2m" else x
+                            if bridge_prompt is None:
+                                bridge_prompt = get_prompt_sig()
+                        self.mode = "cond_only"
+                        self.dd = None if (is_tail or not dd_l) else bcv_causal(dd_l, dd_v, li)
+                        self.last_dc = None
+                        den = model(x, sigmas[i] * s_in, **extra_args)
+                        _emit_cb(i, den)
+                        dc, self.last_dc = self.last_dc, None
+                        z_i = _draw_noise(i, sc, sn)
+                        cur_prompt = _note_prompt()
+                        if self.aborted or cur_prompt != bridge_prompt:
+                            _clear_bridge()
+                        elif can_bridge and dc is not None and b_state is not None and is_pass_live():
+                            cfg_step = _read_effective_cfg(model, extra_args)
+                            bridge.append((sc, sn, dc, z_i, c_scale if cfg_step is None else cfg_step))
+                    sssi_on = use_sssi and is_pass_live() and not self.aborted
+                x = _integrate(
+                    x, den, dc, dc2, den2, sc, sn, z_i, old_den, s_prev,
+                    sssi_active=sssi_on, sssi_w=sssi_str, count_sssi=True,
+                )
+                old_den, s_prev = den, sc
             return x
         finally:
             pass_obj.bcv_owns = False

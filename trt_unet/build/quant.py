@@ -462,7 +462,6 @@ def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, 
     fits = lambda p: vram <= 0 or params <= 0 or estimated_weight_bytes(params, p) + AUTO_HEADROOM <= vram
     native = ckpt_info.native_precision if ckpt_info is not None else None
     if not getattr(arch, "is_dit", False):
-        # UNets: lossless native pass-through for FP8/MXFP8 checkpoints; otherwise FP16 unless tight VRAM requires FP8.
         if native in (MXFP8, FP8) and native in allowed and fits(native):
             return native
         if fits(FP16):
@@ -472,7 +471,6 @@ def auto_precision(arch, params: int, sm: tuple = None, total_vram: int = None, 
                 return q8
         return FP16
     full_16 = BF16 if BF16 in allowed else FP16
-    # Match native NVFP4/MXFP8/FP8/ConvRot-INT8 checkpoints on supported GPUs when they fit; otherwise upcast cleanly.
     if native in (FP4, MXFP8, FP8, INT8) and native in allowed and fits(native):
         return native
     if fits(full_16):
@@ -1073,7 +1071,6 @@ def _inject_fp8_fmha(graph, kept_nodes: list, act_dtype: torch.dtype, dq_weight_
 
 
 def pack_int4(q_int8: torch.Tensor) -> torch.Tensor:
-    """Packs signed INT4 values in [-8, 7] two per uint8 byte: even -> low nibble, odd -> high nibble."""
     flat = q_int8.reshape(-1).contiguous()
     if flat.numel() & 1:
         flat = torch.cat([flat, flat.new_zeros(1)])
@@ -1083,7 +1080,6 @@ def pack_int4(q_int8: torch.Tensor) -> torch.Tensor:
 
 
 def pack_fp4(x_fp32: torch.Tensor) -> torch.Tensor:
-    """Quantizes values in [-6, 6] to NVIDIA FP4 E2M1 (round-to-nearest-even), packed even|odd<<4."""
     flat = x_fp32.float().reshape(-1).contiguous()
     if flat.numel() & 1:
         flat = torch.cat([flat, flat.new_zeros(1)])
@@ -1091,28 +1087,23 @@ def pack_fp4(x_fp32: torch.Tensor) -> torch.Tensor:
     a = flat.abs()
     # Round-to-nearest-even midpoints for {0, 0.5, 1, 1.5, 2, 3, 4, 6}: even ties use '>', odd ties use '>='.
     # Values >= 6.0 naturally saturate at code 7 (no separate clamp pass needed).
-    code = (
-        (a > 0.25).to(torch.uint8)
-        + (a >= 0.75)
-        + (a > 1.25)
-        + (a >= 1.75)
-        + (a > 2.50)
-        + (a >= 3.50)
-        + (a > 5.00)
-    ).to(torch.uint8)
-    pairs = (sign | code).view(-1, 2)
+    code = (a > 0.25).to(torch.uint8)
+    for cmp_t in (a >= 0.75, a > 1.25, a >= 1.75, a > 2.50, a >= 3.50, a > 5.00):
+        code.add_(cmp_t)
+    code.bitwise_or_(sign)
+    pairs = code.view(-1, 2)
     return (pairs[:, 0] | (pairs[:, 1] << 4)).contiguous()
 
 
 def swap_fp4_nibbles(qdata: torch.Tensor) -> torch.Tensor:
-    """Converts comfy_kitchen's `(even << 4) | odd` FP4 byte packing to TensorRT's `even | (odd << 4)` layout."""
+    # Converts comfy_kitchen's `(even << 4) | odd` FP4 byte packing to TensorRT's `even | (odd << 4)` layout.
     u = qdata.contiguous()
     u = u.view(torch.uint8) if u.dtype != torch.uint8 else u
     return (((u & 0x0F) << 4) | ((u >> 4) & 0x0F)).contiguous()
 
 
 def unswizzle_nvfp4_scales(blocked: torch.Tensor, rows: int, cols: int):
-    """Exact inverse of comfy_kitchen / Forge Neo's 128x4 `to_blocked()` scale swizzle."""
+    # Exact inverse of comfy_kitchen / Forge Neo's 128x4 `to_blocked()` scale swizzle.
     if rows <= 0 or cols <= 0:
         return None
     n_row_blocks, n_col_blocks = (rows + 127) // 128, (cols + 3) // 4
@@ -1163,7 +1154,6 @@ def sanitize_mxfp8_block_scales(q_fp8: torch.Tensor, w_sf_u8: torch.Tensor, rows
 
 
 def gguf_nvfp4_to_trt(raw_data: torch.Tensor, rows: int, cols: int, *, gscale_dtype: torch.dtype = None):
-    """Converts raw GGUF NVFP4 blocks (36 B / 64 elems) directly to TRT NVFP4."""
     if rows <= 0 or cols <= 0 or cols % 64 != 0:
         return None
     raw = raw_data.contiguous().view(torch.uint8).reshape(-1)
@@ -1173,7 +1163,7 @@ def gguf_nvfp4_to_trt(raw_data: torch.Tensor, rows: int, cols: int, *, gscale_dt
     packed = blocks[..., 4:].reshape(rows, cols // 64, 4, 8)
     nibbles = torch.cat((packed & 0x0F, (packed >> 4) & 0x0F), dim=-1)
     q_trt = nibbles[..., ::2] | (nibbles[..., 1::2] << 4)
-    return sanitize_fp4_block_scales(q_trt, blocks[..., :4] & 0x7F, rows, cols, gscale_dtype=gscale_dtype)
+    return sanitize_fp4_block_scales(q_trt, blocks[..., :4], rows, cols, gscale_dtype=gscale_dtype)
 
 
 def _amax(t: torch.Tensor, dim=None) -> torch.Tensor:
@@ -1275,7 +1265,6 @@ def _calib_stager(source, dev: torch.device) -> staging.WeightStager:
 
 
 def _calib_small_cache(source, dev: torch.device) -> dict:
-    # Pre-stage small unpatched plain params (norms, biases, modulations <= 65536 elems) once on GPU.
     if dev.type != "cuda":
         return {}
     out = {}
@@ -1670,27 +1659,23 @@ def calibrate_act_scales(arch, source, kind: str = FP8, device=None) -> dict:
     return {w_name: max(floor, mx * mult) for w_name, mx in amaxes.items()}
 
 
-def onnx_tensor_nbytes(elem_type: int, dims: list) -> int:
+@functools.lru_cache(maxsize=1)
+def _onnx_elem_sizes() -> tuple:
     import onnx
 
-    numel = math.prod(dims)
-    elem_fp4 = getattr(onnx.TensorProto, "FLOAT4E2M1", None)
-    if elem_type == onnx.TensorProto.INT4 or (elem_fp4 is not None and elem_type == elem_fp4):
-        return (numel + 1) // 2
-    sizes = {
-        onnx.TensorProto.BOOL: 1,
-        onnx.TensorProto.FLOAT8E4M3FN: 1,
-        onnx.TensorProto.INT8: 1,
-        onnx.TensorProto.UINT8: 1,
-        onnx.TensorProto.FLOAT16: 2,
-        onnx.TensorProto.BFLOAT16: 2,
-        onnx.TensorProto.INT16: 2,
-        onnx.TensorProto.UINT16: 2,
-        onnx.TensorProto.FLOAT: 4,
-        onnx.TensorProto.INT32: 4,
-        onnx.TensorProto.UINT32: 4,
-        onnx.TensorProto.DOUBLE: 8,
-        onnx.TensorProto.INT64: 8,
-        onnx.TensorProto.UINT64: 8,
+    tp = onnx.TensorProto
+    half_byte = {tp.INT4}
+    if (fp4 := getattr(tp, "FLOAT4E2M1", None)) is not None:
+        half_byte.add(fp4)
+    return half_byte, {
+        tp.BOOL: 1, tp.FLOAT8E4M3FN: 1, tp.INT8: 1, tp.UINT8: 1,
+        tp.FLOAT16: 2, tp.BFLOAT16: 2, tp.INT16: 2, tp.UINT16: 2,
+        tp.FLOAT: 4, tp.INT32: 4, tp.UINT32: 4,
+        tp.DOUBLE: 8, tp.INT64: 8, tp.UINT64: 8,
     }
-    return numel * sizes[elem_type]
+
+
+def onnx_tensor_nbytes(elem_type: int, dims: list) -> int:
+    half_byte, sizes = _onnx_elem_sizes()
+    numel = math.prod(dims)
+    return (numel + 1) // 2 if elem_type in half_byte else numel * sizes[elem_type]

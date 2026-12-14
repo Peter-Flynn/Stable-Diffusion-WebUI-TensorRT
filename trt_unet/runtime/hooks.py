@@ -67,12 +67,15 @@ def end_pass():
 
 
 def release_all(clear_ram_cache: bool = True):
+    from ..build import quant
+
     end_pass()
     bcv._sssi_rings.cache_clear()
     dit_math._radial_freq_grid.cache_clear()
     dit_math._lf_mask.cache_clear()
     dit_math._parseval_weights.cache_clear()
     fresh._TABLES_CACHE.clear()
+    quant._hadamard_on.cache_clear()
     trt_model.release_models(clear_ram_cache=clear_ram_cache)
 
 
@@ -144,15 +147,15 @@ def _begin(records, hacks, patcher, x, prepare):
                     Pass._unwrap_attr(patcher.model, "apply_model")
                 raise
             why = str(e)
-            entry = p._diag_entry if (p is not None and p._diag_entry is not None) else diagnostics.new_pass_diag(records[0].arch if records else None, x, backend="pytorch")
-            diagnostics.update_pass_diag(
-                entry,
-                backend="pytorch",
-                fallback_stage="load",
-                fallback_category="oom" if isinstance(e, DoesNotFit) or "vram" in why.lower() else "load_error",
-                fallback_reason=why,
+            diagnostics.record_fallback(
+                "load",
+                "oom" if isinstance(e, DoesNotFit) or "vram" in why.lower() else "load_error",
+                why,
+                entry=p._diag_entry if p is not None else None,
+                arch=records[0].arch if records else None,
+                x=x,
+                create=True,
             )
-            diagnostics.write_infotext_pass(mode="PyTorch fallback", fallback=why)
             notify(f"Couldn't run the engine ({e}), so this pass runs on PyTorch.", sampling.unexpected(e))
             if p is not None:
                 p.fallback = why
@@ -173,10 +176,11 @@ def _begin_step(p: Pass, index: int, total, steps, step, x, sigma, cond_scale=No
         if p.schedule is not None:
             p.schedule.begin(index, total, steps, step, sigma)
             _prompts.clear()
-            if p.schedule.done:
-                p.tracker.release()
-            elif not p.schedule.idle:
-                p.tracker.begin(index, x)
+            if p.tracker is not None:
+                if p.schedule.done:
+                    p.tracker.release()
+                elif not p.schedule.idle:
+                    p.tracker.begin(index, x)
         elif p.dit_speed is not None:
             p.dit_speed.begin(index, total, steps, step, sigma, cond_scale=cond_scale)
             _prompts.clear()
@@ -481,7 +485,7 @@ def _wrap_reconstruct_multicond_batch(original):
 
 def _wrap_calc_cond_uncond_batch(original, *, allow_slg: bool = False):
     # Forge Neo reverses [COND, UNCOND] when 2*B splits by memory_required, starving unbatched CFG shortcuts.
-    # Only reorder when Forge Neo would split into two calls anyway. Layer 2 BCV/SSSI relies on _bcv._in_call
+    # Only reorder when Forge Neo would split into two calls anyway. Layer 2 BCV/SSSI relies on BcvController._in_call
     # (not allow_slg) so Forge Neo works regardless of whether tensorrt_extension.py or slg.py loads first.
     def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options):
         if _bcv.mode in ("anchor", "cond_only", "corrector"):
@@ -524,29 +528,17 @@ def _wrap_calc_cond_uncond_batch(original, *, allow_slg: bool = False):
                 except TypeError:
                     req = model.memory_required(in_shape)
                 split_cond_first = req >= common.mm().get_free_memory(x_in.device)
-        capture_sssi = (
-            _bcv.mode == "passive_sssi"
-            and not _bcv._in_call
-            and not _bcv.aborted
-            and bool(cond)
-            and (_bcv.expected_model is None or model is _bcv.expected_model)
-        )
-        if capture_sssi:
-            _bcv._in_call = True
-        try:
+
+        def _run(m, c, u, x_, t_, opts_):
             if split_cond_first:
-                out_cond, _ = original(model, cond, None, x_in, timestep, model_options)
-                _, out_uncond = original(model, [], uncond, x_in, timestep, model_options)
-                res = (out_cond, out_uncond)
-            else:
-                res = original(model, cond, uncond, x_in, timestep, model_options)
-        finally:
-            if capture_sssi:
-                _bcv._in_call = False
-        if capture_sssi:
-            oc = res[0]
-            _bcv.last_dc = oc.float().detach() if isinstance(oc, torch.Tensor) else None
-        return res
+                out_cond, _ = original(m, c, None, x_, t_, opts_)
+                _, out_uncond = original(m, [], u, x_, t_, opts_)
+                return (out_cond, out_uncond)
+            return original(m, c, u, x_, t_, opts_)
+
+        if _bcv.mode == "passive_sssi":
+            return _bcv.handle_calc_cond(_run, model, cond, uncond, x_in, timestep, model_options, list_return=False)
+        return _run(model, cond, uncond, x_in, timestep, model_options)
 
     return calc_cond_uncond_batch
 
@@ -556,9 +548,7 @@ def _wrap_reforge_calc_cond_batch(original):
         if _bcv.mode != "off":
             if isinstance(conds, (list, tuple)) and len(conds) == 2:
                 return _bcv.handle_calc_cond(original, model, conds[0], conds[1], x_in, timestep, model_options, list_return=True)
-            if _bcv.mode in ("anchor", "cond_only", "corrector") and not _bcv._in_call and (_bcv.expected_model is None or model is _bcv.expected_model):
-                _bcv.aborted = True
-                _bcv.last_dc = _bcv.last_du = None
+            _bcv.abort_if_active(model)
         return original(model, conds, x_in, timestep, model_options)
 
     return calc_cond_batch

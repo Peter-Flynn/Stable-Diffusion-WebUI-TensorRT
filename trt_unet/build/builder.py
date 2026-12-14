@@ -223,7 +223,7 @@ def _load_timing_cache(builder, cache_path, logger):
         return cache
     except Exception as e:
         log("WARNING", f"The timing cache couldn't be read, so this build starts without it: {e}")
-        logger.errors.clear()
+        logger.reset()
         return config.create_timing_cache(b"")
 
 
@@ -305,7 +305,7 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
             opt_level = max(0, min(5, int(env_opt)))
     if opt_level is not None:
         config.builder_optimization_level = max(0, min(5, int(opt_level)))
-    if job.get("no_jit_conv") or os.environ.get("TRT_EXTENSION_NO_JIT_CONV", "").strip().lower() in ("1", "true", "yes"):
+    if os.environ.get("TRT_EXTENSION_NO_JIT_CONV", "").strip().lower() in ("1", "true", "yes"):
         with contextlib.suppress(Exception):
             config.set_tactic_sources(config.get_tactic_sources() & ~(1 << int(trt.TacticSource.JIT_CONVOLUTIONS)))
     dist = job.get("distributive")
@@ -428,7 +428,7 @@ def _watch_parent_death():
             libc = ctypes.CDLL(None)
             libc.prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
             libc.prctl.restype = ctypes.c_int
-            libc.prctl(1, signal.SIGKILL, 0, 0, 0)
+            libc.prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
             ppid = int(os.environ.get("TRT_BUILDER_PARENT_PID") or 0)
             if ppid and os.getppid() != ppid:
                 os._exit(3)

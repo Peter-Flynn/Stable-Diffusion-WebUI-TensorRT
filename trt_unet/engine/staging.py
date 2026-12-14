@@ -521,10 +521,12 @@ def dequantize_weight(t, converter=None, module=None, device=None, out_dtype: to
     if gguf_cls is not None:
         from backend.operations_gguf import dequantize_tensor
 
+        moved = False
         if device is not None and isinstance(getattr(t, "data", None), torch.Tensor) and t.data.device != torch.device(device) and callable(getattr(t, "copy_with_data", None)):
             t = t.copy_with_data(t.data.to(device))
+            moved = True
         if not getattr(t, "baked", True):
-            if callable(getattr(t, "copy_with_data", None)):
+            if not moved and callable(getattr(t, "copy_with_data", None)):
                 t = t.copy_with_data(t.data.clone())
             gguf_cls.bake(t)
         return dequantize_tensor(t).to(out_dtype).contiguous()

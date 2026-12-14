@@ -170,7 +170,6 @@ def shallow(run, sample, timesteps, inputs: dict):
     white = _white(noise)
     below = (variance < CEILING * s2) & (alpha >= LATENT)
     share = excess / s2
-    # A negligible residual (deterministic samplers) runs the plain shallow UNet, at the sampler's own timestep
     negligible = share <= NOISY
     apply = consistent & white & below & ~negligible
     # When N is nearly all of x's noise (a long wait with an ancestral sampler), x - N is close to the previous
@@ -292,17 +291,14 @@ class Tracker:
             self._jumps.send(index, ((a * b).sum(1) / (a.norm(dim=1) * b.norm(dim=1)).clamp_min(1e-30)).min())
 
     def see(self, x, sigma):
-        # apply_model's arguments, for every UNet call. The step's first full-size call's are copied: a sampler may write
-        # to its x in place.
+        # Copied on the step's first full-size call because samplers may mutate x in place.
         entry = self.current
         if entry is None or entry.x is not None or x.shape[0] % entry.shape[0] or tuple(x.shape[1:]) != entry.shape[1:]:
             return
         _store_x_sigma(entry, x, sigma)
 
     def call(self, sample, rows: int):
-        # The Entry a UNet call belongs to, if its rows are blocks of the denoiser's images: not crops, as sliding window
-        # guidance and area conds send. rows: the real ones; a batch padded to a profile's minimum repeats them, which
-        # keeps the padded rows in blocks too.
+        # Only matches full-size calls (not SWG/area crops); padded rows repeat whole-batch blocks.
         entry = self.current
         if entry is None or entry.x is None:
             return None
@@ -313,9 +309,7 @@ class Tracker:
         return entry
 
     def valid(self, origin) -> bool:
-        # Whether the deep feature of denoiser call origin is on this call's path: no call since has jumped (JUMP). Waits
-        # for this call's comparison: a sync right before the engine call, so the GPU idles only for the host's work up
-        # to it.
+        # Waits for this step's jump cosine readback before engine launch so mid-step GPU syncs are avoided.
         if self._jumps.pending:
             self._jumps.wait()
         self._collect()
@@ -340,9 +334,7 @@ class Tracker:
         return self.anchored(entry, origin)
 
     def probe(self, index: int) -> bool:
-        # Whether a call that runs in full because safe() refused also runs the shallow engine, whose status can show the
-        # fit working again. All slots of the chosen step probe together; while statuses keep showing it failing, each
-        # probe waits twice as long as the last (up to PROBES evaluations).
+        # Exponentially backed-off retry probe (up to PROBES evals); all slots of the chosen step probe together.
         if index == self._probe_step:
             return True
         if index < self._probe_at:
@@ -384,8 +376,7 @@ class Tracker:
         return values
 
     def after_call(self, entry, out, cond_or_uncond):
-        # Every tracked UNet call: the uncond rows, whose denoised value CFG++ samplers step with. A view of the engine's
-        # output, which nothing writes to after the call (reForge's apply_model takes a float copy).
+        # Captures an uncond slice view for CFG++ samplers (reForge's apply_model copies to float without mutating it).
         n = entry.shape[0]
         if entry.uncond is None and entry.uncond_rows is None and cond_or_uncond and 1 in cond_or_uncond and len(cond_or_uncond) * n == out.shape[0]:
             i = cond_or_uncond.index(1)
@@ -448,6 +439,9 @@ class Tracker:
             # Copied: LCM's sampler adds its noise to the denoised value in place
             entry.denoised = _f32(output)
         self.history.append(entry)
+        if len(self.history) > UNCOND:
+            aged = self.history[-UNCOND - 1]
+            aged.uncond = aged.uncond_rows = None
         if check is None or check[0] is not entry:
             return None
         return self._error(entry, torch.cat(check[2]), torch.cat(check[3])), check[1]
@@ -510,10 +504,7 @@ class Tracker:
         self._jumps.clear()
 
     def _error(self, entry, full, checked):
-        # A check's error in the denoiser's output, relative to it. How the output depends on each block of UNet rows
-        # comes from a least-squares fit of the output on the blocks' denoised values, per image: CFG's 1 - s and s, and
-        # for other guidance (APG, sliding window guidance) its local weights. linalg.solve_ex skips the error check, so
-        # nothing here waits for the GPU.
+        # Per-image ridge least-squares fit of denoised output onto block outputs (handles CFG, APG, SWG); solve_ex avoids GPU sync.
         n = entry.shape[0]
         k = full.shape[0] // n
         sigma, x = entry.sigma.repeat(k), entry.x.repeat(k, 1, 1, 1)
