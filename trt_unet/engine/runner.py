@@ -257,14 +257,7 @@ class Arena:
 
 
 _weight_names_cache = {}  # plan_path -> ((ino, mtime_ns, size), tuple[str, ...])
-
-
-def _plan_stat(path: str):
-    try:
-        st = os.stat(path)
-        return st.st_ino, st.st_mtime_ns, st.st_size
-    except OSError:
-        return None
+_WEIGHT_NAMES_CACHE_MAX = 256
 
 
 _GRAPH_ALIGN = 256
@@ -426,7 +419,7 @@ class Engine:
                 dtype = torch_dtype(self.engine.get_tensor_dtype(name))
                 (inputs if is_input else outputs).append((name, dtype))
             self._inputs, self._outputs = tuple(inputs), tuple(outputs)
-            version = _plan_stat(self.plan_path)
+            version = common.file_stat(self.plan_path)
             cached = _weight_names_cache.get(self.plan_path) if version is not None else None
             if cached is not None and cached[0] == version:
                 self.weight_names = list(cached[1])
@@ -434,6 +427,9 @@ class Engine:
                 with gpu.owner(self.owner):
                     self.weight_names = list(self.refitter().get_all_weights())
                 if version is not None:
+                    _weight_names_cache.pop(self.plan_path, None)
+                    while len(_weight_names_cache) >= _WEIGHT_NAMES_CACHE_MAX:
+                        _weight_names_cache.pop(next(iter(_weight_names_cache)))
                     _weight_names_cache[self.plan_path] = (version, tuple(self.weight_names))
         self._last_evicted_key = None
         self._calls_on_key = 0
@@ -763,6 +759,7 @@ class Engine:
             return self._copy_graph_outputs(entry, dev, into)
         except Exception as e:
             g = sin = sout = None
+            gpu.clear_cuda_error(dev)
             if len(self._graph_failed) >= 16:
                 self._graph_failed.clear()
             self._graph_failed.add(skey)
@@ -934,7 +931,7 @@ class _RefitSession:
                 has_fn = getattr(self.source, "has", None)
                 extra = [
                     w for w in engine.weight_names
-                    if w not in seen and quant.base_weight_name(w) in want_bases and (has_fn is None or has_fn(w))
+                    if w not in seen and not quant.is_act_scale_weight(w) and quant.base_weight_name(w) in want_bases and (has_fn is None or has_fn(w))
                 ]
                 if extra:
                     names = list(names) + extra

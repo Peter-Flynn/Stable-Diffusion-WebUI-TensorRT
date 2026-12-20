@@ -56,7 +56,7 @@ def end_pass():
     global _pass
     p, _pass = _pass, None
     if p is not None and _bcv.expected_model is p.patcher.model:
-        p.bcv_owns = False
+        p.bcv_owns = p.bcv_shslg_needed = False
         p.note_bcv_stats(_bcv.b2_calls, _bcv.b1_calls, _bcv.corr_calls, _bcv.sssi_calls)
     _bcv.reset()
     _prompts.clear()
@@ -176,8 +176,6 @@ def _begin_step(p: Pass, index: int, total, steps, step, x, sigma, cond_scale=No
         if p.schedule is not None:
             p.schedule.begin(index, total, steps, step, sigma)
             _prompts.clear()
-            if not p.schedule.done and not p.schedule.idle:
-                p._ensure_tracker()
             if p.tracker is not None:
                 if p.schedule.done:
                     p.tracker.release()
@@ -490,7 +488,7 @@ def _wrap_calc_cond_uncond_batch(original, *, allow_slg: bool = False):
     # Only reorder when Forge Neo would split into two calls anyway. Layer 2 BCV/SSSI relies on BcvController._in_call
     # (not allow_slg) so Forge Neo works regardless of whether tensorrt_extension.py or slg.py loads first.
     def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options):
-        if _bcv.mode in ("anchor", "cond_only", "corrector", "corrector_b2"):
+        if _bcv.is_bcv_active:
             return _bcv.handle_calc_cond(original, model, cond, uncond, x_in, timestep, model_options, list_return=False)
         p = _pass
         split_cond_first = False

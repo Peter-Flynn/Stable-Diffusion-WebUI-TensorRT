@@ -260,7 +260,8 @@ class VaeModel(common.ManagedModel):
         if free < nbytes:
             self.decoder.drop(self.using)
             self.encoder.drop(self.using)
-            free = common.make_room(nbytes, self.load_device, self._keep())
+            with common.evictable() if not self.beside else contextlib.nullcontext():
+                free = common.make_room(nbytes, self.load_device, self._keep())
         return free
 
     def free_all(self):
@@ -621,6 +622,9 @@ def _start(vae, record: Record, encoding: bool, size: tuple, whole: bool, found,
 def decode(vae, samples_in):
     from .. import arch as arch_mod
 
+    arch = arch_mod.detect()
+    if arch is None:
+        return None
     if (why_unsup := unsupported(vae)):
         _note_vae(False, "pytorch", reason=why_unsup)
         return None
@@ -637,9 +641,6 @@ def decode(vae, samples_in):
             return None
     elif samples_in.ndim != 4:
         _note_vae(False, "pytorch", reason="unsupported latent rank")
-        return None
-    arch = arch_mod.detect()
-    if arch is None:
         return None
     record = record_for(arch.id, vae)
     if record is None:
@@ -679,6 +680,9 @@ def decode(vae, samples_in):
 def encode(vae, pixel_samples):
     from .. import arch as arch_mod
 
+    arch = arch_mod.detect()
+    if arch is None:
+        return None
     if (why_unsup := unsupported(vae) or encoder_unsupported(vae)):
         _note_vae(True, "pytorch", reason=why_unsup)
         return None
@@ -695,7 +699,7 @@ def encode(vae, pixel_samples):
             elif not wan_vae.accepts_4d(vae.first_stage_model):
                 _note_vae(True, "pytorch", reason="unsupported pixel rank")
                 return None
-            pixels = pixel_samples.movedim(-1, 1)
+            pixels = compat.vae_crop_pixels(vae, pixel_samples).movedim(-1, 1)
         elif pixel_samples.ndim == 5:
             if pixel_samples.shape[1] != 1:
                 _note_vae(True, "pytorch", reason="multi-frame video")
@@ -710,8 +714,7 @@ def encode(vae, pixel_samples):
             _note_vae(True, "pytorch", reason="unsupported pixel rank")
             return None
         pixels = compat.vae_crop_pixels(vae, pixel_samples).movedim(-1, 1)
-    arch = arch_mod.detect()
-    record = record_for(arch.id, vae) if arch is not None else None
+    record = record_for(arch.id, vae)
     if record is None or record.encoder is None:
         _note_vae(True, "pytorch", reason="no encoder engines")
         return None
@@ -996,7 +999,7 @@ def _get_triton_softmax():
                 x = tl.load(base + cols, mask=mask, other=-float("inf")).to(tl.float32) * scale_log2
                 m = tl.max(x, 0)
                 p = tl.where(mask, tl.math.exp2(x - m), 0.0)
-                tl.store(base + cols, p / tl.sum(p, 0), mask=mask)
+                tl.store(base + cols, (p / tl.sum(p, 0)).to(X.dtype.element_ty), mask=mask)
 
             # Normalizes each K-block's probabilities to sum to 1 so FP16 V @ P^T stays bounded by max|V| (zero overflow).
             @triton.jit
@@ -1621,13 +1624,16 @@ def _encode_strips(model: VaeModel, vae, pixels, engines: bool):
         return _NO_ROOM
     a = fsm.encoder.mid.attn_1
     norm = strips.norm_params(a.norm, device)
-    convs = [(conv.weight.detach().to(device, dtype), conv.bias.detach().to(device, dtype)) for conv in (a.q, a.k, a.v)]
+    convs = [
+        (conv.weight.detach().to(device, dtype), conv.bias.detach().to(device, dtype) if conv.bias is not None else None)
+        for conv in (a.q, a.k, a.v)
+    ]
     samples = plan = None
     report = ""
     for i in range(b):
         if not _ensure_room(model, i, image_room, release=True):
             return _NO_ROOM
-        image = _encode_in(vae, pixels[i:i + 1], device, dtype, 1.0)
+        image = _encode_in(vae, pixels[i:i + 1], device, dtype, side.scale)
         plan = _plan_or_trim(model, encoder, plan, mh, mw, beside, engines)
         if plan is None:
             return _NO_ROOM

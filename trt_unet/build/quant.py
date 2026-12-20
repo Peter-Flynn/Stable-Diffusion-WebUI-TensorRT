@@ -425,13 +425,14 @@ def _compute_checkpoint_quant_info(dm, backup: dict, arch=None) -> tuple:
             labels[fmt] = lbl
         is_gguf = getattr(w, "gguf_cls", None) is not None
         w_params = getattr(w, "_params", None)
+        not_transposed = not getattr(w_params, "transposed", False)
         elig = (
-            (FP4, FP4, not _fp4_uses_fp8_fallback(w_name, arch=arch) and shape[1] % FP4_BLOCK_SIZE == 0, not is_gguf or shape[1] % 64 == 0),
-            (MXFP8, MXFP8, shape[1] % MXFP8_BLOCK_SIZE == 0, True),
+            (FP4, FP4, not _fp4_uses_fp8_fallback(w_name, arch=arch) and shape[1] % FP4_BLOCK_SIZE == 0, not_transposed and (not is_gguf or shape[1] % 64 == 0)),
+            (MXFP8, MXFP8, shape[1] % MXFP8_BLOCK_SIZE == 0, not_transposed),
             (
                 INT8, "convrot_int8",
                 shape[1] % CONVROT_GROUP == 0 and shape[1] <= CONVROT_MAX_K and (not int8_skips or not any(s in w_name for s in int8_skips)),
-                getattr(w_params, "convrot_groupsize", None) == CONVROT_GROUP and not getattr(w_params, "tiled", False),
+                not_transposed and getattr(w_params, "convrot_groupsize", None) == CONVROT_GROUP and not getattr(w_params, "tiled", False),
             ),
         )
         for p, native_fmt, ok, can_pass in elig:

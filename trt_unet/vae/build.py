@@ -290,11 +290,10 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                 )
 
         if POST in todo:
-            wan_dec_strips = is_wan and wan_has_strips(cfg, asked[POST]["x"], asked[PRE]["latent"], encoding=False) and asked[POST]["x"][2][3] >= asked[PRE]["latent"][2][3]
+            wan_dec_strips = is_wan and wan_has_strips(cfg, asked[POST]["x"], asked[PRE]["latent"], encoding=False, full_width=True)
             log_capped(False, cfg, asked[POST]["x"][2], bool(strip_wanted) or wan_dec_strips)
         if ENCODE_PRE in todo:
-            enc_s = vae_scale(enc_wanted["config"])
-            wan_enc_strips = is_wan and wan_has_strips(enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"], enc_wanted["shapes"][ENCODE_POST]["x"], encoding=True) and enc_wanted["shapes"][ENCODE_PRE]["image"][2][3] >= enc_wanted["shapes"][ENCODE_POST]["x"][2][3] * enc_s
+            wan_enc_strips = is_wan and wan_has_strips(enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"], enc_wanted["shapes"][ENCODE_POST]["x"], encoding=True, full_width=True)
             log_capped(True, enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"][2], bool(enc_wanted["strips"]) or wan_enc_strips)
         if old is not None and sorted(todo) != sorted(everything):
             logger.info(f"{len(everything) - len(todo)} of the {len(everything)} VAE engines already cover these sizes; building the rest.")
@@ -447,7 +446,8 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                     if PRE not in graphs:
                         graphs.update(export_onnx(vae, work, dtype, device, seen_warnings, fp32_gn=small_fp32_gn(shapes[PRE]["latent"]), scale_exponent=whole_exp, only={PRE}, cfg=cfg))
                         gc.collect()
-                        torch.cuda.empty_cache()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                     total += 1
                     shapes, dec_error = build_parts([PRE], shapes, "", lambda _: shapes, "decoder")
             if dec_error:
@@ -491,7 +491,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
             built_kinds, strips_error = build_kinds({name: strip_wanted[name] for name in kinds_todo}, "", "decoding")
             strip_meta.update(built_kinds)
             if strips_error:
-                strip_meta = {}  # decoding in strips needs every kind
+                strip_meta = {}
         dt_name = dtype_name(dtype)
         dec_digest = digest(vae, ignore_circular=True)
         identity = [ENGINE_VERSION, dec_digest, dt_name, shapes, sorted((k, v["shapes"]) for k, v in strip_meta.items())]

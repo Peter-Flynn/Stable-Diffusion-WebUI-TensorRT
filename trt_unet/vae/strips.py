@@ -860,8 +860,6 @@ class Decode:
                     t = inputs.pop(0)
                     _record_stream(side, t)
                     held[key].t.copy_(t[0].permute(1, 0, 2))
-                if self.encoding and self.scale != 1.0:
-                    held[-1].t.mul_(self.scale)
 
             held, stats = self._run(plan, h, w, fill)
             last_t = held[len(plan.stages) - 1].t
@@ -923,12 +921,12 @@ class Decode:
                     if stats_last[key] == n:
                         stats.pop(key, None)
         except BaseException:
-            if self.copy_stream is not None:
+            if plan.host and self.copy_stream is not None:
                 with contextlib.suppress(Exception):
                     self.copy_stream.synchronize()
             raise
         finally:
-            if self.copy_stream is not None:
+            if plan.host and self.copy_stream is not None:
                 torch.cuda.current_stream(self.device).wait_stream(self.copy_stream)
         return held, stats.get(len(found) - 1)
 

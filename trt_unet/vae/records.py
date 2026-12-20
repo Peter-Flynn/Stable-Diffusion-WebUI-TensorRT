@@ -1,5 +1,5 @@
 # VAE decoder/encoder compatibility, shape sizing, precision selection, and on-disk records (vae/build.py, vae/run.py).
-# Runs in 3 parts (pre -> PyTorch mid-block attention -> post) or horizontal strips (strips.py); scaled FP16 multiplies
+# Runs in 3 parts (pre -> mid-block attention -> post) or horizontal strips (strips.py); scaled FP16 multiplies
 # activations & non-post-GN conv biases by 2^-EXPONENT with FP32 GroupNorm reductions so SDXL fits FP16 range.
 import contextlib
 import glob
@@ -414,10 +414,14 @@ def _reach(main_span, scale: int, strip_span, has_strips: bool, strip_cap_w: int
     return text
 
 
-def wan_has_strips(cfg: dict, main_span, strip_span, *, encoding: bool = False) -> bool:
+def wan_has_strips(cfg: dict, main_span, strip_span, *, encoding: bool = False, full_width: bool = False) -> bool:
     _, _, _, _, ok = wan_vae.strip_bounds(cfg, main_span, int(strip_span[2][2]), encoding=encoding)
     s = vae_scale(cfg) if encoding else 1
-    return ok and max(int(main_span[0][3]), int(strip_span[0][3]) * s) <= min(int(strip_span[2][3]) * s, int(main_span[2][3]))
+    if not ok:
+        return False
+    if full_width and int(main_span[2][3]) < int(strip_span[2][3]) * s:
+        return False
+    return max(int(main_span[0][3]), int(strip_span[0][3]) * s) <= min(int(strip_span[2][3]) * s, int(main_span[2][3]))
 
 
 def folder(arch_id: str) -> str:

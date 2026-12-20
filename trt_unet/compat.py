@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import math
 import sys
+import threading
 
 import torch
 
@@ -211,18 +212,22 @@ def _build_meta(cls, cfg: dict, device, dtype, *, shared: bool = False):
     return _construct_model(lambda: cls(**cfg), device, dtype, shared=shared)
 
 
+_aimdo_lock = threading.RLock()
+
+
 @contextlib.contextmanager
 def _without_aimdo():
     # Modern reForge's comfy.ops skips Parameter creation (weight=None) when aimdo_enabled is True.
-    cmm = sys.modules.get("comfy.memory_management")
-    if cmm is None or not getattr(cmm, "aimdo_enabled", False):
-        yield
-        return
-    cmm.aimdo_enabled = False
-    try:
-        yield
-    finally:
-        cmm.aimdo_enabled = True
+    with _aimdo_lock:
+        cmm = sys.modules.get("comfy.memory_management")
+        if cmm is None or not getattr(cmm, "aimdo_enabled", False):
+            yield
+            return
+        cmm.aimdo_enabled = False
+        try:
+            yield
+        finally:
+            cmm.aimdo_enabled = True
 
 
 def fresh_unet(config: dict, device, dtype=torch.float16, *, shared: bool = False):

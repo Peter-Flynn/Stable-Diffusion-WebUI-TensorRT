@@ -262,7 +262,6 @@ def _situ_fp32(hidden: torch.Tensor, gate: torch.Tensor, out_dtype: torch.dtype)
 
 
 def _attn_bhsd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attn_fn=None, *, mask=None) -> torch.Tensor:
-    # q, k, v: (B, H, L, D) -> returns (B, L, H * D).
     b, h, _, d = q.shape
     if attn_fn is not None:
         if _OPSET23_DIT and mask is None and v.dtype == torch.bfloat16 and torch.onnx.is_in_onnx_export():
@@ -271,8 +270,9 @@ def _attn_bhsd(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attn_fn=None, 
             # TensorRT 11's FP16 FlashAttention (_gemm_mha_v2) overflows its unnormalized FP16 P@V accumulator on long
             # DiT sequences (L>=4096) when |v| is large, and algebraically hoists static V scales past MHA.
             # Per-head dynamic amax scaling keeps |v_s| <= 2.0 inside _gemm_mha_v2 (0 NaN/Inf, fast MHA, ~64 MB ws).
-            v_scale = (v.float().abs().amax(dim=(-2, -1), keepdim=True) * 0.5).clamp_min(1.0)
-            v_scaled = (v.float() / v_scale).to(v.dtype)
+            vf = v.float()
+            v_scale = (vf.abs().amax(dim=(-2, -1), keepdim=True) * 0.5).clamp_min(1.0)
+            v_scaled = (vf / v_scale).to(v.dtype)
             out = attn_fn(q, k, v_scaled, h, mask=mask, skip_reshape=True, skip_output_reshape=True)
             return _to_dtype(out.float() * v_scale, v.dtype).transpose(1, 2).reshape(b, -1, h * d)
         return attn_fn(q, k, v, h, mask=mask, skip_reshape=True)
@@ -389,7 +389,8 @@ def anima_traceable_forward(
     t_emb, adaln_lora = module.t_embedder[1](t_sin)
     t_emb = _rms_norm(t_emb, module.t_embedding_norm, 1e-6, out_dtype=compute_dtype)
     t_silu = F.silu(t_emb)
-    all_qk_norm = all(_norm_weight(blk.self_attn.q_norm) is not None and _norm_weight(blk.self_attn.k_norm) is not None for blk in module.blocks)
+    use_op23 = _OPSET23_DIT and compute_dtype == torch.bfloat16 and torch.onnx.is_in_onnx_export()
+    all_qk_norm = use_op23 and all(_norm_weight(blk.self_attn.q_norm) is not None and _norm_weight(blk.self_attn.k_norm) is not None for blk in module.blocks)
     rope_seq = _rope_op23_pair(rope, b, compute_dtype, active=all_qk_norm)
 
     x_res, cd_out = _run_split_blocks(
@@ -456,7 +457,8 @@ def moss_traceable_forward(
     head_shift, head_scale = module.video_head_modulation(vec).reshape(b, 2, 1, -1).unbind(1)
 
     head_dim = rope_img.shape[-2] * 2
-    txt_qk_norm = all(_norm_weight(tb.q_norm) is not None and _norm_weight(tb.k_norm) is not None for tb in module.text_embedder.blocks)
+    use_op23 = _OPSET23_DIT and compute_dtype == torch.bfloat16 and torch.onnx.is_in_onnx_export()
+    txt_qk_norm = use_op23 and all(_norm_weight(tb.q_norm) is not None and _norm_weight(tb.k_norm) is not None for tb in module.text_embedder.blocks)
     rope_txt_pair = _rope_op23_pair(rope_txt, b, compute_dtype, active=txt_qk_norm)
     txt_res = module.text_embedder.proj(context).to(res_dtype)
     for tb in module.text_embedder.blocks:
@@ -468,7 +470,7 @@ def moss_traceable_forward(
 
     vid = module.video_embedder(x.reshape(b, c, -1).transpose(1, 2))
     x_res = torch.cat([vid.to(res_dtype), txt_res], dim=1)
-    lay_qk_norm = all(_norm_weight(blk.q_norm) is not None and _norm_weight(blk.k_norm) is not None for blk in module.layers)
+    lay_qk_norm = use_op23 and all(_norm_weight(blk.q_norm) is not None and _norm_weight(blk.k_norm) is not None for blk in module.layers)
     rope_all = _rope_op23_pair(torch.cat([rope_img.reshape(1, -1, 1, rope_img.shape[-2], 2), rope_txt], dim=1), b, compute_dtype, active=lay_qk_norm)
 
     def _moss_step(i, block, h_in):
@@ -496,7 +498,6 @@ def _qkv_norm_rope(
     *,
     default_eps: float = _FP32_EPS,
 ):
-    # qkv: (B, L, 3 * H * D) -> q, k, v: (B, H, L, D)
     q, k, v = qkv.reshape(b, -1, 3, n_heads, head_dim).unbind(2)
     q, k = _qk_norm_rope(q, k, q_norm, k_norm, rope_cs, compute_dtype, default_eps=default_eps)
     return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
@@ -1463,7 +1464,7 @@ def qwen21_edit_inputs(module, h: int, w: int, text_len: int, refs, image_slots,
         gather, mask = _cached(cache, ("qwen21_t2i_prefix", text_len, str(dtype), str(device)), _t2i_prefix)
         return {"rope_img": rope_img, "rope_txt": rope_txt, "ref_tokens": ref_zero, "prefix_gather": gather, "prefix_mask": mask}
 
-    slots = (list(image_slots or []) + [text_len] * len(refs))[: len(refs)]
+    slots = sorted(max(0, min(int(s), text_len)) for s in (list(image_slots or []) + [text_len] * len(refs))[: len(refs)])
     bounds = [0] + slots + [text_len]
     ref_offsets, cur_ref = [], 0
     for r in refs:
@@ -1697,7 +1698,6 @@ def pid_align_lq(lq_proj, lq_latent: torch.Tensor, hs: int, ws: int) -> torch.Te
 
 
 def _pid_pe_to_cs(pe: torch.Tensor) -> torch.Tensor:
-    # pe: (L, D//2, 2, 2) -> (1, L, 1, D//2, 2) FP32 (cos, sin)
     return _pe_cs(pe).float().reshape(1, pe.shape[0], 1, pe.shape[1], 2).contiguous()
 
 

@@ -47,7 +47,7 @@ class Readback:
         if spare:
             host, event = spare.pop()
         else:
-            with on_device(dev):
+            with on_device(dev), torch.inference_mode(False):
                 host, event = torch.empty(shape, dtype=torch.float32, pin_memory=True), torch.cuda.Event()
         for row, value in zip(host, values):
             row.copy_(value.reshape(-1), non_blocking=True)
@@ -97,6 +97,13 @@ def device_index(dev=None) -> int:
         return dev.index
     if isinstance(dev, int) and not isinstance(dev, bool):
         return dev
+    if dev is None or (isinstance(dev, torch.device) and dev.type == "cuda"):
+        try:
+            d = device()
+            if isinstance(d, torch.device) and d.type == "cuda" and d.index is not None:
+                return d.index
+        except Exception:
+            pass
     try:
         return torch.cuda.current_device()
     except Exception:
@@ -219,17 +226,23 @@ _json_lock = threading.Lock()
 _JSON_CACHE_MAX = 256
 
 
+def file_stat(path: str):
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def read_json(path: str):
     # Engine metadata is read on every sampling pass and decode, so parsed once per version of the file. Every write
     # is a new file renamed into place, so (inode, mtime, size) identifies a version. The returned dict is shared:
     # never mutate it.
     with _json_lock:
-        try:
-            stat = os.stat(path)
-        except OSError:
+        version = file_stat(path)
+        if version is None:
             _json.pop(path, None)
-            raise
-        version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            raise FileNotFoundError(path)
         cached = _json.get(path)
         if cached is not None and cached[0] == version:
             _json.pop(path, None)
@@ -397,21 +410,21 @@ def free(device, trim: bool = True, at_least: int = None) -> int:
     return _free_now(device, trim_cache=trim, at_least=want) - res
 
 
-_evicting = 0
+_evicting_tl = threading.local()
 
 
 @contextlib.contextmanager
 def evictable():
-    global _evicting
-    _evicting += 1
+    depth = getattr(_evicting_tl, "depth", 0)
+    _evicting_tl.depth = depth + 1
     try:
         yield
     finally:
-        _evicting -= 1
+        _evicting_tl.depth = depth
 
 
 def is_evicting() -> bool:
-    return _evicting > 0
+    return getattr(_evicting_tl, "depth", 0) > 0
 
 
 def obtainable(device, keep=(), engines: bool = True, trim: bool = True, at_least: int = None) -> int:

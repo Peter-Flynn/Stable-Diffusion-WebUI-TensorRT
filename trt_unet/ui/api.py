@@ -65,7 +65,12 @@ def _pending_active() -> bool:
         pass
     with _BUILD_STATE_LOCK:
         if _pending_until == until:
-            _pending_until = (time.monotonic() + _PENDING_TTL) if queue_busy else 0.0
+            if queue_busy:
+                _pending_until = time.monotonic() + _PENDING_TTL
+            else:
+                _pending_until = 0.0
+                if not BUILDING.is_set() and _build_state.get("cancelling"):
+                    _build_state.update(cancelling=False, stage="cancelled")
         return _pending_until > time.monotonic()
 
 
@@ -117,12 +122,12 @@ def _finish_build_state(export_mod=None, **updates):
 
 
 def build_state_snapshot() -> dict:
-    pending = _pending_active() and not BUILDING.is_set()
+    _pending_active()
     with _BUILD_STATE_LOCK:
         snap = dict(_build_state)
-        is_pending = pending and not BUILDING.is_set()
+        is_pending = _pending_until > time.monotonic() and not BUILDING.is_set()
         snap["pending"] = is_pending
-        if is_pending and not snap["building"]:
+        if is_pending and not snap["building"] and not snap.get("cancelling"):
             snap["stage"] = "starting"
         return snap
 
@@ -349,7 +354,7 @@ def fourbit_ckpt_advice(*, markdown: bool = False) -> str:
     q = (lambda s: f"`{s}`") if markdown else (lambda s: s)
     end = f"on PyTorch with {q('SD Unet: None')})." if markdown else "and set SD Unet to None)."
     return (
-        f"a native {q('NVFP4')} checkpoint on RTX 50-series for lossless TensorRT pass-through, "
+        f"(a native {q('NVFP4')} checkpoint on RTX 50-series for lossless TensorRT pass-through, "
         f"or a GGUF quant such as {q('Q4_K_M')} / {q('Q6_K')} {end}"
     )
 
@@ -403,7 +408,7 @@ def quant_warning_state(*, sm: tuple = None, total_vram: int = None) -> dict:
                     tip = (
                         f"{arch.name} doesn't fit in VRAM at 16-bit or 8-bit, so TensorRT is quantizing it on the fly to "
                         f"{label}, which noticeably degrades image quality. For better quality, download a dedicated "
-                        f"quantized checkpoint ({fourbit_ckpt_advice()}"
+                        f"quantized checkpoint {fourbit_ckpt_advice()}"
                     )
                 result = {"visible": True, "title": f"Low-Quality 4-Bit {tag} ({label})", "tooltip": tip, "reason": reason}
         if cache_key is not None:
@@ -728,11 +733,16 @@ def run_ui_build(draft, draft_arch, optimization_level, *, force_rebuild: bool, 
 def start_api_build(data: dict) -> tuple:
     from ..build import export
 
-    opt_level = data.get("optimization_level", 3)
-    try:
-        opt_level = max(0, min(5, int(opt_level)))
-    except (TypeError, ValueError):
+    raw_opt = data.get("optimization_level")
+    if raw_opt is None:
+        opt_level = 3
+    elif isinstance(raw_opt, bool):
         return {"ok": False, "error": "optimization_level must be an integer between 0 and 5."}, 400
+    else:
+        try:
+            opt_level = max(0, min(5, int(raw_opt)))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "optimization_level must be an integer between 0 and 5."}, 400
 
     prec_override = None
     if data.get("precision") is not None:
@@ -779,17 +789,13 @@ def start_api_build(data: dict) -> tuple:
 
 
 def cancel_build():
-    global _pending_until
     from ..build import export
 
     with _BUILD_STATE_LOCK:
-        if not (BUILDING.is_set() or _pending_until > 0.0):
+        if not (BUILDING.is_set() or _pending_until > time.monotonic()):
             return
         export.CANCEL.set()
-        if BUILDING.is_set():
-            _build_state.update(cancelling=True, stage="cancelling")
-        else:
-            _pending_until = 0.0
+        _build_state.update(cancelling=True, stage="cancelling")
     common.logger.info("Cancelling the build.")
 
 

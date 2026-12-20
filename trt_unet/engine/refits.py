@@ -437,7 +437,7 @@ def _libc():
 
 
 def hint_hugepage(t):
-    if sys.platform != "linux" or not t.is_cpu:
+    if not sys.platform.startswith("linux") or not t.is_cpu:
         return
     with contextlib.suppress(Exception):
         libc = _libc()

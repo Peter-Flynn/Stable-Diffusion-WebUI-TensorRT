@@ -221,6 +221,7 @@ class TrtModel(common.ManagedModel):
         self._sync_seq = 0
         self._plan_bytes = {}
         self._call_bytes_cache = {}
+        self._rho_cache = {}
         self.took = {}  # took_key() tuple -> VRAM TensorRT actually needed, recorded when it didn't fit
         self.keep = True  # whether unloading serializes the engine to RAM first (refits.py)
 
@@ -522,6 +523,7 @@ class TrtModel(common.ManagedModel):
                 self.engine.unload()
                 self.applied, self._applied_fast, self.shallow_failed, self.want_shallow, self.weights = {}, {}, False, False, None
                 self._call_bytes_cache.clear()
+                self._rho_cache.clear()
                 left = gpu.ledger(self.owner)
                 if left:
                     logger.debug(f"TensorRT still holds {common.gib(left)} of the {self.name}'s VRAM after unloading it.")

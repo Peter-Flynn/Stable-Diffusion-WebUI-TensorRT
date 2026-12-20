@@ -17,6 +17,10 @@ def _parse_version(raw: str) -> tuple:
     return tuple(map(int, re.findall(r"\d+", raw or "")))
 
 
+def _meets_min(ver: tuple) -> bool:
+    return (ver[:2] + (0, 0))[:2] >= MIN_TRT
+
+
 def installed_tensorrt():
     found = []
     # Probe known distribution names first to avoid scanning every dist's METADATA on startup; fall back to full scan
@@ -26,7 +30,7 @@ def installed_tensorrt():
         if raw_ver is not None:
             pkg, is_full = (name[:-len("-bindings")], False) if name.endswith("-bindings") else (name, True)
             found.append((_parse_version(raw_ver), is_full, pkg, raw_ver))
-    if not found or max(found)[0][:2] < MIN_TRT:
+    if not found or not _meets_min(max(found)[0]):
         for dist in metadata.distributions():
             meta = dist.metadata
             name = ((meta.get("Name") if meta is not None else None) or "").lower().replace("_", "-")
@@ -87,9 +91,13 @@ def install():
     if package is None:
         target = _tensorrt_package()
         launch.run_pip(f"install {target}", target, live=True)
-    elif (parsed[:2] + (0, 0))[:2] < MIN_TRT:
+    elif not _meets_min(parsed):
         target = _tensorrt_package(fallback=package)
         print(f"[TensorRT] Updating {package} {version} to {target}: this extension needs TensorRT {MIN_TRT[0]} or later.")
+        if package != target:
+            stale = [p for p in (package, f"{package}-bindings", f"{package}-libs") if _installed_version(p) is not None]
+            if stale:
+                launch.run_pip("uninstall -y " + " ".join(stale), f"old {package}", live=True)
         launch.run_pip(f"install -U {target}", target, live=True)
     if not launch.is_installed("onnx"):
         _install_onnx()

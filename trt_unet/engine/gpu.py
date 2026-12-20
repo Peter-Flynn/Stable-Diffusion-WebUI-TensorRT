@@ -14,7 +14,7 @@ from ..common import gib, logger
 _lock = threading.RLock()
 _pool_sync_lock = threading.Lock()  # lock order is strictly _pool_sync_lock -> _lock (never inverted)
 _live = {}  # address given to TensorRT -> (base, bytes, owner, device, raw)
-_ledger = {}  # owner -> bytes TensorRT currently holds through PyTorch's allocator
+_ledger = {}  # owner -> bytes TensorRT currently holds through TorchAllocator
 _loading = set()
 _held = {}  # owner -> VRAM held across loads (counts any allocator)
 _owners = []

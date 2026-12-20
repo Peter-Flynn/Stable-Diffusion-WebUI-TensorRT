@@ -60,49 +60,52 @@ def _padding_map(fsm, encoding: bool = False, *, ignore_circular: bool = False) 
 def _check_side(fsm, sub, dim_mult: list, base_dim, encoding: bool) -> str:
     role = "encoder" if encoding else "decoder"
     err = f"an unusual {role}"
-    is_w22 = _is_wan22(fsm)
-    if _is_3d(fsm):
-        conv_attr, seq_attr = ("conv1", "downsamples") if encoding else ("conv2", "upsamples")
-        if not (getattr(fsm, conv_attr, None) is not None and all(getattr(sub, a, None) is not None for a in ("conv1", "middle", seq_attr, "head"))):
-            return err
-        if len(sub.middle) != 3 or len(sub.head) != 3 or getattr(sub.conv1.weight, "ndim", 0) != 5:
-            return err
-        if is_w22:
-            ps = getattr(fsm, "patch_size", 1)
-            if not common.is_int(ps, 1):
-                return "an unusual Wan22 VAE" if not encoding else err
-            if len(getattr(sub, seq_attr)) != len(dim_mult):
+    try:
+        is_w22 = _is_wan22(fsm)
+        if _is_3d(fsm):
+            conv_attr, seq_attr = ("conv1", "downsamples") if encoding else ("conv2", "upsamples")
+            if not (getattr(fsm, conv_attr, None) is not None and all(getattr(sub, a, None) is not None for a in ("conv1", "middle", seq_attr, "head"))):
                 return err
-            raw_ch = int(sub.conv1.in_channels if encoding else sub.head[-1].out_channels)
-            if raw_ch % (ps * ps) != 0 or (raw_ch // (ps * ps)) not in (3, 4):
+            if len(sub.middle) != 3 or len(sub.head) != 3 or getattr(sub.conv1.weight, "ndim", 0) != 5:
                 return err
-            t_attr = "temporal_downsample" if encoding else "temporal_upsample"
-            t_flags = list(getattr(sub, t_attr, getattr(fsm, t_attr, ())) or ())
-            if encoding:
-                dims = [int(base_dim) * int(u) for u in [1] + dim_mult]
-                for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
-                    ft = 2 if (i < len(t_flags) and bool(t_flags[i])) else 1
-                    fs = 2 if i != len(dim_mult) - 1 else 1
-                    if (in_d * ft * fs * fs) % out_d != 0:
-                        return err
-            else:
-                dims = [int(base_dim) * int(u) for u in [dim_mult[-1]] + dim_mult[::-1]]
-                for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
-                    if i != len(dim_mult) - 1:
+            if is_w22:
+                ps = getattr(fsm, "patch_size", 1)
+                if not common.is_int(ps, 1):
+                    return "an unusual Wan22 VAE" if not encoding else err
+                if len(getattr(sub, seq_attr)) != len(dim_mult):
+                    return err
+                raw_ch = int(sub.conv1.in_channels if encoding else sub.head[-1].out_channels)
+                if raw_ch % (ps * ps) != 0 or (raw_ch // (ps * ps)) not in (3, 4):
+                    return err
+                t_attr = "temporal_downsample" if encoding else "temporal_upsample"
+                t_flags = list(getattr(sub, t_attr, getattr(fsm, t_attr, ())) or ())
+                if encoding:
+                    dims = [int(base_dim) * int(u) for u in [1] + dim_mult]
+                    for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
                         ft = 2 if (i < len(t_flags) and bool(t_flags[i])) else 1
-                        if (out_d * ft * 4) % in_d != 0:
+                        fs = 2 if i != len(dim_mult) - 1 else 1
+                        if (in_d * ft * fs * fs) % out_d != 0:
                             return err
-        elif encoding and int(sub.conv1.in_channels) not in (3, 4):
+                else:
+                    dims = [int(base_dim) * int(u) for u in [dim_mult[-1]] + dim_mult[::-1]]
+                    for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
+                        if i != len(dim_mult) - 1:
+                            ft = 2 if (i < len(t_flags) and bool(t_flags[i])) else 1
+                            if (out_d * ft * 4) % in_d != 0:
+                                return err
+            elif encoding and int(sub.conv1.in_channels) not in (3, 4):
+                return err
+            return ""
+        conv_2d, blocks_2d = ("quant_conv", "down_blocks") if encoding else ("post_quant_conv", "up_blocks")
+        if not (getattr(fsm, conv_2d, None) is not None and all(getattr(sub, a, None) is not None for a in ("conv_in", "mid_block", blocks_2d, "norm_out", "conv_out"))):
+            return err
+        if len(getattr(sub.mid_block, "attentions", ())) != 1 or len(getattr(sub.mid_block, "resnets", ())) != 2:
+            return err
+        if encoding and int(sub.conv_in.in_channels) not in (3, 4):
             return err
         return ""
-    conv_2d, blocks_2d = ("quant_conv", "down_blocks") if encoding else ("post_quant_conv", "up_blocks")
-    if not (getattr(fsm, conv_2d, None) is not None and all(getattr(sub, a, None) is not None for a in ("conv_in", "mid_block", blocks_2d, "norm_out", "conv_out"))):
+    except (AttributeError, IndexError, TypeError):
         return err
-    if len(getattr(sub.mid_block, "attentions", ())) != 1 or len(getattr(sub.mid_block, "resnets", ())) != 2:
-        return err
-    if encoding and int(sub.conv_in.in_channels) not in (3, 4):
-        return err
-    return ""
 
 
 def _base_dim(fsm, sub):

@@ -67,8 +67,9 @@ def tidy(model, weights, *, fuse_linears: bool = False, quantize_precision: str 
     # Clear TorchScript's per-node value_info before folding so infer_shapes unifies dynamic dim_param names (e.g. "batch").
     del graph.value_info[:]
     _unsqueezed_weights(graph, set(weights))
+    const_cache = {}
     for _ in range(4):  # each pass makes more shapes constant, which lets the next fold more
-        if not _fold(model, graph):
+        if not _fold(model, graph, const_cache):
             break
     if fuse_linears and isinstance(weights, dict):
         fuse_horizontal_linears(model, weights, quantize_precision=quantize_precision, arch=arch)
@@ -89,15 +90,23 @@ def _rename_uses(graph, renames):
                 node.input[i] = renames[name]
 
 
-def _constants(graph, max_elems: int = None) -> dict:
-    return {
-        n.output[0]: numpy_helper.to_array(n.attribute[0].t)
-        for n in graph.node
-        if n.op_type == "Constant"
-        and n.attribute
-        and n.attribute[0].name == "value"
-        and (max_elems is None or math.prod(n.attribute[0].t.dims) <= max_elems)
-    }
+def _constants(graph, max_elems: int = None, cache: dict = None) -> dict:
+    out = {}
+    for n in graph.node:
+        if n.op_type != "Constant" or not n.attribute or n.attribute[0].name != "value":
+            continue
+        t = n.attribute[0].t
+        if max_elems is not None and math.prod(t.dims) > max_elems:
+            continue
+        name = n.output[0]
+        if cache is not None and name in cache:
+            out[name] = cache[name]
+        else:
+            arr = numpy_helper.to_array(t)
+            out[name] = arr
+            if cache is not None:
+                cache[name] = arr
+    return out
 
 
 def _unsqueezed_weights(graph, weights):
@@ -105,15 +114,16 @@ def _unsqueezed_weights(graph, weights):
     # shape instead. Same values in the same order, and TensorRT only checks a refitted weight's element count, so
     # the checkpoint's tensor still refits it as is.
     inputs = {i.name: i for i in graph.input}
+    graph_outputs = {o.name for o in graph.output}
     consts = _constants(graph, max_elems=16)
     while True:
         users = collections.Counter(name for n in graph.node for name in n.input)
         gone, renames = set(), {}
         for idx, node in enumerate(graph.node):
             name = node.input[0] if node.input else None
-            if name not in weights or users[name] != 1:
+            if name not in weights or name not in inputs or users[name] != 1:
                 continue
-            if node.op_type != "Unsqueeze" or len(node.input) != 2 or node.input[1] not in consts:
+            if node.op_type != "Unsqueeze" or len(node.input) != 2 or node.input[1] not in consts or node.output[0] in graph_outputs:
                 continue
             dims = inputs[name].type.tensor_type.shape.dim
             shape = [d.dim_value for d in dims]
@@ -303,18 +313,26 @@ def _eval_fast(node, values):
     return None
 
 
-def _evaluate(node, values):
+def _evaluate(node, values, opset: int = 17):
     fast = _eval_fast(node, values)
     if fast is not None:
         return fast
     from onnx.reference import ReferenceEvaluator
 
-    return list(ReferenceEvaluator(node, opsets={"": 17}).run(None, {name: values[name] for name in node.input if name}))
+    return list(ReferenceEvaluator(node, opsets={"": opset}).run(None, {name: values[name] for name in node.input if name}))
 
 
-def _fold(model, graph) -> bool:
+def _default_opset(model) -> int:
+    for imp in model.opset_import:
+        if imp.domain in ("", "ai.onnx"):
+            return int(imp.version)
+    return 17
+
+
+def _fold(model, graph, const_cache: dict = None) -> bool:
     dims, dtypes = _dims_and_dtypes(model)
-    values = _constants(graph)
+    values = _constants(graph, cache=const_cache)
+    opset = _default_opset(model)
     graph_outputs = {o.name for o in graph.output}
     # shape_of: Shape output -> its input. scalar_size_of / size_of: a dynamic dim as a scalar / 1-element list ->
     # (tensor, axis). parts_of: Concat output -> its parts, ints or (tensor, axis).
@@ -391,18 +409,23 @@ def _fold(model, graph) -> bool:
                 name = node.input[1] + "_folded"
                 if name not in values:
                     values[name] = target
+                    if const_cache is not None:
+                        const_cache[name] = target
                     new_nodes.append(helper.make_node("Constant", [], [name], value=numpy_helper.from_array(target, name)))
                 node.input[1] = name
                 changed = True
             continue
         if node.op_type in _FOLDABLE and all(not i or i in values for i in node.input):
             try:
-                results = _evaluate(node, values)
+                results = _evaluate(node, values, opset=opset)
             except Exception:
                 continue
             if all(np.asarray(r).size <= MAX_FOLDED for r in results):
                 for name, r in zip(node.output, results):
-                    values[name] = np.asarray(r)
+                    arr = np.asarray(r)
+                    values[name] = arr
+                    if const_cache is not None:
+                        const_cache[name] = arr
                     folded.add(name)
                 changed = True
 

@@ -82,14 +82,6 @@ _READ_LOCK = threading.Lock()
 _read_cache = {}  # meta_path -> (stat_sig, Record)
 
 
-def _file_stat(path: str):
-    try:
-        st = os.stat(path)
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
-
-
 def _read_settings() -> dict:
     try:
         data = common.read_json(_settings_path())
@@ -390,7 +382,7 @@ def _read(meta_path: str):
     if not os.path.isfile(plan):
         _drop_cached(meta_path)
         return None
-    sig = _file_stat(meta_path)
+    sig = common.file_stat(meta_path)
     if sig is not None:
         with _READ_LOCK:
             cached = _read_cache.get(meta_path)
@@ -443,7 +435,7 @@ def _read(meta_path: str):
                     raise ValueError("missing shallow engine plan")
                 if not common.is_int(record.speed_hacks["weight_bytes"], 0):
                     raise ValueError("invalid shallow weight_bytes")
-        if sig is not None and _file_stat(meta_path) == sig:
+        if sig is not None and common.file_stat(meta_path) == sig:
             with _READ_LOCK:
                 _read_cache.pop(meta_path, None)
                 while len(_read_cache) >= 256:

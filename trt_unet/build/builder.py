@@ -142,10 +142,11 @@ class Progress(trt.IProgressMonitor):
                     depth = self.phases.get(parent_phase, {}).get("depth", self.max_depth) + 1
                     if phase_name in _TRT11_RANGES:
                         self._trt11 = True
-                bar = tqdm(total=num_steps, desc=phase_name, leave=False, position=depth, dynamic_ncols=True) if (not self.quiet and depth < self.max_depth) else None
-                self.phases[phase_name] = {"bar": bar, "depth": depth, "parent": parent_phase, "total": max(int(num_steps), 1), "n": 0}
+                total = max(int(num_steps), 1)
+                bar = tqdm(total=total, desc=phase_name, leave=False, position=depth, dynamic_ncols=True) if (not self.quiet and depth < self.max_depth) else None
+                self.phases[phase_name] = {"bar": bar, "depth": depth, "parent": parent_phase, "total": total, "n": 0}
                 self._report()
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, BrokenPipeError, OSError):
             self.cancel = True
 
     def step_complete(self, phase_name, step):
@@ -155,11 +156,11 @@ class Progress(trt.IProgressMonitor):
                 if phase is not None:
                     n = max(0, min(int(step), phase["total"]))
                     if phase["bar"] is not None:
-                        phase["bar"].update(n - phase["bar"].n)
+                        phase["bar"].update(max(0, n - phase["bar"].n))
                     phase["n"] = n
                     self._report()
                 return not self.cancel
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, BrokenPipeError, OSError):
             self.cancel = True
             return False
 
@@ -169,12 +170,12 @@ class Progress(trt.IProgressMonitor):
                 phase = self.phases.get(phase_name)
                 if phase is not None:
                     if phase["bar"] is not None:
-                        phase["bar"].update(phase["total"] - phase["bar"].n)
+                        phase["bar"].update(max(0, phase["total"] - phase["bar"].n))
                     phase["n"] = phase["total"]
                     if phase_name == self.top or (self._trt11 and phase_name in _TRT11_RANGES):
                         self._report()
                 self._close(phase_name)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, BrokenPipeError, OSError):
             self.cancel = True
 
     def close(self):
@@ -183,11 +184,27 @@ class Progress(trt.IProgressMonitor):
                 self._close(name)
 
 
+_PROTO = None
+
+
+def _isolate_protocol_stdout():
+    global _PROTO
+    if _PROTO is not None:
+        return
+    try:
+        proto_fd = os.dup(1)
+        os.dup2(2, 1)
+        _PROTO = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    except OSError:
+        _PROTO = None
+
+
 def _send(prefix, payload):
     line = prefix + json.dumps(payload) + "\n"
+    out = _PROTO if _PROTO is not None else sys.stdout
     with _SEND_LOCK:
-        sys.stdout.write(line)
-        sys.stdout.flush()
+        out.write(line)
+        out.flush()
 
 
 def _progress_sender(min_interval=0.5):
@@ -462,6 +479,7 @@ def _watch_parent_death():
 
 
 def worker_main(cache_path: str = None):
+    _isolate_protocol_stdout()
     _watch_parent_death()
     logger = Logger()
     builder = trt.Builder(logger)
@@ -498,6 +516,7 @@ def worker_main(cache_path: str = None):
 
 
 def main(job_path):
+    _isolate_protocol_stdout()
     _exit_with_parent()
     logger = Logger()
     job = None

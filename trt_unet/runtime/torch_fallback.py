@@ -573,6 +573,8 @@ class TorchFallbackMixin:
             self._sched.release()
         if self.tracker is not None:
             self.tracker.check = None
+        self._shslg_tables = self._shslg_stash = self._dit_sigma_cache = None
+        self._shslg_consts.clear()
         self._feeds.clear()
         self._hold(self.patcher, *self._cnet_models)
         for m in trt_model.loaded_models(opened_only=True):

@@ -266,7 +266,7 @@ def _status(
                 lines.append(
                     f"**Warning (Low-Quality 4-Bit Quant):** Building `{label}` engines quantizes weights on the fly "
                     f"to 4-bit, which noticeably degrades image quality. For better quality, consider downloading a dedicated "
-                    f"quantized checkpoint ({api.fourbit_ckpt_advice(markdown=True)}"
+                    f"quantized checkpoint {api.fourbit_ckpt_advice(markdown=True)}"
                 )
     else:
         held, created = len(store.slots(records)), max(r.meta["created"] for r in records)

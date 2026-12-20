@@ -25,7 +25,7 @@ SHSLG_WEIGHT = 0.45
 SHSLG_BLUR_ALPHA = 0.75
 SHSLG_CUTOFF = 0.20
 HYBRID_REGIME_SPLIT = 0.62
-RHO_MIN, RHO_MAX = 0.50, 0.75
+RHO_MIN, RHO_MAX = 0.50, 1.0
 MIN_BCV_STEPS = 8
 # Above this bin count (e.g. PixelDiT pixel-space grids), scatter_add_ avoids allocating a dense projection matrix.
 _PROJ_MAX_BINS = 65536
@@ -336,9 +336,10 @@ def plan_bcv_schedule(
             if i >= head_end and i < n - 1 and (tail_from is None or i < tail_from) and 0.30 - 1e-9 <= (i / float(n)) <= 0.86 + 1e-9
         )
     elif strategy == "shslg":
+        shslg_start = max(0.15, w_frac)
         extra_cands = [
             i for i in range(n - 1)
-            if (tail_from is None or i < tail_from) and 0.15 - 1e-9 <= (i / float(n)) <= 0.88 + 1e-9
+            if (tail_from is None or i < tail_from) and shslg_start - 1e-9 <= (i / float(n)) <= 0.88 + 1e-9
         ]
     else:
         extra_cands = []
@@ -503,12 +504,13 @@ def _has_active_refiner(model) -> bool:
 
 
 class _RhoTimer:
-    # Samples up to 3 warm B=2 and 3 B=1 calls with async CUDA events; min() discards the 2nd-call graph-capture spike.
-    __slots__ = ("_pending", "_q_b2", "_q_b1", "t_b2", "t_b1")
+    # Samples up to 3 warm B=2 and 4 B=1 calls with async CUDA events; min() discards cold Myelin/graph-capture spikes.
+    __slots__ = ("_dev", "_pending", "_q_b2", "_q_b1", "n_b1", "t_b2", "t_b1")
 
-    def __init__(self):
+    def __init__(self, device):
+        self._dev = device
         self._pending = []
-        self._q_b2 = self._q_b1 = 0
+        self._q_b2 = self._q_b1 = self.n_b1 = 0
         self.t_b2 = self.t_b1 = None
 
     def _record(self, is_b2: bool, dt: float):
@@ -517,24 +519,26 @@ class _RhoTimer:
         if is_b2:
             self.t_b2 = dt if self.t_b2 is None else min(self.t_b2, dt)
         else:
+            self.n_b1 += 1
             self.t_b1 = dt if self.t_b1 is None else min(self.t_b1, dt)
 
     def call(self, is_b2: bool, skip: bool, fn):
-        if skip or (self._q_b2 >= 3 if is_b2 else self._q_b1 >= 3):
+        if skip or (self._q_b2 >= 3 if is_b2 else self._q_b1 >= 4):
             return fn()
         if is_b2:
             self._q_b2 += 1
         else:
             self._q_b1 += 1
+        stream = torch.cuda.current_stream(self._dev)
         s = torch.cuda.Event(enable_timing=True)
         e = torch.cuda.Event(enable_timing=True)
-        s.record()
+        s.record(stream)
         out = fn()
-        e.record()
+        e.record(stream)
         self._pending.append((is_b2, s, e))
         return out
 
-    def rho(self, *, sync_first: bool = False):
+    def rho(self, *, sync_first: bool = False, min_b1: int = 1):
         if self._pending:
             rest = []
             for is_b2, s, e in self._pending:
@@ -543,16 +547,16 @@ class _RhoTimer:
                 else:
                     rest.append((is_b2, s, e))
             self._pending = rest
-            if sync_first and (self.t_b2 is None or self.t_b1 is None) and self._pending:
+            if sync_first and (self.t_b2 is None or self.n_b1 < min_b1) and self._pending:
                 still = []
                 for is_b2, s, e in self._pending:
-                    if (is_b2 and self.t_b2 is None) or (not is_b2 and self.t_b1 is None):
+                    if (is_b2 and self.t_b2 is None) or (not is_b2 and self.n_b1 < min_b1):
                         e.synchronize()
                         self._record(is_b2, float(s.elapsed_time(e)))
                     else:
                         still.append((is_b2, s, e))
                 self._pending = still
-        if self.t_b2 is None or self.t_b1 is None or self.t_b2 <= 0.0:
+        if self.t_b2 is None or self.t_b1 is None or self.n_b1 < min_b1 or self.t_b2 <= 0.0:
             return None
         return max(RHO_MIN, min(RHO_MAX, self.t_b1 / self.t_b2))
 
@@ -574,8 +578,12 @@ class BcvController:
         self.corr_calls = 0
         self.sssi_calls = 0
 
+    @property
+    def is_bcv_active(self) -> bool:
+        return self.mode not in ("off", "passive_sssi")
+
     def abort_if_active(self, model):
-        if self.mode in ("anchor", "cond_only", "corrector", "corrector_b2") and not self._in_call and (self.expected_model is None or model is self.expected_model):
+        if self.is_bcv_active and not self._in_call and (self.expected_model is None or model is self.expected_model):
             self.aborted = True
             self.last_dc = self.last_du = None
 
@@ -711,7 +719,9 @@ class BcvController:
         is_anc = eff_kind in ("euler_ancestral", "euler_ancestral_RF")
         raw_seed = extra_args.get("seed")
         if raw_seed is None:
-            raw_seed = getattr(getattr(model, "p", None), "seed", None)
+            proc = getattr(model, "p", None)
+            seeds = getattr(proc, "seeds", None)
+            raw_seed = seeds[0] if isinstance(seeds, (list, tuple)) and seeds else getattr(proc, "seed", None)
         base_seed = int(raw_seed) if isinstance(raw_seed, (int, float)) else 0
         ns = _default_noise_sampler(x, original, seed=extra_args.get("seed")) if (noise_sampler is None and is_anc) else noise_sampler
         trange_fn = _resolve_trange(original)
@@ -771,6 +781,9 @@ class BcvController:
         self.reset()
         self.expected_model = pass_obj.patcher.model
         pass_obj.bcv_owns = use_bcv
+        rho_timer = None
+        rho_key = tuple(x.shape)
+        rho_min_samples = 3 if n >= 12 else 2
         try:
             if not use_bcv:
                 c_is_one = c_scale is not None and abs(c_scale - 1.0) <= 0.01
@@ -791,9 +804,14 @@ class BcvController:
                     )
                 return x
 
+            trt_m = getattr(pass_obj, "model", None)
+            rho_cache = getattr(trt_m, "_rho_cache", None)
+            cached_rho = rho_cache.get(rho_key) if isinstance(rho_cache, dict) else None
+            init_rho = RHO_MIN if cached_rho is None else cached_rho
+
             allow_tail_drop = sig_vals[-1] <= 1e-4
             plan = plan_bcv_schedule(
-                n, warmup, tail, quality, is_dit=is_dit, kind=eff_kind, allow_tail_drop=allow_tail_drop,
+                n, warmup, tail, quality, is_dit=is_dit, kind=eff_kind, allow_tail_drop=allow_tail_drop, rho=init_rho,
             )
             u_set = plan["u_anchors"]
             head_end = plan["head_end"]
@@ -809,11 +827,13 @@ class BcvController:
             sssi_g_max = plan["sssi_g_max"]
             use_sssi = sssi_str > 0.0
             has_refiner = _has_active_refiner(model)
+            if strategy == "shslg" and hasattr(pass_obj, "bcv_shslg_needed"):
+                pass_obj.bcv_shslg_needed = True
 
-            rho_timer = _RhoTimer() if (x.is_cuda and strategy in ("mid_b1", "hybrid_b2") and extra_cands) else None
+            rho_timer = _RhoTimer(x.device) if (x.is_cuda and strategy in ("mid_b1", "hybrid_b2") and extra_cands) else None
             first_cand = extra_cands[0] if extra_cands else n
-            rho_synced = False
-            last_rho = RHO_MIN
+            rho_synced = cached_rho is not None
+            last_rho = init_rho
             extra_used = 0
 
             dd_l, dd_v = [], []
@@ -864,7 +884,8 @@ class BcvController:
                 if saved_step is not None:
                     model.step = max(0, saved_step - 1)
                 try:
-                    den_m = model(x_mid, sigmas.new_tensor(s_mid) * s_in, **extra_args)
+                    s_t = sigmas.new_tensor(s_mid) * s_in
+                    den_m = model(x_mid, s_t, **extra_args) if b2 else _call_model(False, False, x_mid, s_t)
                 finally:
                     if saved_step is not None:
                         model.step = saved_step
@@ -881,6 +902,8 @@ class BcvController:
                     _clear_bridge(drop_history=True)
                     self.mode = "off"
                     pass_obj.bcv_owns = False
+                    if hasattr(pass_obj, "bcv_shslg_needed"):
+                        pass_obj.bcv_shslg_needed = False
                     if set_shslg is not None:
                         set_shslg(0.0)
                     den = model(x, sigmas[i] * s_in, **extra_args)
@@ -925,7 +948,9 @@ class BcvController:
                                 _push_dd(li, dd)
 
                             if rho_timer is not None and i >= first_cand:
-                                cur_rho = rho_timer.rho(sync_first=(not rho_synced))
+                                # Wait for >= rho_min_samples B=1 calls before first sync so cold Myelin/capture spikes don't slash K.
+                                can_sync = not rho_synced and rho_timer._q_b1 >= rho_min_samples
+                                cur_rho = rho_timer.rho(sync_first=can_sync, min_b1=rho_min_samples)
                                 if cur_rho is not None:
                                     rho_synced = True
                                     if abs(cur_rho - last_rho) > 1e-4:
@@ -938,7 +963,7 @@ class BcvController:
                             if (
                                 strategy in ("mid_b1", "hybrid_b2")
                                 and i in extra_steps
-                                and sn > 1e-5
+                                and sc > sn > 1e-5
                                 and not has_refiner
                                 and is_pass_live()
                                 and not self.aborted
@@ -985,7 +1010,7 @@ class BcvController:
                                                 )
                                                 step_done = True
                                     else:
-                                        s_down, s_up, scale_rf, sssi_flow = _euler_step_params(eff_kind, sc, sn, eta, is_flow)
+                                        s_down, _, _, sssi_flow = _euler_step_params(eff_kind, sc, sn, eta, is_flow)
                                         if s_down > 1e-5 and s_down < sc:
                                             s_mid = _sigma_mid(sc, s_down, is_flow=is_flow)
                                             if s_down < s_mid < sc:
@@ -999,18 +1024,13 @@ class BcvController:
                                                 dc_mid, du_mid, den_mid = _midpoint_call(x_mid, s_mid, b2=True)
                                                 if not self.aborted and den_mid is not None:
                                                     extra_used += 1
-                                                    if dc_mid is not None and du_mid is not None and is_pass_live():
+                                                    if s_mid > sn + 1e-6 and dc_mid is not None and du_mid is not None and is_pass_live():
                                                         _push_dd(lam_coord(s_mid, is_flow=is_flow), dc_mid - du_mid)
-                                                    r = s_down / sc
-                                                    yc = r * x + (1.0 - r) * den_mid
-                                                    if use_sssi and is_pass_live():
-                                                        yc = _apply_sssi(
-                                                            yc, x, dc_mid if dc_mid is not None else dc, sc, s_down,
-                                                            sssi_flow=sssi_flow, sssi_w=sssi_str, count_sssi=True,
-                                                        )
-                                                    if scale_rf != 1.0:
-                                                        yc = scale_rf * yc
-                                                    x = (yc + z_i * eff_s_noise * s_up) if (s_up > 0.0 and z_i is not None) else yc
+                                                    x = _integrate(
+                                                        x, den_mid, dc_mid if dc_mid is not None else dc, sc, sn, z_i,
+                                                        None, None, None,
+                                                        sssi_active=use_sssi and is_pass_live(), sssi_w=sssi_str, count_sssi=True,
+                                                    )
                                                     step_done = True
                     else:
                         can_bridge = not is_tail and i < last_anchor
@@ -1040,9 +1060,19 @@ class BcvController:
                 old_den, old_dc, s_prev = den, dc, sc
             return x
         finally:
+            if rho_timer is not None:
+                final_rho = rho_timer.rho(sync_first=False, min_b1=rho_min_samples)
+                trt_m = getattr(pass_obj, "model", None)
+                rc = getattr(trt_m, "_rho_cache", None)
+                if final_rho is not None and isinstance(rc, dict):
+                    if len(rc) >= 16:
+                        rc.pop(next(iter(rc)))
+                    rc[rho_key] = final_rho
             if set_shslg is not None:
                 set_shslg(0.0)
             pass_obj.bcv_owns = False
+            if hasattr(pass_obj, "bcv_shslg_needed"):
+                pass_obj.bcv_shslg_needed = False
             if self.expected_model is pass_obj.patcher.model:
                 pass_obj.note_bcv_stats(self.b2_calls, self.b1_calls, self.corr_calls, self.sssi_calls)
             self.reset()
