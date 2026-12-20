@@ -55,7 +55,7 @@ class Arch:
     def is_inpaint(self) -> bool:
         if self.is_dit:
             return self.out_channels > 0 and self.in_channels > self.out_channels
-        return (self.in_channels > self.out_channels) if self.out_channels > 0 else (self.in_channels > 4 and self.family != "Mugen")
+        return (self.in_channels > self.out_channels) if self.out_channels > 0 else (self.in_channels > 4)
 
     @property
     def name(self) -> str:
@@ -123,17 +123,21 @@ class Arch:
         if not common.plain_name(id_) or not isinstance(family, str) or not family:
             raise ValueError("invalid arch id or family")
         ints = {}
-        for k, lo in (("in_channels", 1), ("context_dim", 1), ("adm_channels", 0), ("multiple", 1)):
-            v = d[k]
+        for k, lo, default in (
+            ("in_channels", 1, None),
+            ("context_dim", 1, None),
+            ("adm_channels", 0, None),
+            ("multiple", 1, None),
+            ("downscale", 1, 8),
+            ("out_channels", 0, 0),
+        ):
+            v = d[k] if default is None else d.get(k, default)
             if not common.is_int(v, lo):
                 raise ValueError(f"invalid arch field {k}: {v!r}")
-            ints[k] = v
+            ints[k] = int(v)
         kind = d.get("kind", "unet")
         if kind not in KINDS:
             raise ValueError(f"invalid arch kind: {kind!r}")
-        downscale = d.get("downscale", 8)
-        if not common.is_int(downscale, 1):
-            raise ValueError(f"invalid arch downscale: {downscale!r}")
         latent_ndim = d.get("latent_ndim", 4)
         if isinstance(latent_ndim, bool) or latent_ndim not in (4, 5):
             raise ValueError(f"invalid arch latent_ndim: {latent_ndim!r}")
@@ -143,18 +147,13 @@ class Arch:
         raw_ce = d.get("context_extra", ())
         if not isinstance(raw_ce, (list, tuple)) or any(not common.is_int(v, 1) for v in raw_ce):
             raise ValueError(f"invalid arch context_extra: {raw_ce!r}")
-        out_ch = d.get("out_channels", 0)
-        if not common.is_int(out_ch, 0):
-            raise ValueError(f"invalid arch out_channels: {out_ch!r}")
         return cls(
             id=id_,
             family=family,
             kind=kind,
-            downscale=downscale,
             latent_ndim=latent_ndim,
             has_guidance=has_guidance,
             context_extra=tuple(int(v) for v in raw_ce),
-            out_channels=int(out_ch),
             **ints,
         )
 
@@ -169,6 +168,12 @@ def loaded_model():
 def unet_patcher(sd_model=None):
     sd_model = sd_model if sd_model is not None else loaded_model()
     return getattr(getattr(sd_model, "forge_objects", None), "unet", None)
+
+
+def current() -> tuple:
+    sd_model = loaded_model()
+    patcher = unet_patcher(sd_model)
+    return sd_model, patcher, (detect(patcher) if patcher is not None else None)
 
 
 def unet_config(patcher) -> dict:
@@ -219,7 +224,7 @@ def _supported(module, patcher):
         if cls is not None and mod_type is cls:
             if config is None:
                 config = unet_config(patcher)
-            found = spec.detect(module, config, ratio)
+            found = spec.detect_arch(module, config, ratio)
             if found is not None:
                 return config, found
 
@@ -244,9 +249,7 @@ def detect(patcher=None):
         for k, v in compat.module_params(module).items():
             if k.endswith(_IGNORED_WEIGHTS):
                 continue
-            orig = backup.get("diffusion_model." + k)
-            orig_w = getattr(orig, "weight", orig) if orig is not None else None
-            shapes.append((k, list(staging.logical_shape(orig_w if orig_w is not None else v))))
+            shapes.append((k, list(staging.logical_shape(compat.backup_weight(backup, "diffusion_model." + k, v)))))
         shapes.sort()
         family = type(compat.model_config(patcher)).__name__
         digest = hashlib.sha256(json.dumps([sorted((k, repr(v)) for k, v in config.items()), shapes]).encode()).hexdigest()

@@ -47,7 +47,7 @@ class Readback:
         if spare:
             host, event = spare.pop()
         else:
-            with on_device(dev):
+            with on_device(dev), torch.inference_mode(False):
                 host, event = torch.empty(shape, dtype=torch.float32, pin_memory=True), torch.cuda.Event()
         for row, value in zip(host, values):
             row.copy_(value.reshape(-1), non_blocking=True)
@@ -65,7 +65,7 @@ class Readback:
     def pending(self) -> bool:
         return bool(self._pending)
 
-    def wait(self):  # until every send so far is ready()
+    def wait(self):
         if self._pending:
             self._pending[-1][2].synchronize()
 
@@ -97,6 +97,13 @@ def device_index(dev=None) -> int:
         return dev.index
     if isinstance(dev, int) and not isinstance(dev, bool):
         return dev
+    if dev is None or (isinstance(dev, torch.device) and dev.type == "cuda"):
+        try:
+            d = device()
+            if isinstance(d, torch.device) and d.type == "cuda" and d.index is not None:
+                return d.index
+        except Exception:
+            pass
     try:
         return torch.cuda.current_device()
     except Exception:
@@ -105,13 +112,6 @@ def device_index(dev=None) -> int:
 
 def same_storage(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a is b or (a.device == b.device and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr())
-
-
-def same_tensor(a: torch.Tensor, b: torch.Tensor, ref_ver) -> bool:
-    if ref_ver is None or a.device != b.device or a.dtype != b.dtype or a.shape != b.shape or a.stride() != b.stride() or a.data_ptr() != b.data_ptr():
-        return False
-    ver = tensor_version(a)
-    return ver is not None and ver == ref_ver
 
 
 def on_device(dev=None):
@@ -141,21 +141,40 @@ def tensor_version(t):
         return None
 
 
+def same_device(a, b) -> bool:
+    if a == b:
+        return True
+    try:
+        da, db = torch.device(a), torch.device(b)
+    except Exception:
+        return False
+    if da.type != db.type:
+        return False
+    return device_index(da) == device_index(db) if da.type == "cuda" else True
+
+
+def matches_model(lm, models) -> bool:
+    m = lm.model
+    return m is not None and any(m is k or (callable(getattr(k, "is_clone", None)) and k.is_clone(m)) for k in models)
+
+
 _gpu_sm_cache = {}
 _gpu_vram_cache = {}
 
 
+def _query_sm(dev=None) -> tuple:
+    d = dev if dev is not None else device()
+    idx = device_index(d)
+    cached = _gpu_sm_cache.get(idx)
+    if cached is None:
+        major, minor = torch.cuda.get_device_capability(d)
+        cached = _gpu_sm_cache[idx] = (int(major), int(minor))
+    return cached
+
+
 def gpu_sm(dev=None) -> tuple:
     try:
-        d = dev if dev is not None else device()
-        idx = device_index(d)
-        cached = _gpu_sm_cache.get(idx)
-        if cached is not None:
-            return cached
-        major, minor = torch.cuda.get_device_capability(d)
-        sm = (int(major), int(minor))
-        _gpu_sm_cache[idx] = sm
-        return sm
+        return _query_sm(dev)
     except Exception:
         return (8, 0)
 
@@ -176,13 +195,8 @@ def gpu_vram(dev=None) -> int:
 
 
 def gpu_tag() -> str:
-    d = device()
-    idx = device_index(d)
-    cached = _gpu_sm_cache.get(idx)
-    if cached is None:
-        major, minor = torch.cuda.get_device_capability(d)
-        cached = _gpu_sm_cache[idx] = (int(major), int(minor))
-    return f"sm{cached[0]}{cached[1]}"
+    major, minor = _query_sm()
+    return f"sm{major}{minor}"
 
 
 MIN_TRT = 11
@@ -200,20 +214,51 @@ def trt_tag(version: str = None) -> str:
     return "trt" + ".".join((version or trt_version()).split(".")[:2])
 
 
+def same_env(meta: dict) -> bool:
+    try:
+        return meta["gpu"] == gpu_tag() and trt_tag(meta["trt"]) == trt_tag()
+    except Exception:
+        return False
+
+
 _json = {}
+_json_lock = threading.Lock()
+_JSON_CACHE_MAX = 256
+
+
+def file_stat(path: str):
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def read_json(path: str):
     # Engine metadata is read on every sampling pass and decode, so parsed once per version of the file. Every write
     # is a new file renamed into place, so (inode, mtime, size) identifies a version. The returned dict is shared:
     # never mutate it.
-    stat = os.stat(path)
-    version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
-    cached = _json.get(path)
-    if cached is None or cached[0] != version:
-        with open(path, encoding="utf-8") as f:
-            cached = _json[path] = (version, json.load(f))
-    return cached[1]
+    with _json_lock:
+        version = file_stat(path)
+        if version is None:
+            _json.pop(path, None)
+            raise FileNotFoundError(path)
+        cached = _json.get(path)
+        if cached is not None and cached[0] == version:
+            _json.pop(path, None)
+            _json[path] = cached
+            return cached[1]
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            _json.pop(path, None)
+            raise
+        _json.pop(path, None)
+        while len(_json) >= _JSON_CACHE_MAX:
+            _json.pop(next(iter(_json)))
+        _json[path] = (version, data)
+        return data
 
 
 def write_json(path: str, data, indent=1):
@@ -224,11 +269,21 @@ def write_json(path: str, data, indent=1):
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=indent)
-        os.replace(tmp, path)
+        with _json_lock:
+            os.replace(tmp, path)
+            _json.pop(path, None)
     except BaseException:
         with contextlib.suppress(OSError):
             os.remove(tmp)
         raise
+
+
+class DummyModel:
+    # gguf_baked = True stops reForge's GGUF loader from treating ManagedModel stubs as unbaked GGUF models.
+    gguf_baked = True
+
+    def parameters(self):
+        return iter(())
 
 
 class ManagedModel:
@@ -257,6 +312,9 @@ class ManagedModel:
 
     def is_clone(self, other):
         return other is self
+
+    def is_dynamic(self):
+        return False
 
     def partially_unload(self, device, memory_to_free=0):
         return 0
@@ -333,7 +391,7 @@ def _free_now(device, trim_cache: bool = True, at_least: int = None) -> int:
                     driver = int(torch.cuda.mem_get_info(device)[0])
                     if not trim_cache or driver >= at_least:
                         return driver
-                trim()
+                torch.cuda.empty_cache()
                 return int(torch.cuda.mem_get_info(device)[0])
             driver = int(torch.cuda.mem_get_info(device)[0])
             if at_least is not None and driver >= at_least:
@@ -352,18 +410,36 @@ def free(device, trim: bool = True, at_least: int = None) -> int:
     return _free_now(device, trim_cache=trim, at_least=want) - res
 
 
+_evicting_tl = threading.local()
+
+
+@contextlib.contextmanager
+def evictable():
+    depth = getattr(_evicting_tl, "depth", 0)
+    _evicting_tl.depth = depth + 1
+    try:
+        yield
+    finally:
+        _evicting_tl.depth = depth
+
+
+def is_evicting() -> bool:
+    return getattr(_evicting_tl, "depth", 0) > 0
+
+
 def obtainable(device, keep=(), engines: bool = True, trim: bool = True, at_least: int = None) -> int:
     m = mm()
     held = sum(
         lm.model_loaded_memory()
         for lm in m.current_loaded_models
-        if lm.device == device
+        if same_device(lm.device, device)
         and lm.model is not None
-        and not any(lm.model is k or (callable(getattr(k, "is_clone", None)) and k.is_clone(lm.model)) for k in keep)
+        and not matches_model(lm, keep)
         and (engines or not getattr(lm.model, "evicted_last", False))
     )
-    want = None if at_least is None else max(0, at_least - held)
-    return _free_now(device, trim_cache=trim, at_least=want) + held
+    res = reserve()
+    want = None if at_least is None else max(0, at_least + res - held)
+    return _free_now(device, trim_cache=trim, at_least=want) + held - res
 
 
 def register(model):
@@ -373,18 +449,38 @@ def register(model):
     entry = next((lm for lm in m.current_loaded_models if lm.model is model), None)
     if entry is not None:
         m.current_loaded_models.remove(entry)
-        if getattr(model, "loaded", False) and getattr(entry, "model_finalizer", None) is not None and getattr(entry, "real_model", None) is not None and entry.real_model() is getattr(model, "model", None):
+        fin = getattr(entry, "model_finalizer", None)
+        if getattr(model, "loaded", False) and fin is not None and getattr(entry, "real_model", None) is not None and entry.real_model() is getattr(model, "model", None):
             entry.currently_used = True
             m.current_loaded_models.insert(0, entry)
             return
-        if entry.model_finalizer is not None:
-            entry.model_finalizer.detach()  # model_load() creates a new one
+        if fin is not None:
+            fin.detach()  # model_load() creates a new one
             entry.model_finalizer = None
     else:
         entry = m.LoadedModel(model)
     entry.model_load()
     entry.currently_used = True
     m.current_loaded_models.insert(0, entry)
+
+
+@inference_mode
+def unregister(model):
+    m = mm()
+    for i in reversed(range(len(m.current_loaded_models))):
+        if m.current_loaded_models[i].model is model:
+            m.current_loaded_models.pop(i).model_unload()
+    model.detach()
+
+
+def free_all(device, keep_loaded=(), *, soft: bool = False):
+    with evictable(), torch.inference_mode():
+        freed = mm().free_memory(sys.maxsize // 2, device, keep_loaded=list(keep_loaded))
+    if soft:
+        mm().soft_empty_cache(force=True)
+    else:
+        trim()
+    return freed
 
 
 def make_room(nbytes: int, device, keep_loaded=()) -> int:

@@ -22,7 +22,8 @@ class _CallTorch(Exception):
     pass
 
 
-def unexpected(error):  # the error, for its traceback, unless a RuntimeError: those messages are complete on their own
+# Returns the error for its traceback unless it is a RuntimeError (whose message is complete on its own).
+def unexpected(error):
     return None if isinstance(error, RuntimeError) else error
 
 
@@ -31,7 +32,8 @@ def unload_torch_unet(patcher):
     mm = common.mm()
     unloaded = False
     for lm in trt_model.loaded_entries(patcher):
-        if lm.model_loaded_memory() > 0:
+        ram_loaded = callable(getattr(lm.model, "loaded_ram_size", None)) and lm.model.loaded_ram_size() > 0
+        if lm.model_loaded_memory() > 0 or ram_loaded:
             lm.model_unload()
             mm.current_loaded_models.remove(lm)
             unloaded = True
@@ -56,20 +58,23 @@ def load_torch_unet(patcher, shape):
     cnet_models = guards.controlnet_models(patcher)
     if cnet_models:
         required += guards.controlnet_infer_bytes(patcher)
-    with trt_model.evictable():
+    with common.evictable():
         common.mm().load_models_gpu([patcher, *cnet_models], memory_required=required)
 
 
 class TorchFallbackMixin:
-    # Fast CPU-weight snapshot/restore and pinned-DMA GPU slab upload for temporary PyTorch side-calls/pauses on Pass.
-
     def _snapshot_torch_cpu(self):
         # Hold references to the UNet's existing CPU weights before partially_load moves them to VRAM so unloading
         # simply restores the CPU pointers (~50ms) instead of copying 4.8 GiB back over PCIe (~3.3s). Skipped on
         # RAM-constrained hosts so we never hold extra RAM pressure when free RAM is tight.
         # Under NO_VRAM with LoRAs, reForge/Neo attaches tiny LowVramPatch hooks (a few KB in loaded_size) while leaving
         # every weight parameter on CPU; verify parameters directly instead of requiring loaded_size() == 0.
-        if self._torch_snap is not None or self.patcher.loaded_size() > (16 << 20) or getattr(self.patcher, "backup", None):
+        if (
+            self._torch_snap is not None
+            or self.patcher.loaded_size() > (16 << 20)
+            or getattr(self.patcher, "backup", None)
+            or (callable(getattr(self.patcher, "is_dynamic", None)) and self.patcher.is_dynamic())
+        ):
             return
         if (
             getattr(self.patcher, "weight_inplace_update", False)
@@ -83,7 +88,8 @@ class TorchFallbackMixin:
         if not isinstance(model, torch.nn.Module):
             return
         uuid = getattr(self.patcher, "patches_uuid", None)
-        if getattr(model, "current_weight_patches_uuid", None) != uuid:
+        cur_uuid = getattr(model, "current_weight_patches_uuid", None)
+        if cur_uuid not in (None, uuid):
             return
         try:
             if refits.memory()[0] < self.patcher.model_size() + (2 << 30):
@@ -103,20 +109,22 @@ class TorchFallbackMixin:
             for name, b in mod._buffers.items():
                 if b is not None and b.device == off:
                     bufs.append((mod, name, b))
-            a = {k: list(mod.__dict__[k]) if k in mod.__dict__ else _MISSING for k in ("weight_function", "bias_function")}
+            a = {
+                k: (list(mod.__dict__[k]) if isinstance(mod.__dict__[k], list) else mod.__dict__[k]) if k in mod.__dict__ else _MISSING
+                for k in ("weight_function", "bias_function")
+            }
             for k in compat.SNAPSHOT_ATTRS:
                 a[k] = mod.__dict__.get(k, _MISSING)
-            if a:
-                attrs.append((mod, a))
+            attrs.append((mod, a))
         state = (
             getattr(model, "model_lowvram", True),
             getattr(model, "lowvram_patch_counter", 0),
             getattr(model, "model_loaded_weight_memory", 0),
             model.__dict__.get("device", _MISSING),
             uuid,
-            uuid,
             self.patcher.__dict__.get("current_device", _MISSING),
             model.__dict__.get("model_offload_buffer_memory", _MISSING),
+            cur_uuid,
         )
         self._torch_snap = (params, bufs, attrs, state)
 
@@ -137,26 +145,31 @@ class TorchFallbackMixin:
                 for k, v in a.items():
                     if v is _MISSING:
                         mod.__dict__.pop(k, None)
-                    elif k in ("weight_function", "bias_function"):
+                    elif k in ("weight_function", "bias_function") and isinstance(v, list):
                         mod.__dict__[k] = list(v)
                     else:
                         mod.__dict__[k] = v
             m = self.patcher.model
-            m.model_lowvram, m.lowvram_patch_counter, m.model_loaded_weight_memory, m_dev, m.current_weight_patches_uuid, _, p_dev, offload_buf = state
+            m.model_lowvram, m.lowvram_patch_counter, m.model_loaded_weight_memory, m_dev, _, p_dev, offload_buf, cur_uuid = state
+            m.current_weight_patches_uuid = cur_uuid
             if m_dev is _MISSING:
                 m.__dict__.pop("device", None)
             else:
                 m.device = m_dev
-            if p_dev is not _MISSING:
+            if p_dev is _MISSING:
+                self.patcher.__dict__.pop("current_device", None)
+            else:
                 self.patcher.current_device = p_dev
-            if offload_buf is not _MISSING:
+            if offload_buf is _MISSING:
+                m.__dict__.pop("model_offload_buffer_memory", None)
+            else:
                 m.model_offload_buffer_memory = offload_buf
 
     def _fast_load_torch_unet(self, dev: torch.device):
         # Streams CPU UNet parameters into <=64 MiB GPU slabs (ordered by ModelPatcher._load_list() so partially_unload
         # releases them incrementally) via double-buffered pinned DMA and merges standard LoRAs in-place on GPU, so
         # reForge/Neo's partially_load() only performs bookkeeping instead of 1,680 pageable copies.
-        if self._torch_snap is None or dev.type != "cuda" or compat.pin_shared_memory(common.mm()):
+        if self._torch_snap is None or dev.type != "cuda":
             return
         entries = compat.load_list_entries(self.patcher)
         if entries is None:
@@ -164,7 +177,8 @@ class TorchFallbackMixin:
         model = self.patcher.model
         off = torch.device(self.patcher.offload_device)
         patches = getattr(self.patcher, "patches", None) or {}
-        self.weights.refresh()
+        if patches:
+            self.weights.refresh(keep_act_scales=self._lora_transitioned)
         use_lora = bool(patches) and self.weights.patches is patches and self.weights.module is getattr(model, "diffusion_model", None)
         prefix_dm = "diffusion_model."
         align256, align16 = lambda n: (n + 255) & ~255, staging.align16
@@ -200,7 +214,7 @@ class TorchFallbackMixin:
                     d = p.data
                     nb = d.numel() * d.element_size()
                     mod_direct.append((p, d, nb, align256(nb)))
-            # Patched modules without cast_weights/parameters_manual_cast are skipped by partially_unload(); leave to WebUI.
+            # Patched modules without ldm_patched_cast_weights/comfy_cast_weights/parameters_manual_cast are skipped by partially_unload(); leave to WebUI.
             if mod_patched and not compat.has_cast_weights(mod):
                 continue
             mod_lora = []
@@ -392,20 +406,27 @@ class TorchFallbackMixin:
         if not force and not self._torch_partial and not fast_loaded:
             return
         self._torch_partial = False
+        is_dyn = callable(getattr(self.patcher, "is_dynamic", None)) and self.patcher.is_dynamic()
+        base_lowvram = snap[3][1] if snap is not None else 0
         base_loaded = snap[3][2] if snap is not None else 0
         cur_uuid = getattr(self.patcher.model, "current_weight_patches_uuid", None)
         ext_unloaded = (
             snap is not None
-            and cur_uuid != snap[3][4]
+            and cur_uuid not in (None, snap[3][4])
             and self.patcher.loaded_size() <= base_loaded
             and not trt_model.loaded_entries(self.patcher)
         )
-        if not force and (ext_unloaded or (not fast_loaded and self.patcher.loaded_size() <= base_loaded)):
+        no_extra = (
+            not fast_loaded
+            and self.patcher.loaded_size() <= base_loaded
+            and getattr(self.patcher.model, "lowvram_patch_counter", 0) <= base_lowvram
+        )
+        if not force and not is_dyn and (ext_unloaded or no_extra):
             self.weights.refresh(keep_act_scales=self._lora_transitioned)
             return
         restored = False
         if snap is not None and (force or fast_loaded or bool(trt_model.loaded_entries(self.patcher))):
-            if getattr(self.patcher, "patches_uuid", None) == snap[3][5] and (force or cur_uuid == snap[3][4]):
+            if getattr(self.patcher, "patches_uuid", None) == snap[3][4] and (force or cur_uuid in (None, snap[3][4])):
                 try:
                     dev = common.device()
                     if dev.type == "cuda":
@@ -420,10 +441,20 @@ class TorchFallbackMixin:
             try:
                 with torch.inference_mode():
                     self.patcher.partially_unload(self.patcher.offload_device, sys.maxsize)
+                    if is_dyn and callable(getattr(self.patcher, "partially_unload_ram", None)):
+                        self.patcher.partially_unload_ram(sys.maxsize)
             except Exception as e:
                 logger.debug(f"Couldn't offload temporary PyTorch UNet weights: {e}")
         self.weights.refresh(keep_act_scales=self._lora_transitioned)
         common.mm().soft_empty_cache(force=True)
+
+    def _drop_coexist_torch(self) -> bool:
+        if not self._torch_partial:
+            return False
+        if not self._torch_mode:
+            self._no_coexist = True
+        self._unload_torch_weights()
+        return True
 
     def _rollback_torch_load(self):
         if self._torch_snap is not None:
@@ -440,24 +471,41 @@ class TorchFallbackMixin:
         with contextlib.suppress(Exception):
             common.mm().soft_empty_cache(force=True)
 
+    @staticmethod
+    def _put_attr(obj, name: str, value):
+        if value is None:
+            obj.__dict__.pop(name, None)
+        else:
+            setattr(obj, name, value)
+
+    @classmethod
+    def _unwrap_attr(cls, obj, name: str):
+        cur = obj.__dict__.get(name)
+        if hasattr(cur, "_trt_before"):
+            cls._put_attr(obj, name, cur._trt_before)
+
+    @classmethod
+    @contextlib.contextmanager
+    def _raw_attr(cls, obj, name: str):
+        saved = obj.__dict__.get(name, _MISSING)
+        raw = saved
+        while hasattr(raw, "_trt_before"):
+            raw = raw._trt_before
+        if raw is not saved:
+            cls._put_attr(obj, name, raw)
+        try:
+            yield
+        finally:
+            if raw is not saved:
+                obj.__dict__[name] = saved
+
     def _torch_act_bytes(self, shape: tuple) -> int:
         sb, sh, sw, _ = shape
         prec = self.model.record.precision if self.model is not None else None
-        kw = {"precision": prec} if prec is not None else {}
-        est = working.call_bytes(self.arch, self.patcher, sb, sw * self.arch.downscale, sh * self.arch.downscale, **kw)
+        est = working.call_bytes(self.arch, self.patcher, sb, sw * self.arch.downscale, sh * self.arch.downscale, precision=prec)
         full_shape = list(self.arch.latent_shape(sb, sh, sw, self.channels))
-        with contextlib.suppress(Exception):
-            model = self.patcher.model
-            fn = getattr(type(model), "memory_required", None)
-            if callable(fn):
-                pt = fn(model, full_shape)
-            else:
-                saved = model.__dict__.pop("memory_required", _MISSING)
-                try:
-                    pt = self.patcher.memory_required(full_shape)
-                finally:
-                    if saved is not _MISSING:
-                        model.__dict__["memory_required"] = saved
+        with contextlib.suppress(Exception), self._raw_attr(self.patcher.model, "memory_required"):
+            pt = self.patcher.memory_required(full_shape)
             if pt and pt != float("inf"):
                 est = max(est, int(pt))
         return est
@@ -468,7 +516,7 @@ class TorchFallbackMixin:
         headroom = max(common.padded(self._anchor_act_bytes()), common.padded(self._torch_act_bytes(shape)), 1024 << 20)
         missing = 0 if self._torch_partial else max(0, self.patcher.model_size() - self.patcher.loaded_size())
         want = headroom + missing
-        return trt_model.obtainable(dev, keep=[self.patcher, *self._cnet_models], engines=False, at_least=want) >= want, headroom, missing
+        return common.obtainable(dev, keep=[self.patcher, *self._cnet_models], engines=False, at_least=want) >= want, headroom, missing
 
     def _ensure_torch_loaded(self, dev, act_room: int, missing: int, keep, *, partial_ok: bool, err_msg: str):
         if not self._torch_partial and missing > 0:
@@ -476,16 +524,16 @@ class TorchFallbackMixin:
             try:
                 had = common.make_room(missing + act_room, dev, keep)
                 budget = min(max(0, had - act_room), missing) if partial_ok else missing
-                if budget > 0:
-                    self._snapshot_torch_cpu()
-                    full = budget >= missing
-                    loading = True
-                    with torch.inference_mode():
-                        if full:
-                            self._fast_load_torch_unet(dev)
-                        # +1 MiB triggers reForge's full_load branch (strict >), avoiding lowvram tail-module loops.
-                        loaded = self.patcher.partially_load(dev, extra_memory=missing + (1 << 20) if full else budget)
-                    self._torch_partial = loaded > 0
+                self._snapshot_torch_cpu()
+                full = budget >= missing
+                loading = True
+                with torch.inference_mode():
+                    if full:
+                        self._fast_load_torch_unet(dev)
+                    # +1 MiB triggers reForge's full_load branch (strict >), avoiding lowvram tail-module loops.
+                    # Even budget == 0 must run partially_load so LowVramPatch hooks stream CPU weights safely.
+                    self.patcher.partially_load(dev, extra_memory=missing + (1 << 20) if full else budget)
+                self._torch_partial = True
             except BaseException as e:
                 if loading:
                     self._rollback_torch_load()
@@ -521,15 +569,16 @@ class TorchFallbackMixin:
         if not self._torch_logged:
             self._torch_logged = True
             logger.info(f"Pausing the {name} for PyTorch while mixed sizes run ({why}); TensorRT will resume once sizes settle.")
-        if self.schedule is not None:
-            self.schedule.deep.clear()
-            self.schedule._missed.clear()
-        if self.dit_speed is not None:
-            self.dit_speed.release()
+        if self._sched is not None:
+            self._sched.release()
+        if self.tracker is not None:
+            self.tracker.check = None
+        self._shslg_tables = self._shslg_stash = self._dit_sigma_cache = None
+        self._shslg_consts.clear()
+        self._feeds.clear()
         self._hold(self.patcher, *self._cnet_models)
-        for m in list(trt_model._models.values()):
-            if m.loaded or m.opened:
-                trt_model.unload(m, keep=m.loaded)
+        for m in trt_model.loaded_models(opened_only=True):
+            trt_model.unload(m, keep=m.loaded)
         self.model = None
         self._synced.clear()
         self._torch_mode = True
@@ -606,7 +655,7 @@ class TorchFallbackMixin:
 def needs_async_offload_fix(ldm_ops, mm) -> bool:
     # With --async-offload (NUM_STREAMS > 1), reForge's cast_bias_weight lacks record_stream(current_stream) on
     # offload-stream temporaries, letting --cuda-malloc overwrite weights still read by current_stream.
-    if getattr(mm, "NUM_STREAMS", 1) <= 1:
+    if getattr(mm, "NUM_STREAMS", 1) <= 1 or callable(getattr(ldm_ops, "uncast_bias_weight", None)):
         return False
     cbw = getattr(ldm_ops, "cast_bias_weight", None)
     if not callable(cbw):

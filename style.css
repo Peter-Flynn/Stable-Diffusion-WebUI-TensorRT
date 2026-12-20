@@ -98,7 +98,6 @@
 }
 
 #trt_quant_banner .trt-quant-pill:hover .trt-quant-tooltip,
-#trt_quant_banner .trt-quant-pill:focus .trt-quant-tooltip,
 #trt_quant_banner .trt-quant-pill:focus-within .trt-quant-tooltip {
     opacity: 1;
     visibility: visible;

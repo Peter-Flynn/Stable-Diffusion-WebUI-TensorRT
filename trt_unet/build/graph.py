@@ -30,6 +30,14 @@ _ONNX_TO_NP = {
     TensorProto.UINT64: np.uint64,
     TensorProto.BOOL: np.bool_,
 }
+_BF16_NP = None
+try:
+    _cand = helper.tensor_dtype_to_np_dtype(TensorProto.BFLOAT16)
+    if _cand.fields is None and float(np.array([1.5], dtype=np.float32).astype(_cand).astype(np.float32)[0]) == 1.5:
+        _BF16_NP = _cand
+        _ONNX_TO_NP[TensorProto.BFLOAT16] = _BF16_NP
+except Exception:
+    _BF16_NP = None
 _UNARY_NP = {
     "Abs": np.abs,
     "Neg": np.negative,
@@ -56,13 +64,15 @@ _BINARY_NP = {
 def tidy(model, weights, *, fuse_linears: bool = False, quantize_precision: str = None, arch=None) -> tuple:
     graph = model.graph
     start = len(graph.node)
+    # Clear TorchScript's per-node value_info before folding so infer_shapes unifies dynamic dim_param names (e.g. "batch").
+    del graph.value_info[:]
     _unsqueezed_weights(graph, set(weights))
+    const_cache = {}
     for _ in range(4):  # each pass makes more shapes constant, which lets the next fold more
-        if not _fold(model, graph):
+        if not _fold(model, graph, const_cache):
             break
     if fuse_linears and isinstance(weights, dict):
         fuse_horizontal_linears(model, weights, quantize_precision=quantize_precision, arch=arch)
-    del graph.value_info[:]
     return start, len(graph.node)
 
 
@@ -80,12 +90,23 @@ def _rename_uses(graph, renames):
                 node.input[i] = renames[name]
 
 
-def _constants(graph) -> dict:
-    return {
-        n.output[0]: numpy_helper.to_array(n.attribute[0].t)
-        for n in graph.node
-        if n.op_type == "Constant" and n.attribute and n.attribute[0].name == "value"
-    }
+def _constants(graph, max_elems: int = None, cache: dict = None) -> dict:
+    out = {}
+    for n in graph.node:
+        if n.op_type != "Constant" or not n.attribute or n.attribute[0].name != "value":
+            continue
+        t = n.attribute[0].t
+        if max_elems is not None and math.prod(t.dims) > max_elems:
+            continue
+        name = n.output[0]
+        if cache is not None and name in cache:
+            out[name] = cache[name]
+        else:
+            arr = numpy_helper.to_array(t)
+            out[name] = arr
+            if cache is not None:
+                cache[name] = arr
+    return out
 
 
 def _unsqueezed_weights(graph, weights):
@@ -93,19 +114,16 @@ def _unsqueezed_weights(graph, weights):
     # shape instead. Same values in the same order, and TensorRT only checks a refitted weight's element count, so
     # the checkpoint's tensor still refits it as is.
     inputs = {i.name: i for i in graph.input}
-    consts = {
-        n.output[0]: numpy_helper.to_array(n.attribute[0].t)
-        for n in graph.node
-        if n.op_type == "Constant" and n.attribute and n.attribute[0].name == "value" and math.prod(n.attribute[0].t.dims) <= 16
-    }
+    graph_outputs = {o.name for o in graph.output}
+    consts = _constants(graph, max_elems=16)
     while True:
         users = collections.Counter(name for n in graph.node for name in n.input)
         gone, renames = set(), {}
         for idx, node in enumerate(graph.node):
             name = node.input[0] if node.input else None
-            if name not in weights or users[name] != 1:
+            if name not in weights or name not in inputs or users[name] != 1:
                 continue
-            if node.op_type != "Unsqueeze" or len(node.input) != 2 or node.input[1] not in consts:
+            if node.op_type != "Unsqueeze" or len(node.input) != 2 or node.input[1] not in consts or node.output[0] in graph_outputs:
                 continue
             dims = inputs[name].type.tensor_type.shape.dim
             shape = [d.dim_value for d in dims]
@@ -145,6 +163,8 @@ def _dims_and_dtypes(model) -> tuple:
 def _eval_fast(node, values):
     op = node.op_type
     ins = [values[name] if name else None for name in node.input]
+    if any(x is not None and x.dtype.fields is not None for x in ins):
+        return None
     if op == "Identity":
         return [ins[0]]
     unary = _UNARY_NP.get(op)
@@ -158,7 +178,9 @@ def _eval_fast(node, values):
         if np.issubdtype(a.dtype, np.integer):
             if np.any(b == 0):
                 raise ZeroDivisionError("integer division by zero")
-            if np.issubdtype(a.dtype, np.signedinteger) and (np.any(a == np.iinfo(a.dtype).min) or np.any(b == np.iinfo(b.dtype).min)):
+            if np.issubdtype(a.dtype, np.unsignedinteger):
+                return [np.asarray(np.floor_divide(a, b), dtype=a.dtype)]
+            if np.any(a == np.iinfo(a.dtype).min) or np.any(b == np.iinfo(b.dtype).min):
                 return None
             q = np.floor_divide(np.abs(a), np.abs(b))
             return [np.asarray(np.where((a < 0) ^ (b < 0), -q, q).astype(a.dtype))]
@@ -193,7 +215,8 @@ def _eval_fast(node, values):
         if dst is None:
             return None
         x = ins[0]
-        if np.issubdtype(dst, np.integer) and np.issubdtype(x.dtype, np.floating) and not np.all(np.isfinite(x)):
+        is_float = np.issubdtype(x.dtype, np.floating) or (_BF16_NP is not None and x.dtype == _BF16_NP)
+        if np.issubdtype(dst, np.integer) and is_float and not np.all(np.isfinite(x.astype(np.float32, copy=False))):
             return None
         return [np.asarray(x.astype(dst))]
     if op == "Concat":
@@ -266,7 +289,8 @@ def _eval_fast(node, values):
         if n > MAX_FOLDED:
             raise ValueError("range too large")
         dt = ins[0].dtype
-        return [np.asarray(np.array(s, dtype=dt) + np.arange(n, dtype=dt) * np.array(d, dtype=dt), dtype=dt)]
+        wide = dt if dt in (np.int64, np.uint64) else (np.int64 if np.issubdtype(dt, np.integer) else np.float64)
+        return [np.asarray(np.asarray(s, dtype=wide) + np.arange(n, dtype=wide) * np.asarray(d, dtype=wide), dtype=dt)]
     if op == "Expand":
         target = np.broadcast_shapes(ins[0].shape, tuple(int(v) for v in ins[1].reshape(-1)))
         if math.prod(target) > MAX_FOLDED:
@@ -285,22 +309,30 @@ def _eval_fast(node, values):
         axis = _attr(node, "axis", 1)
         if axis < 0:
             axis += x.ndim
-        return [x.reshape(math.prod(x.shape[:axis]), -1)]
+        return [x.reshape(math.prod(x.shape[:axis]), math.prod(x.shape[axis:]))]
     return None
 
 
-def _evaluate(node, values):
+def _evaluate(node, values, opset: int = 17):
     fast = _eval_fast(node, values)
     if fast is not None:
         return fast
     from onnx.reference import ReferenceEvaluator
 
-    return list(ReferenceEvaluator(node, opsets={"": 17}).run(None, {name: values[name] for name in node.input if name}))
+    return list(ReferenceEvaluator(node, opsets={"": opset}).run(None, {name: values[name] for name in node.input if name}))
 
 
-def _fold(model, graph) -> bool:
+def _default_opset(model) -> int:
+    for imp in model.opset_import:
+        if imp.domain in ("", "ai.onnx"):
+            return int(imp.version)
+    return 17
+
+
+def _fold(model, graph, const_cache: dict = None) -> bool:
     dims, dtypes = _dims_and_dtypes(model)
-    values = _constants(graph)
+    values = _constants(graph, cache=const_cache)
+    opset = _default_opset(model)
     graph_outputs = {o.name for o in graph.output}
     # shape_of: Shape output -> its input. scalar_size_of / size_of: a dynamic dim as a scalar / 1-element list ->
     # (tensor, axis). parts_of: Concat output -> its parts, ints or (tensor, axis).
@@ -377,18 +409,23 @@ def _fold(model, graph) -> bool:
                 name = node.input[1] + "_folded"
                 if name not in values:
                     values[name] = target
+                    if const_cache is not None:
+                        const_cache[name] = target
                     new_nodes.append(helper.make_node("Constant", [], [name], value=numpy_helper.from_array(target, name)))
                 node.input[1] = name
                 changed = True
             continue
         if node.op_type in _FOLDABLE and all(not i or i in values for i in node.input):
             try:
-                results = _evaluate(node, values)
+                results = _evaluate(node, values, opset=opset)
             except Exception:
                 continue
             if all(np.asarray(r).size <= MAX_FOLDED for r in results):
                 for name, r in zip(node.output, results):
-                    values[name] = np.asarray(r)
+                    arr = np.asarray(r)
+                    values[name] = arr
+                    if const_cache is not None:
+                        const_cache[name] = arr
                     folded.add(name)
                 changed = True
 
@@ -410,9 +447,10 @@ def _fold(model, graph) -> bool:
             kept_rev.append(node)
             needed.update(i for i in node.input if i)
     kept_new = [n for n in new_nodes if n.output[0] in needed]
-    del graph.node[:]
-    graph.node.extend(kept_new)
-    graph.node.extend(reversed(kept_rev))
+    if changed or kept_new or len(kept_rev) != len(nodes):
+        del graph.node[:]
+        graph.node.extend(kept_new)
+        graph.node.extend(reversed(kept_rev))
     return changed
 
 
@@ -434,13 +472,15 @@ def _keep_dynamic(parts, data_dims, dims):
     return np.array(shape, dtype=np.int64)
 
 
-def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = None, arch=None) -> int:
-    """Fuses sibling Linears (`MatMul(X, Transpose(W))` or `Gemm(X, W)`) sharing input `X` into one GEMM + `Split`.
+_LinearCand = collections.namedtuple(
+    "_LinearCand",
+    ("op_kind", "anchor_idx", "x_name", "w_name", "w_elem", "out_f", "in_f", "tr_idx", "mm_out", "add_idx", "b_name", "out_name"),
+)
 
-    Eliminates redundant activation reads and GEMM launches across QKV, KV, Gate+Up, and adaLN siblings for BOTH
-    UNets (SDXL: -210 GEMMs) and DiTs (Anima: -140 GEMMs, MOSS, Flux, Lumina2, Qwen, Krea2). Virtual fused weights
-    use `quant.fused_weight_name(parts)` and are concatenated on GPU during `EffectiveWeights` refit.
-    """
+
+# Fuses sibling MatMul/Gemm linears sharing an input within one module into a single GEMM + Split; virtual fused
+# weights use quant.fused_weight_name(parts) and are concatenated on GPU during EffectiveWeights refit.
+def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = None, arch=None) -> int:
     if os.environ.get("TRT_EXTENSION_FUSE_LINEARS", "1").lower() in ("0", "false", "no"):
         return 0
 
@@ -449,10 +489,12 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
     graph = model.graph
     inputs_map = {vi.name: vi for vi in graph.input}
     graph_outputs = {o.name for o in graph.output}
-    users = collections.Counter(inp for n in graph.node for inp in n.input if inp)
-    producers = {out: (idx, n) for idx, n in enumerate(graph.node) for out in n.output if out}
+    producers = {}
     user_nodes = collections.defaultdict(list)
     for idx, n in enumerate(graph.node):
+        for out in n.output:
+            if out:
+                producers[out] = (idx, n)
         for inp in n.input:
             if inp:
                 user_nodes[inp].append((idx, n))
@@ -474,12 +516,13 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
     def _valid_weight(name: str, expect_rank: int):
         if not name or name.startswith(quant.FUSED_PREFIX) or name not in weights or name not in inputs_map:
             return None
-        if users[name] != 1 or name in graph_outputs:
+        if len(user_nodes[name]) != 1 or name in graph_outputs:
             return None
-        dims = weights[name]
+        t = inputs_map[name].type.tensor_type
+        dims = [d.dim_value for d in t.shape.dim]
         if len(dims) != expect_rank or any(d <= 0 for d in dims):
             return None
-        return dims, inputs_map[name].type.tensor_type.elem_type
+        return dims, t.elem_type
 
     def _parent_scope(w_name: str) -> str:
         # Restrict horizontal fusion to siblings within the same module/block so cross-block projections
@@ -492,13 +535,12 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
             return ".".join(parts[:-3])
         return ".".join(parts[:-2])
 
-    # Candidate tuple: (op_kind, anchor_idx, x_name, w_name, w_elem, out_f, in_f, tr_idx, mm_out, add_idx, b_name, out_name)
     groups = collections.OrderedDict()
     for idx, node in enumerate(graph.node):
         op = node.op_type
         if op == "MatMul" and len(node.input) == 2:
             x_name, wt_name = node.input[0], node.input[1]
-            if not x_name or not wt_name or users[wt_name] != 1 or wt_name in graph_outputs:
+            if not x_name or not wt_name or len(user_nodes[wt_name]) != 1 or wt_name in graph_outputs:
                 continue
             prod = producers.get(wt_name)
             if prod is None:
@@ -517,7 +559,7 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
             mm_out = node.output[0]
             add_idx = b_name = None
             out_name = mm_out
-            if users[mm_out] == 1 and mm_out not in graph_outputs:
+            if len(user_nodes[mm_out]) == 1 and mm_out not in graph_outputs:
                 a_idx, a_node = user_nodes[mm_out][0]
                 if a_node.op_type == "Add" and len(a_node.input) == 2:
                     other = a_node.input[0] if a_node.input[1] == mm_out else a_node.input[1]
@@ -526,7 +568,7 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
                         add_idx, b_name, out_name = a_idx, other, a_node.output[0]
             key = ("MatMul", _parent_scope(w_name), x_name, w_elem, in_f, _q_key(w_name, [out_f, in_f]))
             groups.setdefault(key, []).append(
-                ("MatMul", idx, x_name, w_name, w_elem, out_f, in_f, tr_idx, mm_out, add_idx, b_name, out_name)
+                _LinearCand("MatMul", idx, x_name, w_name, w_elem, out_f, in_f, tr_idx, mm_out, add_idx, b_name, out_name)
             )
         elif op == "Gemm" and len(node.input) in (2, 3):
             if (
@@ -549,7 +591,7 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
                 b_name = node.input[2]
             key = ("Gemm", _parent_scope(w_name), x_name, w_elem, in_f, _q_key(w_name, [out_f, in_f]), b_name is not None)
             groups.setdefault(key, []).append(
-                ("Gemm", idx, x_name, w_name, w_elem, out_f, in_f, None, node.output[0], None, b_name, node.output[0])
+                _LinearCand("Gemm", idx, x_name, w_name, w_elem, out_f, in_f, None, node.output[0], None, b_name, node.output[0])
             )
 
     remove_indices = set()
@@ -562,74 +604,70 @@ def fuse_horizontal_linears(model, weights: dict, *, quantize_precision: str = N
     for cands in groups.values():
         if len(cands) < 2:
             continue
-        w_names = [c[3] for c in cands]
+        w_names = [c.w_name for c in cands]
         if len(set(w_names)) != len(w_names):
             continue
-        op_kind = cands[0][0]
-        x_name, w_elem, in_f = cands[0][2], cands[0][4], cands[0][6]
-        fuse_bias = all(c[10] is not None for c in cands)
+        head = cands[0]
+        fuse_bias = all(c.b_name is not None for c in cands)
         w_fused = quant.fused_weight_name(w_names)
         if w_fused in inputs_map or w_fused in weights:
             continue
         b_fused = None
         if fuse_bias:
-            b_names = [c[10] for c in cands]
+            b_names = [c.b_name for c in cands]
             if len(set(b_names)) != len(b_names):
                 continue
             b_fused = quant.fused_weight_name(b_names)
             if b_fused in inputs_map or b_fused in weights:
                 continue
-        out_sizes = [c[5] for c in cands]
+        out_sizes = [c.out_f for c in cands]
         sum_out = sum(out_sizes)
         gid = fused_groups
         fused_groups += 1
 
         split_name = f"__trt_fused_split_{gid}"
         add_inits.append(helper.make_tensor(split_name, TensorProto.INT64, [len(out_sizes)], out_sizes))
-        add_inputs.append(helper.make_tensor_value_info(w_fused, w_elem, [sum_out, in_f]))
-        weights[w_fused] = [sum_out, in_f]
+        add_inputs.append(helper.make_tensor_value_info(w_fused, head.w_elem, [sum_out, head.in_f]))
+        weights[w_fused] = [sum_out, head.in_f]
         for wn in w_names:
             remove_inputs.add(wn)
             weights.pop(wn, None)
 
         if fuse_bias:
-            add_inputs.append(helper.make_tensor_value_info(b_fused, w_elem, [sum_out]))
+            add_inputs.append(helper.make_tensor_value_info(b_fused, head.w_elem, [sum_out]))
             weights[b_fused] = [sum_out]
             for bn in b_names:
                 remove_inputs.add(bn)
                 weights.pop(bn, None)
 
-        first_idx = min(c[1] for c in cands)
+        first_idx = min(c.anchor_idx for c in cands)
         new_nodes = []
-        if op_kind == "MatMul":
+        if head.op_kind == "MatMul":
             wt_fused = f"__trt_fused_wt_{gid}"
             mm_fused = f"__trt_fused_mm_{gid}"
             new_nodes.append(helper.make_node("Transpose", [w_fused], [wt_fused], perm=[1, 0]))
-            new_nodes.append(helper.make_node("MatMul", [x_name, wt_fused], [mm_fused]))
+            new_nodes.append(helper.make_node("MatMul", [head.x_name, wt_fused], [mm_fused]))
             if fuse_bias:
                 add_fused = f"__trt_fused_add_{gid}"
                 new_nodes.append(helper.make_node("Add", [mm_fused, b_fused], [add_fused]))
                 split_in = add_fused
-                split_outs = [c[11] for c in cands]
+                split_outs = [c.out_name for c in cands]
                 for c in cands:
-                    remove_indices.add(c[7])  # Transpose
-                    remove_indices.add(c[1])  # MatMul
-                    remove_indices.add(c[9])  # Add
+                    remove_indices.update((c.tr_idx, c.anchor_idx, c.add_idx))
             else:
                 split_in = mm_fused
-                split_outs = [c[8] for c in cands]  # mm_out (preserves any mixed individual bias Add!)
+                split_outs = [c.mm_out for c in cands]  # preserves any mixed individual bias Add
                 for c in cands:
-                    remove_indices.add(c[7])  # Transpose
-                    remove_indices.add(c[1])  # MatMul
+                    remove_indices.update((c.tr_idx, c.anchor_idx))
             new_nodes.append(helper.make_node("Split", [split_in, split_name], split_outs, axis=-1))
         else:
             gemm_fused = f"__trt_fused_gemm_{gid}"
-            g_in = [x_name, w_fused, b_fused] if fuse_bias else [x_name, w_fused]
+            g_in = [head.x_name, w_fused, b_fused] if fuse_bias else [head.x_name, w_fused]
             new_nodes.append(helper.make_node("Gemm", g_in, [gemm_fused], alpha=1.0, beta=1.0, transB=1))
-            split_outs = [c[11] for c in cands]
+            split_outs = [c.out_name for c in cands]
             new_nodes.append(helper.make_node("Split", [gemm_fused, split_name], split_outs, axis=-1))
             for c in cands:
-                remove_indices.add(c[1])
+                remove_indices.add(c.anchor_idx)
         insert_at.setdefault(first_idx, []).extend(new_nodes)
 
     if not fused_groups:

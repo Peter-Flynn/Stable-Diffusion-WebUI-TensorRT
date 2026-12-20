@@ -1,5 +1,6 @@
 # Routes TensorRT VRAM allocations through PyTorch's caching allocator so both share free memory and reForge sees TRT
 # usage (and avoids --cuda-malloc driver-pool in-use drift). Disabled by TRT_EXTENSION_TORCH_ALLOCATOR=0 or own_allocator.
+import bisect
 import contextlib
 import ctypes
 import os
@@ -12,9 +13,9 @@ from ..common import gib, logger
 
 _lock = threading.RLock()
 _pool_sync_lock = threading.Lock()  # lock order is strictly _pool_sync_lock -> _lock (never inverted)
-_live = {}  # address given to TensorRT -> (base allocated by PyTorch, bytes, owner, device)
-_ledger = {}  # owner -> bytes TensorRT currently holds through PyTorch's allocator
-_peaks = {}
+_live = {}  # address given to TensorRT -> (base, bytes, owner, device, raw)
+_ledger = {}  # owner -> bytes TensorRT currently holds through TorchAllocator
+_loading = set()
 _held = {}  # owner -> VRAM held across loads (counts any allocator)
 _owners = []
 _failures = 0
@@ -22,13 +23,14 @@ _allocator = None
 _retired = []  # allocators of runtimes replaced by retire(): TensorRT may still call them
 
 # Bounded two-stage scratch pool for Engine.refit() so freed transient buffers reuse via batched sync instead of per-free stalls.
-POOL_BUDGET = 128 * 2**20
+POOL_BUDGET = 512 * 2**20
 POOL_MIN_BUDGET = 32 * 2**20
 _pool_depth = 0
 _pool_budget = POOL_BUDGET
 _pool_promote = POOL_BUDGET // 2
-_pool_ready = []  # [(base, cap, owner, dev), ...] verified idle on all streams
-_pool_pending = []  # [(base, cap, owner, dev), ...] freed by TensorRT, awaiting synchronize
+_pool_ready = {}  # dev_idx -> {cap: [(base, cap, owner, dev, raw), ...]} verified idle on all streams
+_pool_caps = {}  # dev_idx -> sorted list of non-empty caps in _pool_ready[dev_idx]
+_pool_pending = []  # [(base, cap, owner, dev, raw), ...] freed by TensorRT, awaiting synchronize
 _pool_ready_bytes = 0
 _pool_pending_bytes = 0
 
@@ -55,8 +57,6 @@ def _sub_locked(mapping: dict, key, size: int):
 
 def _ledger_add_locked(owner, size: int):
     _ledger[owner] = _ledger.get(owner, 0) + size
-    if owner in _peaks:
-        _peaks[owner] = max(_peaks[owner], _ledger[owner])
 
 
 def _sync_device(dev) -> bool:
@@ -70,11 +70,111 @@ def _sync_device(dev) -> bool:
                 return False
 
 
-def _delete_one(base, size: int, dev=None, warn: bool = True) -> bool:
+_cudart_api = None  # None: unprobed, False: unavailable, (lib, malloc_fn, free_fn, get_err_fn): ready
+
+
+def _cudart_candidates():
+    import glob
+
+    major = (getattr(torch.version, "cuda", None) or "").split(".")[0]
+    torch_dir = os.path.dirname(torch.__file__)
+    majors = [m for m in (major, "13", "12") if m]
+    seen = set()
+
+    def _emit(items):
+        for x in items:
+            if x not in seen:
+                seen.add(x)
+                yield x
+
+    if os.name == "nt":
+        # Windows NVIDIA wheels place DLLs in nvidia/*/bin/ or nvidia/*/bin/x86_64/ (lib/ holds import .lib files).
+        nv_dirs = [os.path.join(torch_dir, "..", "nvidia", "*", d) for d in ("bin", os.path.join("bin", "*"), "lib")]
+        pats = ([f"cudart64_{major}.dll"] if major else []) + ["cudart64_*.dll"]
+        names = [f"cudart64_{m}.dll" for m in majors]
+    else:
+        yield None
+        nv_dirs = [os.path.join(torch_dir, "..", "nvidia", "*", "lib")]
+        pats = ([f"libcudart.so.{major}*"] if major else []) + ["libcudart.so*"]
+        names = [*(f"libcudart.so.{m}" for m in majors), "libcudart.so"]
+    dirs = [os.path.join(torch_dir, "lib"), *nv_dirs]
+    yield from _emit(p for d in dirs for p in glob.glob(os.path.join(d, pats[0])))
+    yield from _emit(names)
+    if len(pats) > 1:
+        yield from _emit(p for d in dirs for p in glob.glob(os.path.join(d, pats[1])))
+
+
+def _cudart():
+    global _cudart_api
+    if _cudart_api is not None:
+        return _cudart_api or None
+    with _lock:
+        if _cudart_api is not None:
+            return _cudart_api or None
+        for cand in _cudart_candidates():
+            try:
+                lib = ctypes.CDLL(cand)
+                malloc_fn, free_fn, err_fn = lib.cudaMalloc, lib.cudaFree, lib.cudaGetLastError
+                malloc_fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+                malloc_fn.restype = ctypes.c_int
+                free_fn.argtypes = [ctypes.c_void_p]
+                free_fn.restype = ctypes.c_int
+                err_fn.argtypes = []
+                err_fn.restype = ctypes.c_int
+                _cudart_api = (lib, malloc_fn, free_fn, err_fn)
+                return _cudart_api
+            except (OSError, AttributeError):
+                continue
+        _cudart_api = False
+        return None
+
+
+def clear_cuda_error(dev=None):
+    api = _cudart()
+    if api is None:
+        return
+    with common.on_device(dev if dev is not None else common.device()):
+        api[3]()
+
+
+def _raw_alloc(req: int, dev):
+    api = _cudart()
+    if api is None:
+        return None
+    _, malloc_fn, _, err_fn = api
+    ptr = ctypes.c_void_p()
+    with common.on_device(dev):
+        rc = int(malloc_fn(ctypes.byref(ptr), ctypes.c_size_t(req)))
+        if rc != 0:
+            err_fn()
+            return 0
+    return int(ptr.value or 0)
+
+
+def _raw_free(base: int, dev) -> bool:
+    api = _cudart()
+    if api is None:
+        return False
+    _, _, free_fn, err_fn = api
+    with common.on_device(dev):
+        rc = int(free_fn(ctypes.c_void_p(int(base))))
+        if rc != 0:
+            err_fn()
+            return False
+    return True
+
+
+def _delete_one(base, size: int, dev, *, sync: bool = False, warn: bool = True, raw: bool = False) -> bool:
     for again in (False, True):
         try:
-            if dev is not None:
+            if sync and dev is not None:
                 torch.cuda.synchronize(dev)  # TensorRT may still use it on its own stream
+            if raw:
+                if _raw_free(base, dev if dev is not None else common.device()):
+                    return True
+                if again and warn:
+                    logger.warning(f"Couldn't free {gib(size)} of TensorRT's VRAM via cudaFree")
+                continue
             torch.cuda.caching_allocator_delete(base)
             return True
         except Exception as e:  # stale CUDA error on first call clears it; retry once
@@ -84,21 +184,61 @@ def _delete_one(base, size: int, dev=None, warn: bool = True) -> bool:
 
 
 def _delete_blocks(blocks):
-    freed = [(owner, size) for base, size, owner, _ in blocks if _delete_one(base, size)]
+    freed = [(owner, size) for base, size, owner, d, raw in blocks if _delete_one(base, size, d, raw=raw)]
     if freed:
         with _lock:
             for owner, size in freed:
                 _sub_locked(_ledger, owner, size)
 
 
+def _drain_ready_locked() -> list:
+    global _pool_ready_bytes
+    items = [item for buckets in _pool_ready.values() for lst in buckets.values() for item in lst]
+    _pool_ready.clear()
+    _pool_caps.clear()
+    _pool_ready_bytes = 0
+    return items
+
+
+def _put_ready_locked(item):
+    global _pool_ready_bytes
+    cap = item[1]
+    d_idx = common.device_index(item[3])
+    buckets = _pool_ready.get(d_idx)
+    if buckets is None:
+        _pool_ready[d_idx] = {cap: [item]}
+        _pool_caps[d_idx] = [cap]
+    else:
+        lst = buckets.get(cap)
+        if lst is None:
+            buckets[cap] = [item]
+            bisect.insort(_pool_caps[d_idx], cap)
+        else:
+            lst.append(item)
+    _pool_ready_bytes += cap
+
+
+def _pop_ready_bucket_locked(d_idx: int, cap: int, idx: int = None, pos: int = -1):
+    global _pool_ready_bytes
+    buckets = _pool_ready[d_idx]
+    lst = buckets[cap]
+    item = lst.pop(pos)
+    if not lst:
+        del buckets[cap]
+        caps = _pool_caps[d_idx]
+        caps.pop(bisect.bisect_left(caps, cap) if idx is None else idx)
+        if not caps:
+            del _pool_caps[d_idx]
+            del _pool_ready[d_idx]
+    _pool_ready_bytes -= item[1]
+    return item
+
+
 def promote_pool(trim_to: int = None, flush: bool = False):
-    global _pool_ready_bytes, _pool_pending_bytes
+    global _pool_pending_bytes
     with _pool_sync_lock:
         with _lock:
-            rbatch = list(_pool_ready) if flush else []
-            if flush:
-                _pool_ready.clear()
-                _pool_ready_bytes = 0
+            rbatch = _drain_ready_locked() if flush else []
             pbatch = list(_pool_pending)
             _pool_pending.clear()
             _pool_pending_bytes = 0
@@ -107,9 +247,10 @@ def promote_pool(trim_to: int = None, flush: bool = False):
         synced, failed, ok_by_dev = [], [], {}
         for entry in pbatch:
             d = entry[3]
-            if d not in ok_by_dev:
-                ok_by_dev[d] = _sync_device(d)
-            (synced if ok_by_dev[d] else failed).append(entry)
+            d_idx = common.device_index(d)
+            if d_idx not in ok_by_dev:
+                ok_by_dev[d_idx] = _sync_device(d)
+            (synced if ok_by_dev[d_idx] else failed).append(entry)
         evict = rbatch
         with _lock:
             if failed:
@@ -118,18 +259,18 @@ def promote_pool(trim_to: int = None, flush: bool = False):
             if flush or _pool_depth == 0:
                 evict.extend(synced)
                 if not flush:
-                    evict.extend(_pool_ready)
-                    _pool_ready.clear()
-                    _pool_ready_bytes = 0
+                    evict.extend(_drain_ready_locked())
             else:
-                if synced:
-                    _pool_ready.extend(synced)
-                    _pool_ready_bytes += sum(e[1] for e in synced)
                 cap_limit = _pool_budget if trim_to is None else trim_to
-                while _pool_ready_bytes > cap_limit and _pool_ready:
-                    item = _pool_ready.pop(0)
-                    _pool_ready_bytes -= item[1]
-                    evict.append(item)
+                for item in synced:
+                    if item[1] > cap_limit:
+                        evict.append(item)
+                    else:
+                        _put_ready_locked(item)
+                while _pool_ready_bytes > cap_limit and _pool_caps:
+                    d_idx = max(_pool_caps, key=lambda k: _pool_caps[k][-1])
+                    caps = _pool_caps[d_idx]
+                    evict.append(_pop_ready_bucket_locked(d_idx, caps[-1], len(caps) - 1))
         if evict:
             _delete_blocks(evict)
 
@@ -137,15 +278,17 @@ def promote_pool(trim_to: int = None, flush: bool = False):
 @contextlib.contextmanager
 def refit_pool(budget: int = None):
     global _pool_depth, _pool_budget, _pool_promote
+    est = None
+    if budget is None and _pool_depth == 0:
+        try:
+            free_b = common.free(common.device(), trim=False)
+            est = min(POOL_BUDGET, max(POOL_MIN_BUDGET, free_b // 8))
+        except Exception:
+            est = POOL_BUDGET
     with _lock:
         if _pool_depth == 0:
-            if budget is None:
-                try:
-                    free_b, _ = torch.cuda.mem_get_info(common.device())
-                    budget = min(POOL_BUDGET, max(POOL_MIN_BUDGET, free_b // 16))
-                except Exception:
-                    budget = POOL_BUDGET
-            _pool_budget = max(POOL_MIN_BUDGET, int(budget))
+            b = POOL_BUDGET if (budget is None and est is None) else (est if budget is None else budget)
+            _pool_budget = max(POOL_MIN_BUDGET, int(b))
             _pool_promote = _pool_budget // 2
         _pool_depth += 1
     try:
@@ -162,22 +305,28 @@ def _align(base: int, alignment: int) -> int:
     return (base + alignment - 1) // alignment * alignment
 
 
-def _take_ready_locked(size: int, alignment: int, dev):
-    global _pool_ready_bytes
-    best_i, best_cap = -1, None
+def _take_ready_locked(size: int, alignment: int, dev_idx: int):
+    buckets = _pool_ready.get(dev_idx)
+    if not buckets:
+        return None
+    exact = buckets.get(size)
+    if exact and exact[-1][0] % alignment == 0:
+        return _pop_ready_bucket_locked(dev_idx, size)
+    caps = _pool_caps[dev_idx]
     max_cap = max(size * 2, size + 256 * 1024)
-    for i, (base, cap, _, bd) in enumerate(_pool_ready):
-        if bd != dev or cap > max_cap:
-            continue
-        addr = _align(base, alignment)
-        if base + cap >= addr + size and (best_cap is None or cap < best_cap):
-            best_i, best_cap = i, cap
-            if cap == size:
-                break
-    if best_i >= 0:
-        item = _pool_ready.pop(best_i)
-        _pool_ready_bytes -= item[1]
-        return item
+    idx = bisect.bisect_left(caps, size)
+    while idx < len(caps):
+        cap = caps[idx]
+        if cap > max_cap:
+            break
+        lst = buckets[cap]
+        if cap >= size + alignment - 1 or lst[-1][0] % alignment == 0:
+            return _pop_ready_bucket_locked(dev_idx, cap, idx)
+        for i in range(len(lst) - 1, -1, -1):
+            base = lst[i][0]
+            if base + cap >= _align(base, alignment) + size:
+                return _pop_ready_bucket_locked(dev_idx, cap, idx, pos=i)
+        idx += 1
     return None
 
 
@@ -187,46 +336,69 @@ def _allocate(size: int, alignment: int) -> int:
         return 0
     alignment = max(int(alignment or 1), 1)
     dev = common.device()
+    dev_idx = common.device_index(dev)
     with _lock:
-        if _pool_depth > 0 and _pool_ready:
-            reused = _take_ready_locked(size, alignment, dev)
+        in_pool = _pool_depth > 0
+        if in_pool and _pool_ready:
+            reused = _take_ready_locked(size, alignment, dev_idx)
             if reused is not None:
-                base, cap, old_owner, _ = reused
+                base, cap, old_owner, _, raw = reused
                 addr = _align(base, alignment)
                 owner = _owners[-1] if _owners else None
-                _live[addr] = (base, cap, owner, dev)
+                _live[addr] = (base, cap, owner, dev, raw)
                 if owner != old_owner:
                     _sub_locked(_ledger, old_owner, cap)
                     _ledger_add_locked(owner, cap)
                 return addr
-    # Native allocator aligns to 512B and cudaMallocAsync to 256B; exact size avoids pushing power-of-2 buffers across buckets.
+    # Native allocator aligns to 512B and cudaMallocAsync/cudaMalloc to 256B; exact size avoids bucket rounding.
     extra = 0 if alignment <= 256 else alignment - 1
     req = size + extra
-    base = None
-    for flushed in (False, True):
-        oom = False
-        for again in (False, True):
-            try:
-                base = torch.cuda.caching_allocator_alloc(req, dev.index)
-                if not extra and base % alignment:
-                    torch.cuda.caching_allocator_delete(base)
-                    base, extra, req = None, alignment - 1, size + alignment - 1
-                    base = torch.cuda.caching_allocator_alloc(req, dev.index)
+    base, raw = None, False
+    # Under --cuda-malloc, PyTorch's caching_allocator_alloc invokes cudaMallocAsync on a stream-0-poisoned mempool,
+    # stalling across TRT Refitter's blocking streams (~1.2s on SDXL FP8); pooled cudaMalloc bypasses that mempool.
+    if in_pool and dev.type == "cuda" and backend() == "cudaMallocAsync":
+        for retried in (False, True):
+            got = _raw_alloc(req, dev)
+            if got is None:
                 break
-            except torch.cuda.OutOfMemoryError:
-                oom = True
+            if got:
+                if not extra and got % alignment:
+                    _raw_free(got, dev)
+                    extra, req = alignment - 1, size + alignment - 1
+                    got = _raw_alloc(req, dev) or 0
+                if got:
+                    base, raw = got, True
+                    break
+            if retried:
                 break
-            except Exception as e:
-                # Under --cuda-malloc, PyTorch first surfaces any prior thread CUDA error and clears it; retry once.
-                if again:
-                    logger.debug(f"PyTorch's allocator refused TensorRT {gib(size)}: {e}")
-        if base is not None or flushed or not oom:
-            break
-        with _lock:
-            has_pool = _pool_depth > 0 and bool(_pool_ready or _pool_pending)
-        if not has_pool:
-            break
-        promote_pool(flush=True)
+            promote_pool(flush=True)
+            common.trim()
+    if base is None:
+        for flushed in (False, True):
+            oom = False
+            for again in (False, True):
+                try:
+                    base = torch.cuda.caching_allocator_alloc(req, dev_idx)
+                    if not extra and base % alignment:
+                        torch.cuda.caching_allocator_delete(base)
+                        base, extra, req = None, alignment - 1, size + alignment - 1
+                        base = torch.cuda.caching_allocator_alloc(req, dev_idx)
+                    break
+                except torch.cuda.OutOfMemoryError:
+                    oom = True
+                    break
+                except Exception as e:
+                    # Under --cuda-malloc, PyTorch first surfaces any prior thread CUDA error and clears it; retry once.
+                    if again:
+                        logger.debug(f"PyTorch's allocator refused TensorRT {gib(size)}: {e}")
+            if base is not None or flushed or not oom:
+                break
+            with _lock:
+                has_pool = _pool_depth > 0 and bool(_pool_ready or _pool_pending)
+            if not has_pool:
+                break
+            promote_pool(flush=True)
+            common.trim()
     if base is None:
         with _lock:
             _failures += 1
@@ -234,42 +406,43 @@ def _allocate(size: int, alignment: int) -> int:
     address = _align(base, alignment)
     with _lock:
         owner = _owners[-1] if _owners else None
-        _live[address] = (base, req, owner, dev)
+        _live[address] = (base, req, owner, dev, raw)
         _ledger_add_locked(owner, req)
     return address
 
 
-_synced_free_depth = {}  # dev_index -> refcount when caller already synchronized dev before bulk TRT teardown
+# Per-thread dev_index -> refcount when the caller synchronized dev before bulk TRT teardown.
+_synced_free_tls = threading.local()
+
+
+def _synced_free_map() -> dict:
+    depths = getattr(_synced_free_tls, "depths", None)
+    if depths is None:
+        depths = _synced_free_tls.depths = {}
+    return depths
 
 
 @contextlib.contextmanager
 def synced_free(dev=None):
-    """Synchronizes `dev` once so bulk TRT teardown skips redundant per-block cudaDeviceSynchronize calls."""
-    if dev is None:
-        dev = common.device()
-    if not isinstance(dev, torch.device) or dev.type != "cuda":
+    dev = common.device() if dev is None else torch.device(dev)
+    if dev.type != "cuda":
         yield
         return
     key = common.device_index(dev)
-    with _lock:
-        nested = _synced_free_depth.get(key, 0) > 0
-        if nested:
-            _synced_free_depth[key] += 1
-    if not nested:
-        if not _sync_device(dev):
-            yield
-            return
-        with _lock:
-            _synced_free_depth[key] = _synced_free_depth.get(key, 0) + 1
+    depths = _synced_free_map()
+    nested = depths.get(key, 0) > 0
+    if not nested and not _sync_device(dev):
+        yield
+        return
+    depths[key] = depths.get(key, 0) + 1
     try:
         yield
     finally:
-        with _lock:
-            left = _synced_free_depth.get(key, 1) - 1
-            if left > 0:
-                _synced_free_depth[key] = left
-            else:
-                _synced_free_depth.pop(key, None)
+        left = depths.get(key, 0) - 1
+        if left > 0:
+            depths[key] = left
+        else:
+            depths.pop(key, None)
 
 
 def _free(memory) -> bool:
@@ -277,11 +450,12 @@ def _free(memory) -> bool:
     address = _pointer(memory)
     if not address:
         return True
+    depths = getattr(_synced_free_tls, "depths", None)
     with _lock:
         entry = _live.pop(address, None)
         if entry is None:
             return False
-        if _pool_depth > 0:
+        if _pool_depth > 0 and entry[1] <= _pool_budget:
             _pool_pending.append(entry)
             _pool_pending_bytes += entry[1]
             over_budget = _pool_ready_bytes + _pool_pending_bytes > _pool_budget
@@ -290,13 +464,13 @@ def _free(memory) -> bool:
             skip_sync = False
         else:
             need_promote = None
-            skip_sync = _synced_free_depth.get(common.device_index(entry[3]), 0) > 0
+            skip_sync = bool(depths) and depths.get(common.device_index(entry[3]), 0) > 0
     if need_promote is not None:
         if need_promote:
             promote_pool(trim_to)
         return True
-    base, size, owner, dev = entry
-    if not _delete_one(base, size, None if skip_sync else dev):
+    base, size, owner, dev, raw = entry
+    if not _delete_one(base, size, dev, sync=not skip_sync, raw=raw):
         with _lock:
             _live[address] = entry
         return False
@@ -393,12 +567,15 @@ def retire():
         if _allocator is not None:
             _retired.append(_allocator)
             _allocator = None
-    for base, size, _, dev in entries:
-        _delete_one(base, size, dev, warn=False)
+    for d in {common.device_index(e[3]): e[3] for e in entries}.values():
+        _sync_device(d)
+    for base, size, _, dev, raw in entries:
+        _delete_one(base, size, dev, warn=False, raw=raw)
 
 
+# Global stack, not per-thread: TRT allocates on internal threads and loads run sequentially.
 @contextlib.contextmanager
-def owner(name):  # global stack, not per-thread: TRT allocates on internal threads and loads run sequentially
+def owner(name):
     with _lock:
         _owners.append(name)
     try:
@@ -434,7 +611,7 @@ def loading(name):
         before = None
     with _lock:
         entered = _ledger.get(name, 0)
-        _peaks[name] = entered
+        _loading.add(name)
         failed = _failures
     try:
         with owner(name):
@@ -445,17 +622,16 @@ def loading(name):
         except Exception:
             grew = 0
         with _lock:
-            through = _ledger.get(name, 0) - entered
-            most = _peaks.pop(name, entered) - entered
-            grew = max(grew, through)
+            _loading.discard(name)
+            grew = max(grew, _ledger.get(name, 0) - entered)
             base = _held.get(name, 0)
             _held[name] = base + grew
-            result.update(grew=grew, held=base + grew, peak=base + max(grew, most + max(0, grew - max(through, 0))), failures=_failures - failed)
+            result.update(grew=grew, held=base + grew, failures=_failures - failed)
 
 
 def counting(name) -> bool:
     with _lock:
-        return name in _peaks
+        return name in _loading
 
 
 def grew(name, nbytes: int):

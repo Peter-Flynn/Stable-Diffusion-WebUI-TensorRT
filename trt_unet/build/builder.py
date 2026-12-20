@@ -1,6 +1,5 @@
-# Builds one engine in a subprocess, so all the VRAM the builder used returns to the driver when it exits. Talks to
-# export.run_builder over stdout (PROGRESS, LOG and RESULT lines) and draws a progress bar on stderr. Must not import
-# torch.
+# Builds engines in a subprocess (one-shot or persistent --worker mode) so builder VRAM returns to the driver on exit.
+# Talks to export.py over stdout (PROGRESS, LOG, RESULT lines) and draws a progress bar on stderr. Must not import torch.
 import contextlib
 import functools
 import json
@@ -23,6 +22,9 @@ _MEMORY_HINTS = ("insufficient memory", "memory is insufficient", "could not be 
 _ALLOCATION_FAILED = ("outofmemory (requested size",)
 
 
+_SEND_LOCK = threading.Lock()
+
+
 def log(level: str, message: str):
     _send(LOG, {"level": level, "message": message})
 
@@ -30,8 +32,30 @@ def log(level: str, message: str):
 class Logger(trt.ILogger):
     def __init__(self):
         trt.ILogger.__init__(self)
+        self._lock = threading.Lock()
         self.errors, self._seen = [], set()
         self.memory_warnings, self.memory_example = 0, None
+
+    def reset(self, *, clear_seen: bool = False, clear_warnings: bool = False):
+        with self._lock:
+            self.errors.clear()
+            self.memory_example = None
+            if clear_seen:
+                self._seen.clear()
+            if clear_warnings:
+                self.memory_warnings = 0
+
+    def last_error(self):
+        with self._lock:
+            return self.errors[-1] if self.errors else self.memory_example
+
+    def errors_text(self) -> str:
+        with self._lock:
+            return " ".join(self.errors)
+
+    def mem_warnings(self) -> int:
+        with self._lock:
+            return self.memory_warnings
 
     def log(self, severity, msg):
         level = int(severity)
@@ -39,15 +63,20 @@ class Logger(trt.ILogger):
             return
         lower = msg.lower()
         skipped = any(h in lower for h in _MEMORY_HINTS) and level == int(trt.ILogger.Severity.WARNING)
-        if skipped or any(h in lower for h in _ALLOCATION_FAILED):
-            self.memory_warnings += 1
-            self.memory_example = self.memory_example or msg
-        elif level <= int(trt.ILogger.Severity.ERROR):
-            self.errors.append(msg)
-            log("DEBUG", f"Builder error: {msg}")
-        elif msg not in self._seen:
-            self._seen.add(msg)
-            log("DEBUG", f"Builder warning: {msg}")
+        emit = None
+        with self._lock:
+            if skipped or any(h in lower for h in _ALLOCATION_FAILED):
+                self.memory_warnings += 1
+                self.memory_example = self.memory_example or msg
+            elif level <= int(trt.ILogger.Severity.ERROR):
+                self.errors.append(msg)
+                emit = f"Builder error: {msg}"
+            elif msg not in self._seen:
+                self._seen.add(msg)
+                emit = f"Builder warning: {msg}"
+        if emit is not None:
+            with contextlib.suppress(BrokenPipeError, OSError):
+                log("DEBUG", emit)
 
 
 # TensorRT 11 spends ~95% of build time inside subphases of "Building engine from subgraph" (total=1) without advancing
@@ -63,15 +92,17 @@ _TRT11_RANGES = {
 
 
 class Progress(trt.IProgressMonitor):
-    def __init__(self, callback, max_depth=1):
+    def __init__(self, callback, max_depth=1, quiet: bool = False):
         trt.IProgressMonitor.__init__(self)
-        self.callback, self.max_depth = callback, max_depth
+        self._lock = threading.Lock()
+        self.callback, self.max_depth, self.quiet = callback, max_depth, quiet
         self.phases, self.top, self.fraction, self.cancel, self._trt11 = {}, None, 0.0, False, False
 
     def _close(self, name):
         phase = self.phases.pop(name, None)
         if phase and phase["bar"] is not None:
-            phase["bar"].close()
+            with contextlib.suppress(BrokenPipeError, OSError):
+                phase["bar"].close()
 
     def _progress_of(self, name) -> float:
         phase = self.phases[name]
@@ -103,68 +134,92 @@ class Progress(trt.IProgressMonitor):
 
     def phase_start(self, phase_name, parent_phase, num_steps):
         try:
-            if parent_phase is None:
-                for name in list(self.phases):
-                    self._close(name)
-                depth, self.top, self._trt11 = 0, phase_name, False
-            else:
-                self._close(phase_name)
-                depth = self.phases.get(parent_phase, {}).get("depth", self.max_depth) + 1
-                if phase_name in _TRT11_RANGES:
-                    self._trt11 = True
-            bar = tqdm(total=num_steps, desc=phase_name, leave=False, position=depth, dynamic_ncols=True) if depth < self.max_depth else None
-            self.phases[phase_name] = {"bar": bar, "depth": depth, "parent": parent_phase, "total": max(int(num_steps), 1), "n": 0}
-            self._report()
-        except KeyboardInterrupt:
+            with self._lock:
+                if parent_phase is None:
+                    for name in list(self.phases):
+                        self._close(name)
+                    depth, self.top, self._trt11 = 0, phase_name, False
+                else:
+                    self._close(phase_name)
+                    depth = self.phases.get(parent_phase, {}).get("depth", self.max_depth) + 1
+                    if phase_name in _TRT11_RANGES:
+                        self._trt11 = True
+                total = max(int(num_steps), 1)
+                bar = tqdm(total=total, desc=phase_name, leave=False, position=depth, dynamic_ncols=True) if (not self.quiet and depth < self.max_depth) else None
+                self.phases[phase_name] = {"bar": bar, "depth": depth, "parent": parent_phase, "total": total, "n": 0}
+                self._report()
+        except (KeyboardInterrupt, BrokenPipeError, OSError):
             self.cancel = True
 
     def step_complete(self, phase_name, step):
         try:
-            phase = self.phases.get(phase_name)
-            if phase is not None:
-                n = max(0, min(int(step), phase["total"]))
-                if phase["bar"] is not None:
-                    phase["bar"].update(n - phase["bar"].n)
-                phase["n"] = n
-                self._report()
-            return not self.cancel
-        except KeyboardInterrupt:
+            with self._lock:
+                phase = self.phases.get(phase_name)
+                if phase is not None:
+                    n = max(0, min(int(step), phase["total"]))
+                    if phase["bar"] is not None:
+                        phase["bar"].update(max(0, n - phase["bar"].n))
+                    phase["n"] = n
+                    self._report()
+                return not self.cancel
+        except (KeyboardInterrupt, BrokenPipeError, OSError):
             self.cancel = True
             return False
 
     def phase_finish(self, phase_name):
         try:
-            phase = self.phases.get(phase_name)
-            if phase is not None:
-                if phase["bar"] is not None:
-                    phase["bar"].update(phase["total"] - phase["bar"].n)
-                phase["n"] = phase["total"]
-                if phase_name == self.top or (self._trt11 and phase_name in _TRT11_RANGES):
-                    self._report()
-            self._close(phase_name)
-        except KeyboardInterrupt:
+            with self._lock:
+                phase = self.phases.get(phase_name)
+                if phase is not None:
+                    if phase["bar"] is not None:
+                        phase["bar"].update(max(0, phase["total"] - phase["bar"].n))
+                    phase["n"] = phase["total"]
+                    if phase_name == self.top or (self._trt11 and phase_name in _TRT11_RANGES):
+                        self._report()
+                self._close(phase_name)
+        except (KeyboardInterrupt, BrokenPipeError, OSError):
             self.cancel = True
 
-
     def close(self):
-        for name in list(self.phases):
-            self._close(name)
+        with self._lock:
+            for name in list(self.phases):
+                self._close(name)
+
+
+_PROTO = None
+
+
+def _isolate_protocol_stdout():
+    global _PROTO
+    if _PROTO is not None:
+        return
+    try:
+        proto_fd = os.dup(1)
+        os.dup2(2, 1)
+        _PROTO = os.fdopen(proto_fd, "w", encoding="utf-8", buffering=1)
+    except OSError:
+        _PROTO = None
 
 
 def _send(prefix, payload):
-    sys.stdout.write(prefix + json.dumps(payload) + "\n")
-    sys.stdout.flush()
+    line = prefix + json.dumps(payload) + "\n"
+    out = _PROTO if _PROTO is not None else sys.stdout
+    with _SEND_LOCK:
+        out.write(line)
+        out.flush()
 
 
 def _progress_sender(min_interval=0.5):
+    lock = threading.Lock()
     last = {"time": 0.0, "text": None, "fraction": -1.0}
 
     def send(fraction, text):
-        now = time.monotonic()
-        done_now = fraction >= 1.0 and last["fraction"] < 1.0
-        if text == last["text"] and not done_now and now - last["time"] < min_interval:
-            return
-        last.update(time=now, text=text, fraction=float(fraction))
+        with lock:
+            now = time.monotonic()
+            done_now = fraction >= 1.0 and last["fraction"] < 1.0
+            if text == last["text"] and not done_now and now - last["time"] < min_interval:
+                return
+            last.update(time=now, text=text, fraction=float(fraction))
         _send(PROGRESS, {"fraction": float(fraction), "text": str(text)})
 
     return send
@@ -187,7 +242,7 @@ def _load_timing_cache(builder, cache_path, logger):
         return cache
     except Exception as e:
         log("WARNING", f"The timing cache couldn't be read, so this build starts without it: {e}")
-        logger.errors.clear()
+        logger.reset()
         return config.create_timing_cache(b"")
 
 
@@ -269,7 +324,7 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
             opt_level = max(0, min(5, int(env_opt)))
     if opt_level is not None:
         config.builder_optimization_level = max(0, min(5, int(opt_level)))
-    if job.get("no_jit_conv") or os.environ.get("TRT_EXTENSION_NO_JIT_CONV", "").strip().lower() in ("1", "true", "yes"):
+    if os.environ.get("TRT_EXTENSION_NO_JIT_CONV", "").strip().lower() in ("1", "true", "yes"):
         with contextlib.suppress(Exception):
             config.set_tactic_sources(config.get_tactic_sources() & ~(1 << int(trt.TacticSource.JIT_CONVOLUTIONS)))
     dist = job.get("distributive")
@@ -307,7 +362,7 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
     finally:
         progress.close()
     if plan is None:
-        said = logger.errors[-1] if logger.errors else logger.memory_example
+        said = logger.last_error()
         raise NoEngine("TensorRT returned no engine" + (f": {said}" if said else ""))
     with open(job["plan"], "wb") as f:
         f.write(memoryview(plan))
@@ -317,7 +372,7 @@ def _build_one(builder, cache, job, logger, progress, strip=True):
 def _fail(e: Exception, logger, strip: bool) -> dict:
     if not isinstance(e, RuntimeError):
         log("DEBUG", f"The build failed:\n{traceback.format_exc().rstrip()}")
-    retry = strip and isinstance(e, NoEngine) and any(w in " ".join(logger.errors).lower() for w in ("refit", "strip", "weight"))
+    retry = strip and isinstance(e, NoEngine) and any(w in logger.errors_text().lower() for w in ("refit", "strip", "weight"))
     return {"ok": False, "error": str(e) or type(e).__name__, "retry_without_strip": retry}
 
 
@@ -326,20 +381,21 @@ def _run_with_builder(builder, cache, job, logger, send_progress) -> tuple:
     items = job["jobs"] if is_batch else [job]
     default_strip = job.get("strip", True)
     default_opt = job.get("optimization_level")
+    quiet = bool(job.get("quiet_progress"))
     results, n, timed = [], max(1, len(items)), False
     for i, sub in enumerate(items):
-        sub_strip = sub.get("strip", default_strip)
-        sub_job = {**sub, "optimization_level": sub.get("optimization_level", default_opt)}
+        sub_strip = default_strip if sub.get("strip") is None else sub["strip"]
+        sub_opt = default_opt if sub.get("optimization_level") is None else sub["optimization_level"]
+        sub_job = {**sub, "optimization_level": sub_opt}
         log("DEBUG", f"Building {os.path.basename(sub['plan'])} with TensorRT {trt.__version__}.")
-        logger.errors.clear()
-        logger.memory_example = None
+        logger.reset()
         if is_batch:
             label = sub.get("label") or os.path.basename(sub["plan"])
             cb = lambda f, t, i=i, label=label: send_progress((i + f) / n, f"{label}: {t}")
         else:
             cb = send_progress
         try:
-            _build_one(builder, cache, sub_job, logger, Progress(cb), strip=sub_strip)
+            _build_one(builder, cache, sub_job, logger, Progress(cb, quiet=quiet), strip=sub_strip)
             timed = True
             if is_batch:
                 results.append({"key": sub["key"], "ok": True, "stripped": sub_strip})
@@ -362,7 +418,7 @@ def build_jobs(job, logger, send_progress) -> dict:
         result, timed = _run_with_builder(builder, cache, job, logger, send_progress)
         return result
     finally:
-        if timed:
+        if timed and job.get("save_timing_cache", True):
             _save_timing_cache(cache, cache_path)
 
 
@@ -383,62 +439,86 @@ def _exit_with_parent():
     threading.Thread(target=watch, daemon=True).start()
 
 
-def _set_pdeathsig():
+def _watch_parent_death():
     if sys.platform.startswith("linux"):
         with contextlib.suppress(Exception):
             import ctypes
 
-            ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0)
+            libc = ctypes.CDLL(None)
+            libc.prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+            libc.prctl.restype = ctypes.c_int
+            libc.prctl(1, signal.SIGKILL, 0, 0, 0)  # PR_SET_PDEATHSIG
+            ppid = int(os.environ.get("TRT_BUILDER_PARENT_PID") or 0)
+            if ppid and os.getppid() != ppid:
+                os._exit(3)
+    elif os.name == "nt":
+        # Worker mode reads stdin synchronously per job, so watch the WebUI PID directly (os.getppid() may be venvlauncher.exe).
+        with contextlib.suppress(Exception):
+            import ctypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+            k32.WaitForSingleObject.restype = ctypes.c_uint32
+            k32.CloseHandle.argtypes = (ctypes.c_void_p,)
+            ppid = int(os.environ.get("TRT_BUILDER_PARENT_PID") or 0) or os.getppid()
+            handle = k32.OpenProcess(0x00100000, False, ppid)  # SYNCHRONIZE
+            if not handle:
+                if ctypes.get_last_error() == 87:  # ERROR_INVALID_PARAMETER: parent already exited
+                    os._exit(3)
+                return
+
+            def _wait_parent():
+                try:
+                    if k32.WaitForSingleObject(handle, 0xFFFFFFFF) == 0:
+                        os._exit(3)
+                finally:
+                    with contextlib.suppress(Exception):
+                        k32.CloseHandle(handle)
+
+            threading.Thread(target=_wait_parent, daemon=True).start()
 
 
 def worker_main(cache_path: str = None):
-    _set_pdeathsig()
+    _isolate_protocol_stdout()
+    _watch_parent_death()
     logger = Logger()
     builder = trt.Builder(logger)
-    cache = _load_timing_cache(builder, cache_path, logger) if cache_path else None
-    timed = False
-    try:
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                job = json.loads(line)
-            except Exception as e:
-                result = _fail(e, logger, False)
-                result["memory_warnings"] = 0
-                _send(RESULT, result)
-                continue
-            if job.get("cmd") == "quit":
-                break
-            req_cache = job.get("timing_cache")
-            if req_cache != cache_path:
-                if timed and cache is not None and cache_path:
-                    _save_timing_cache(cache, cache_path)
-                    timed = False
-                cache_path = req_cache
-                cache = _load_timing_cache(builder, cache_path, logger) if cache_path else None
-            logger.errors.clear()
-            logger._seen.clear()
-            logger.memory_warnings = 0
-            logger.memory_example = None
-            try:
-                result, did_time = _run_with_builder(builder, cache, job, logger, _progress_sender())
-                timed = timed or did_time
-            except Exception as e:
-                result = _fail(e, logger, bool(job.get("strip", True)))
-            result["memory_warnings"] = logger.memory_warnings
-            if timed and cache is not None and cache_path:
-                _save_timing_cache(cache, cache_path)
-                timed = False
+    # Always keep an in-memory ITimingCache so parallel shards reuse timings across jobs even when save_timing_cache=False.
+    cache = _load_timing_cache(builder, cache_path, logger)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            job = json.loads(line)
+        except Exception as e:
+            result = _fail(e, logger, False)
+            result["memory_warnings"] = 0
             _send(RESULT, result)
-    finally:
-        if timed and cache is not None and cache_path:
+            continue
+        if job.get("cmd") == "quit":
+            break
+        req_cache = job.get("timing_cache")
+        if req_cache != cache_path:
+            cache_path = req_cache
+            cache = _load_timing_cache(builder, cache_path, logger)
+        logger.reset(clear_seen=True, clear_warnings=True)
+        did_time = False
+        try:
+            result, did_time = _run_with_builder(builder, cache, job, logger, _progress_sender())
+        except Exception as e:
+            result = _fail(e, logger, bool(job.get("strip", True)))
+        result["memory_warnings"] = logger.mem_warnings()
+        if did_time and job.get("save_timing_cache", True):
             _save_timing_cache(cache, cache_path)
+        _send(RESULT, result)
     return 0
 
 
 def main(job_path):
+    _isolate_protocol_stdout()
     _exit_with_parent()
     logger = Logger()
     job = None
@@ -448,7 +528,7 @@ def main(job_path):
         result = build_jobs(job, logger, _progress_sender())
     except Exception as e:
         result = _fail(e, logger, bool(job.get("strip", True)) if isinstance(job, dict) else False)
-    result["memory_warnings"] = logger.memory_warnings
+    result["memory_warnings"] = logger.mem_warnings()
     _send(RESULT, result)
     return 0 if result["ok"] else 1
 

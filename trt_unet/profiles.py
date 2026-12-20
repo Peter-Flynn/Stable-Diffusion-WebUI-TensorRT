@@ -62,8 +62,7 @@ class Profile:
             spec = dit_specs.spec_for(getattr(arch, "kind", ""))
             if spec is not None and spec.max_tokens > 0:
                 cap = spec.max_tokens
-                lo, opt, hi = (min(v, cap) for v in p.tokens)
-                p = Profile(p.width, p.height, p.batch, (min(lo, opt), opt, max(hi, opt)))
+                p = Profile(p.width, p.height, p.batch, tuple(min(v, cap) for v in p.tokens))
             return p
         return self.validated(arch.multiple)
 
@@ -85,14 +84,13 @@ class Profile:
         from .dit import specs as dit_specs
         from .speed import unet as speed
 
-        # Cond+uncond make 2 rows per image (min stays 1 for CFG-1 samplers); LLM/joint-attn DiTs default opt=opt
-        # because cond/uncond often have distinct lengths or CFG=1, while max=2*hi covers batched CFG.
+        # Cond+uncond make 2 rows per image (min stays 1 for CFG-1 samplers); DiTs default opt=opt when cond/uncond
+        # lengths differ (LLM encoders) or CFG=1, unless batched_cfg says the host batches them; max=2*hi covers both.
         lo, opt, hi = self.batch
         is_dit = getattr(arch, "is_dit", False)
         kind = getattr(arch, "kind", "unet")
         spec = dit_specs.spec_for(kind) if is_dit else None
-        opt_mult = spec.opt_batch_mult if spec is not None else 2
-        batch = (lo, opt_mult * opt, 2 * hi)
+        batch = (lo, opt if is_dit and not getattr(spec, "batched_cfg", False) else 2 * opt, 2 * hi)
         down = getattr(arch, "downscale", 8)
         ctx_extra = list(getattr(arch, "context_extra", ()))
         tok_cap = (int(getattr(module, "txt_max_length", 0) or 0) or spec.max_tokens) if (spec is not None and spec.max_tokens > 0) else 0
@@ -216,8 +214,8 @@ def select(
     # A profile of the engine already loaded wins unless the best needs less padding or fewer repeats: loading
     # another engine costs far more than running on a profile tuned for other sizes.
     preferred = [f for f in fits if f[1] in prefer]
-    if preferred and min(preferred)[0][0][:2] <= best[0][0][:2]:
-        best = min(preferred)
+    if preferred and (best_pref := min(preferred))[0][0][:2] <= best[0][0][:2]:
+        best = best_pref
     (_, padded, repeats), index = best
     return index, padded, repeats
 

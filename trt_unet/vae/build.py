@@ -1,9 +1,11 @@
 import contextlib
+import errno
 import gc
 import glob
 import hashlib
 import json
 import os
+import shutil
 import time
 
 import torch
@@ -15,7 +17,7 @@ from .records import (
     DECODE_STRIP, ENCODE_POST, ENCODE_PRE, ENCODE_STRIP, ENCODER, ENGINE_VERSION, EXPONENT, POST, PRE, RETRY_SHARES,
     Record, config, digest, dtype_name, encoder_config, excess, folder, is_decoder_weight, is_encoder_weight,
     loaded_vae, parts_missing, path_prefix, records_matching, remove_record, scaled, shapes_for, spans_disjoint,
-    unsupported, vae_scale, vram_budget, wan_has_strips, wanted, why_smaller,
+    unavailable_reason, vae_scale, vram_budget, wan_has_strips, wanted, why_smaller,
 )
 
 
@@ -98,15 +100,32 @@ def _env_opt(name: str, default: int) -> int:
 def _place_plan(src: str, dst: str, *, link: bool = False):
     if src == dst:
         return
-    if link:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(dst)
+    if not link:
         try:
-            os.link(src, dst)
+            os.replace(src, dst)
             return
-        except OSError:
-            pass
-    os.replace(src, dst)
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+    tmp = dst + ".tmp"
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+        if link:
+            try:
+                os.link(src, tmp)
+            except OSError:
+                shutil.copy2(src, tmp)
+        else:
+            shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+        raise
+    if not link:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(src)
 
 
 @common.inference_mode
@@ -228,11 +247,8 @@ def export_strips(vae, work: str, dtype, device, names, encoding: bool = False, 
 def build(arch, profiles: list, work: str, optimization_level=None, progress=None, vae=None, *, force: bool = False):
     from ..build import export
 
-    if getattr(arch, "kind", None) == "pid":
-        return None, "PixelDiT decodes in pixel space (no VAE engines needed)", 0
     vae = vae if vae is not None else loaded_vae()
-    reason = "no VAE is loaded" if vae is None else unsupported(vae)
-    if reason:
+    if (reason := unavailable_reason(arch, vae)):
         return None, reason, 0
     skipped = 0
 
@@ -249,13 +265,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
         is_wan = wan_vae.is_wan_vae(vae)
         shapes, pre_asked, post_asked = {PRE: asked[PRE], POST: asked[POST]}, asked[PRE], asked[POST]
         if old is not None:
-            todo = parts_missing(old, asked, strip_wanted, enc_wanted)
-            if old.meta.get("strips_error"):
-                todo += [k for k in strip_wanted if k not in old.strips and k not in todo]
-            if old.meta.get("encoder_error") and enc_wanted and ENCODE_PRE not in todo:
-                todo += list(ENCODER) + [k for k in enc_kinds if k not in todo]
-            if enc_wanted and (old.encoder or {}).get("strips_error"):
-                todo += [k for k in enc_kinds if k[len(ENCODE_STRIP):] not in old.encoder_strips and k not in todo]
+            todo = parts_missing(old, asked, strip_wanted, enc_wanted, retry_failed=True)
             if PRE not in todo:
                 shapes[PRE], pre_asked = old.meta["shapes"][PRE], old.meta["asked"][PRE]
             if POST not in todo:
@@ -280,11 +290,10 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                 )
 
         if POST in todo:
-            wan_dec_strips = is_wan and wan_has_strips(cfg, asked[POST]["x"], asked[PRE]["latent"], encoding=False) and asked[POST]["x"][2][3] >= asked[PRE]["latent"][2][3]
+            wan_dec_strips = is_wan and wan_has_strips(cfg, asked[POST]["x"], asked[PRE]["latent"], encoding=False, full_width=True)
             log_capped(False, cfg, asked[POST]["x"][2], bool(strip_wanted) or wan_dec_strips)
         if ENCODE_PRE in todo:
-            enc_s = vae_scale(enc_wanted["config"])
-            wan_enc_strips = is_wan and wan_has_strips(enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"], enc_wanted["shapes"][ENCODE_POST]["x"], encoding=True) and enc_wanted["shapes"][ENCODE_PRE]["image"][2][3] >= enc_wanted["shapes"][ENCODE_POST]["x"][2][3] * enc_s
+            wan_enc_strips = is_wan and wan_has_strips(enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"], enc_wanted["shapes"][ENCODE_POST]["x"], encoding=True, full_width=True)
             log_capped(True, enc_wanted["config"], enc_wanted["shapes"][ENCODE_PRE]["image"][2], bool(enc_wanted["strips"]) or wan_enc_strips)
         if old is not None and sorted(todo) != sorted(everything):
             logger.info(f"{len(everything) - len(todo)} of the {len(everything)} VAE engines already cover these sizes; building the rest.")
@@ -436,6 +445,9 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
                     }
                     if PRE not in graphs:
                         graphs.update(export_onnx(vae, work, dtype, device, seen_warnings, fp32_gn=small_fp32_gn(shapes[PRE]["latent"]), scale_exponent=whole_exp, only={PRE}, cfg=cfg))
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
                     total += 1
                     shapes, dec_error = build_parts([PRE], shapes, "", lambda _: shapes, "decoder")
             if dec_error:
@@ -479,7 +491,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
             built_kinds, strips_error = build_kinds({name: strip_wanted[name] for name in kinds_todo}, "", "decoding")
             strip_meta.update(built_kinds)
             if strips_error:
-                strip_meta = {}  # decoding in strips needs every kind
+                strip_meta = {}
         dt_name = dtype_name(dtype)
         dec_digest = digest(vae, ignore_circular=True)
         identity = [ENGINE_VERSION, dec_digest, dt_name, shapes, sorted((k, v["shapes"]) for k, v in strip_meta.items())]
@@ -515,7 +527,7 @@ def build(arch, profiles: list, work: str, optimization_level=None, progress=Non
         moves = (
             [(p, f"vae_{p}.plan", new.plan(p), old.plan(p) if old else None) for p in (PRE, POST) + (ENCODER if enc_meta is not None else ())]
             + [(n, f"{DECODE_STRIP}{n}.plan", new.strip_plan(n), old.strip_plan(n) if old else None) for n in strip_meta]
-            + [(ENCODE_STRIP + n, f"{ENCODE_STRIP}{n}.plan", new.encoder_strip_plan(n), old.encoder_strip_plan(n) if old else None) for n in enc_strips]
+            + [(ENCODE_STRIP + n, f"{ENCODE_STRIP}{n}.plan", new.strip_plan(n, encoding=True), old.strip_plan(n, encoding=True) if old else None) for n in enc_strips]
         )
         for built_key, work_name, dst, prev in moves:
             if built_key in built:

@@ -3,7 +3,6 @@
 import contextlib
 import gc
 import os
-import sys
 import time
 
 import torch
@@ -13,15 +12,15 @@ from .. import common, store
 from ..build import quant
 from ..engine import gpu, refits, staging
 from ..vae import strips
-from ..common import inference_mode, logger, notify
+from ..common import logger, notify
 from ..engine.weights import EffectiveWeights
 
 _models = {}
 _last_used = {}
+_locked = {}  # arch_id -> record.key of sole-resident multi-size engine from the last pass, kept across batches
 _use_order = {}  # record.key -> monotonic use tick for LRU eviction among resident TrtModels
 _use_tick = 0
 _unet_arenas = {}  # (device.type, device.index) -> shared Arena across co-resident UNet TrtModels
-_evicting = 0  # > 0 inside evictable(): loads for PyTorch's UNet and unload_all_models evict engines normally
 _no_free = 0  # > 0 inside _begin()'s sampling_prepare: keeps engines from being evicted while patches apply
 _kept = []  # model tuples appended to keep_loaded by wrap_free_memory
 
@@ -30,18 +29,15 @@ class DoesNotFit(RuntimeError):
     pass
 
 
-class TensorRTUNet:
-    gguf_baked = True
-
-    def parameters(self):
-        return iter(())
+def _arena_key(dev) -> tuple:
+    d = torch.device(dev)
+    return (d.type, common.device_index(d) if d.type == "cuda" else d.index)
 
 
 def unet_arena(dev):
     from ..engine.runner import Arena
 
-    d = torch.device(dev)
-    key = (d.type, d.index)
+    key = _arena_key(dev)
     arena = _unet_arenas.get(key)
     if arena is None:
         arena = _unet_arenas[key] = Arena()
@@ -53,8 +49,7 @@ def release_unet_arena(dev=None):
         for arena in list(_unet_arenas.values()):
             arena.release()
         return
-    d = torch.device(dev)
-    arena = _unet_arenas.get((d.type, d.index))
+    arena = _unet_arenas.get(_arena_key(dev))
     if arena is not None:
         arena.release()
 
@@ -70,34 +65,18 @@ def load_bytes(model: "TrtModel", want_shallow: bool, weights=None) -> int:
     return model.full(want_shallow, model._kept(weights))
 
 
-def obtainable(dev, keep=(), *, engines: bool = True, at_least: int = None) -> int:
-    res = common.reserve()
-    want = None if at_least is None else max(0, at_least) + res
-    return common.obtainable(dev, keep=keep, engines=engines, at_least=want) - res
-
-
 def make_room_evicting(need: int, dev, keep) -> int:
     free = common.make_room(need, dev, keep)
     if free < need:
-        with evictable():
+        with common.evictable():
             free = common.make_room(need, dev, keep)
     return free
-
-
-def free_all(dev, keep, *, soft: bool = False):
-    with evictable():
-        freed = common.inference_mode(common.mm().free_memory)(sys.maxsize // 2, dev, keep_loaded=keep)
-    if soft:
-        common.mm().soft_empty_cache(force=True)
-    else:
-        common.trim()
-    return freed
 
 
 def is_oom(error, failures: int) -> bool:
     from ..engine import runner as engine_mod
 
-    return isinstance(error, torch.cuda.OutOfMemoryError) or gpu.failures() != failures or engine_mod.LOGGER.out_of_memory
+    return engine_mod.is_oom(error, failures)
 
 
 def refit_times(refit: dict) -> str:
@@ -115,7 +94,7 @@ def loaded_entries(*models, engines: bool = False):
         lm for lm in common.mm().current_loaded_models
         if lm.model is not None and (
             (engines and getattr(lm.model, "evicted_last", False))
-            or any(lm.model is m or m.is_clone(lm.model) for m in models)
+            or common.matches_model(lm, models)
         )
     ]
 
@@ -131,16 +110,6 @@ def keeping(*models):
     finally:
         with contextlib.suppress(ValueError):
             _kept.remove(entry)
-
-
-@contextlib.contextmanager
-def evictable():
-    global _evicting
-    _evicting += 1
-    try:
-        yield
-    finally:
-        _evicting -= 1
 
 
 @contextlib.contextmanager
@@ -166,25 +135,33 @@ def hold_entry(prev, *models):
 
 def wrap_free_memory(original):
     # Engines are costliest to bring back, so they go last, LRU-first, and only when evicting them meets memory_required.
-    def free_memory(memory_required, device, keep_loaded=[]):
+    def free_memory(memory_required, device, keep_loaded=[], *args, **kwargs):
         if _no_free:
             return []
-        keep = list(keep_loaded)
+        keep = list(keep_loaded or ())
         if _kept:
             extra = loaded_entries(*(m for group in list(_kept) for m in group))
             keep.extend(lm for lm in extra if lm not in keep)
         mm = common.mm()
         engines = []
         if not getattr(mm, "DISABLE_SMART_MEMORY", False):
-            engines = [lm for lm in mm.current_loaded_models if getattr(lm.model, "evicted_last", False) and lm.device == device and lm not in keep]
-        if not engines or (_evicting and len(engines) <= 1):
-            return original(memory_required, device, keep)
-        unloaded = original(memory_required, device, keep + engines)
+            engines = [
+                lm for lm in mm.current_loaded_models
+                if getattr(lm.model, "evicted_last", False)
+                and (device is None or common.same_device(lm.device, device))
+                and lm not in keep
+            ]
+        evicting = common.is_evicting()
+        if not engines:
+            return original(memory_required, device, keep, *args, **kwargs)
+        unloaded = original(memory_required, device, keep + engines, *args, **kwargs)
+        if device is None:
+            return unloaded
         short = memory_required - mm.get_free_memory(device)
-        if short > 0 and (_evicting or short <= sum(lm.model_loaded_memory() for lm in engines)):
+        if short > 0 and (evicting or short <= sum(lm.model_loaded_memory() for lm in engines)):
             ordered = sorted(engines, key=lambda lm: _use_order.get(getattr(getattr(lm.model, "record", None), "key", None), 0))
             for i in range(1, len(ordered) + 1):
-                unloaded += original(memory_required, device, keep + ordered[i:])
+                unloaded += original(memory_required, device, keep + ordered[i:], *args, **kwargs)
                 if i < len(ordered) and mm.get_free_memory(device) >= memory_required:
                     break
         return unloaded
@@ -216,7 +193,7 @@ def wrap_get_free_memory(original):
 
 def wrap_unload_all(original):
     def unload_all_models(*args, **kwargs):
-        with evictable(), common.on_device():
+        with common.evictable(), common.on_device():
             return original(*args, **kwargs)
 
     return unload_all_models
@@ -228,10 +205,11 @@ class TrtModel(common.ManagedModel):
 
     def __init__(self, record: store.Record):
         self.record = record
-        self.owner = f"{record.arch.label} {record.label} ({record.engine_key})"  # key into gpu.py's per-owner accounting: must be unique
+        # Key into gpu.py's per-owner accounting; must be unique per engine record.
+        self.owner = f"{record.arch.label} {record.label} ({record.engine_key})"
         self.name = f"{record.arch.name} {record.label}"
         self.hacks = record.speed_hacks
-        self.model = TensorRTUNet()
+        self.model = common.DummyModel()
         self.load_device = common.device()
         self.offload_device = torch.device("cpu")
         self.engine = self.shallow = None
@@ -239,10 +217,12 @@ class TrtModel(common.ManagedModel):
         self.shallow_failed = False
         self.weights = None
         self.applied = {}
+        self._applied_fast = {}
         self._sync_seq = 0
         self._plan_bytes = {}
         self._call_bytes_cache = {}
-        self.took = {}  # latent (batch, h, w) -> VRAM TensorRT actually needed to run it, recorded when it didn't fit
+        self._rho_cache = {}
+        self.took = {}  # took_key() tuple -> VRAM TensorRT actually needed, recorded when it didn't fit
         self.keep = True  # whether unloading serializes the engine to RAM first (refits.py)
 
     def _engines(self):
@@ -278,13 +258,13 @@ class TrtModel(common.ManagedModel):
         return gpu.held(self.owner) if self.loaded else self.full(bool(self.hacks and self.want_shallow))
 
     def model_dtype(self):
-        return quant.compute_dtype(self.record.precision)
+        return quant.compute_dtype(self.record.precision, arch=self.record.arch)
 
-    def _drop_shallow(self, *, account: bool = False, grew: int = 0):
+    def _drop_shallow(self, *, account: bool = False, grew: int = 0, mark_failed: bool = True):
         engine = self.shallow
         if account and not gpu.counting(self.owner):
             if gpu.attached():
-                before, prev_extra = gpu.ledger(self.owner), engine.extra
+                before, prev_extra = gpu.ledger(self.owner), engine.total_extra
                 engine.unload()
                 if (base_freed := max(0, before - gpu.ledger(self.owner) - prev_extra)):
                     gpu.unloaded(self.owner, base_freed)
@@ -303,7 +283,11 @@ class TrtModel(common.ManagedModel):
             if grew:
                 gpu.unloaded(self.owner, grew)
         self.applied.pop("shallow", None)
-        self.want_shallow, self.shallow_failed = False, True
+        if hasattr(self, "_applied_fast"):
+            self._applied_fast.pop("shallow", None)
+        self.want_shallow = False
+        if mark_failed:
+            self.shallow_failed = True
 
     def partially_load(self, device, extra_memory=0, force_patch_weights=False):
         from ..engine import runner as engine_mod
@@ -311,7 +295,8 @@ class TrtModel(common.ManagedModel):
         if self.loaded:
             return 0
         temp_weights = self.weights is None
-        if temp_weights:  # loaded by reForge outside a sampling pass: use the loaded checkpoint's weights
+        # Loaded by reForge outside a sampling pass: borrow the loaded checkpoint's weights temporarily.
+        if temp_weights:
             patcher = arch_mod.unet_patcher()
             if patcher is None:
                 raise RuntimeError("no checkpoint to take the engine's weights from")
@@ -331,27 +316,28 @@ class TrtModel(common.ManagedModel):
                     if not attempt:
                         common.make_room(common.padded(need), self.load_device)
                     else:
-                        with evictable():
-                            common.make_room(obtainable(self.load_device), self.load_device)
+                        common.free_all(self.load_device)
                     with gpu.loading(self.owner):
                         engine = self._engines()
                         self.applied = {}
+                        self._applied_fast = {}
                         plan_seconds = self._load("unet", engine, kept)
-                    with gpu.loading(self.owner):
                         refit, more, kept = self._load_engines(kept, retry_oom=not attempt)
                     plan_seconds += more
                     break
                 except Exception as e:
                     past = self.opened
                     if not attempt:
-                        e.__traceback__ = None  # its frames reference what TensorRT allocated for the failed load
+                        common.clear_traceback(e)  # its frames reference what TensorRT allocated for the failed load
                     self._discard()
                     if attempt:
                         raise
-                    ran_out = is_oom(e, failures)
+                    # TRT 11.5 allocates ~0.7 GiB on the first refit outside IGpuAllocator and reports OOM there as
+                    # an API usage error ("Refit + Sparsity"); retry once after freeing all VRAM.
+                    ran_out = is_oom(e, failures) or isinstance(e, engine_mod.RefitFailed)
                     if past and not ran_out and engine_mod.own_allocator(failures, self.owner, e):
                         continue
-                    if gpu.attached() and not ran_out:  # didn't run out: more room won't help
+                    if gpu.attached() and not ran_out:
                         raise
                     logger.info(f"Loading the {self.name} ran out of VRAM with {common.gib(need)} freed ({e}); freeing all there is and trying again.")
             refits.used(self.record.key)
@@ -361,6 +347,8 @@ class TrtModel(common.ManagedModel):
             common.memory(f"after loading the {self.name}")
             return self.model_size()
         finally:
+            if not self.loaded and self.opened:
+                self._discard()
             if temp_weights or not self.loaded:
                 self.weights = None
             if not self.loaded:
@@ -377,10 +365,11 @@ class TrtModel(common.ManagedModel):
             try:
                 plan_seconds += self._load("shallow", self.shallow, kept)
             except Exception as e:
-                if retry_oom and is_oom(e, failures):
+                ran_out = is_oom(e, failures)
+                if retry_oom and ran_out:
                     raise
                 notify(f"Couldn't load the Speed Hacks part of the {self.name}, so it runs without Speed Hacks: {e}")
-                self._drop_shallow()
+                self._drop_shallow(mark_failed=not ran_out)
         refit = self.sync(quiet=True, retry_shallow_oom=retry_oom, keep_act_scales=bool(getattr(self, "_keep_act_scales", False)))
         return refit, plan_seconds, kept
 
@@ -395,6 +384,8 @@ class TrtModel(common.ManagedModel):
     def _load(self, role: str, engine, kept) -> float:
         blob = kept.blobs.get(role) if kept is not None else None
         self.applied.pop(role, None)
+        if hasattr(self, "_applied_fast"):
+            self._applied_fast.pop(role, None)
         if blob is not None:
             with blob.open() as serialized:
                 if serialized is None:
@@ -409,7 +400,8 @@ class TrtModel(common.ManagedModel):
                     except Exception as e:
                         engine.unload()
                         if is_oom(e, failures):
-                            raise  # out of VRAM, not a bad copy: partially_load makes more room and loads it again
+                            # Out of VRAM, not a bad RAM copy: partially_load frees room and reloads it.
+                            raise
                         logger.info(f"Couldn't load the {self.name} from RAM ({e}); loading its plan and refitting it instead.")
                         refits.drop(self.record.key, role)
         return engine.load()
@@ -419,7 +411,7 @@ class TrtModel(common.ManagedModel):
         entry = refits.get(self.record.key)
         if entry is None or weights is None:
             return None
-        wanted = weights.signature
+        wanted = weights.signature_fn()
         if "unet" in entry.blobs and all(wanted(name) == sig for sigs in entry.signatures.values() for name, sig in sigs.items()):
             return entry
         refits.drop(self.record.key)
@@ -498,64 +490,84 @@ class TrtModel(common.ManagedModel):
             return False
 
     def load_shallow(self, *, keep_act_scales: bool = False):
+        from ..engine import runner as engine_mod
+
         if not self.loaded or self.shallow is None or self.shallow.loaded:
             return
         kept = self._kept()
         need = common.padded(self.full(True, kept) - self.full(False, kept))
         make_room_evicting(need, self.load_device, loaded_entries(self))
         start = time.time()
-        load = {}
+        load, failures = {}, gpu.failures()
         try:
             with gpu.loading(self.owner) as load:
                 self._load("shallow", self.shallow, kept)
                 self.sync(quiet=True, drop_shallow=False, keep_act_scales=keep_act_scales)
-        except Exception:
-            self._drop_shallow(grew=load.get("grew", 0))
+        except BaseException as e:
+            ran_out = isinstance(e, Exception) and (is_oom(e, failures) or isinstance(e, engine_mod.RefitFailed))
+            self._drop_shallow(grew=load.get("grew", 0), mark_failed=isinstance(e, Exception) and not ran_out)
             raise
         logger.info(f"Loaded the Speed Hacks part of the {self.name} in {time.time() - start:.1f}s; the engine holds {common.gib(gpu.held(self.owner))} of VRAM with it.")
 
     def detach(self, unpatch_all=True):
         if unpatch_all and self.opened:
-            if self.keep and self.loaded:
-                try:
-                    self._keep()
-                except Exception as e:
-                    logger.warning(f"Couldn't keep the {self.name} in RAM, so loading it again will refit it: {e}")
-            if self.shallow is not None:
-                self.shallow.unload()
-            self.engine.unload()
-            self.applied, self.shallow_failed, self.want_shallow, self.weights = {}, False, False, None
-            self._call_bytes_cache.clear()
-            left = gpu.ledger(self.owner)
-            if left:
-                logger.debug(f"TensorRT still holds {common.gib(left)} of the {self.name}'s VRAM after unloading it.")
-            gpu.forget(self.owner)
-            logger.info(f"Unloaded the {self.name}.")
+            try:
+                if self.keep and self.loaded:
+                    try:
+                        self._keep()
+                    except Exception as e:
+                        logger.warning(f"Couldn't keep the {self.name} in RAM, so loading it again will refit it: {e}")
+            finally:
+                if self.shallow is not None:
+                    self.shallow.unload()
+                self.engine.unload()
+                self.applied, self._applied_fast, self.shallow_failed, self.want_shallow, self.weights = {}, {}, False, False, None
+                self._call_bytes_cache.clear()
+                self._rho_cache.clear()
+                left = gpu.ledger(self.owner)
+                if left:
+                    logger.debug(f"TensorRT still holds {common.gib(left)} of the {self.name}'s VRAM after unloading it.")
+                gpu.forget(self.owner)
+                logger.info(f"Unloaded the {self.name}.")
         return self.model
 
-    def sync(self, quiet=False, retry_shallow_oom: bool = False, drop_shallow: bool = True, keep_act_scales: bool = False):
+    def sync(self, quiet=False, retry_shallow_oom: bool = False, drop_shallow: bool = True, keep_act_scales: bool = False, refresh_params: bool = True):
         from ..engine import runner as engine_mod
 
         weights = self.weights
-        weights.refresh(keep_act_scales=keep_act_scales)
+        weights.refresh(keep_act_scales=keep_act_scales, refresh_params=refresh_params)
+        fast_sig = (weights.base_version, weights.all_patches_signature(), weights._act_scale_signature())
+        applied_fast = getattr(self, "_applied_fast", None)
+        if applied_fast is None:
+            applied_fast = self._applied_fast = {}
         total = None
+        sig_fn = None
         for role, engine in (("unet", self.engine), ("shallow", self.shallow)):
             if engine is None or not engine.loaded:
                 continue
-            wanted = {name: weights.signature(name) for name in engine.weight_names if weights.has(name)}
             applied = self.applied.get(role, {})
+            if applied and applied_fast.get(role) == fast_sig:
+                continue
+            if sig_fn is None:
+                sig_fn = weights.signature_fn()
+            wanted = {name: sig_fn(name) for name in engine.weight_names if weights.has(name)}
             changed = [name for name in wanted if applied.get(name) != wanted[name]]
             if not changed:
+                if applied:
+                    applied_fast[role] = fast_sig
                 continue
             self.applied[role] = {}
-            refits.drop(self.record.key, role)  # the copy kept in RAM holds the old weights
+            applied_fast.pop(role, None)
+            refits.drop(self.record.key, role)
             torch.cuda.current_stream(self.load_device).synchronize()  # no inference in flight while the weights change
-            can_retry_unet = role == "unet" and not gpu.counting(self.owner)
-            if can_retry_unet and len(changed) >= 16 and common.free(self.load_device, at_least=1 << 30) < (1 << 30):
-                # Free evictable non-engines (CLIP/VAE) before a large live refit so GPU staging fits without touching other UNet engines.
-                common.make_room(1 << 30, self.load_device, loaded_entries(self, engines=True))
+            can_retry = not gpu.counting(self.owner)
+            if can_retry and len(changed) >= 16 and common.free(self.load_device, at_least=1 << 30) < (1 << 30):
+                # Free activations and evictable non-engines (CLIP/VAE) before a large live refit so GPU staging fits without touching other UNet engines.
+                engine.release_activations()
+                if common.free(self.load_device, at_least=1 << 30) < (1 << 30):
+                    common.make_room(1 << 30, self.load_device, loaded_entries(self, engines=True))
             seconds, pt_count, dropped = None, 0, False
-            for attempt in (0, 1) if can_retry_unet else (0,):
+            for attempt in (0, 1) if can_retry else (0,):
                 engine_mod.LOGGER.clear()
                 failures = gpu.failures()
                 pt_before = getattr(weights, "passthrough_count", 0)
@@ -564,21 +576,24 @@ class TrtModel(common.ManagedModel):
                     pt_count = getattr(weights, "passthrough_count", 0) - pt_before
                     break
                 except Exception as e:
-                    ran_out = is_oom(e, failures)
-                    if can_retry_unet and ran_out and not attempt:
-                        e.__traceback__ = None
-                        free_all(self.load_device, loaded_entries(self))
+                    oom = is_oom(e, failures)
+                    ran_out = oom or isinstance(e, engine_mod.RefitFailed)
+                    if can_retry and ran_out and not attempt:
+                        common.clear_traceback(e)
+                        engine.release_activations()
+                        common.free_all(self.load_device, loaded_entries(self))
                         continue
                     if role != "shallow" or not drop_shallow or (retry_shallow_oom and ran_out):
                         raise
                     notify(f"Couldn't refit the Speed Hacks part of the {self.name}, so it runs without Speed Hacks: {e}")
-                    e.__traceback__ = None
-                    self._drop_shallow(account=True)
+                    common.clear_traceback(e)
+                    self._drop_shallow(account=True, mark_failed=not ran_out)
                     dropped = True
                     break
             if dropped:
                 continue
             self.applied[role] = wanted
+            self._applied_fast[role] = fast_sig
             refit = {
                 "seconds": seconds,
                 "count": len(changed),
@@ -593,15 +608,10 @@ class TrtModel(common.ManagedModel):
         return total
 
 
-@inference_mode
 def unload(model: TrtModel, keep: bool = True):
-    mm = common.mm()
     model.keep = keep
     try:
-        for i in reversed(range(len(mm.current_loaded_models))):
-            if mm.current_loaded_models[i].model is model:
-                mm.current_loaded_models.pop(i).model_unload()
-        model.detach()
+        common.unregister(model)
     finally:
         model.keep = True
 
@@ -612,9 +622,27 @@ def drop_unloaded(record):
         unload(failed, keep=False)
 
 
+def get_model(key):
+    return _models.get(key)
+
+
+def loaded_models(device=None, *, opened_only: bool = False) -> list:
+    return [
+        m for m in list(_models.values())
+        if (m.opened if opened_only else m.loaded)
+        and (device is None or common.same_device(m.load_device, device))
+    ]
+
+
+def clear_weights(weights):
+    for model in list(_models.values()):
+        if model.weights is weights:
+            model.weights = None
+
+
 def model_for(record: store.Record) -> TrtModel:
     model = _models.get(record.key)
-    if model is None or model.record.meta != record.meta:
+    if model is None or (model.record.meta is not record.meta and model.record.meta != record.meta):
         if model is not None:
             unload(model, keep=False)
             refits.drop(record.key)
@@ -645,6 +673,17 @@ def clear_last_used():
     _last_used.clear()
 
 
+def locked(arch_id: str):
+    return _locked.get(arch_id)
+
+
+def set_locked(arch_id: str, key):
+    if key is None:
+        _locked.pop(arch_id, None)
+    else:
+        _locked[arch_id] = key
+
+
 def release_models(clear_ram_cache: bool = True):
     from ..vae import run as vae_run
 
@@ -654,6 +693,7 @@ def release_models(clear_ram_cache: bool = True):
     release_unet_arena()
     _unet_arenas.clear()
     _last_used.clear()
+    _locked.clear()
     _use_order.clear()
     vae_run.release_all()
     if clear_ram_cache:
@@ -667,12 +707,18 @@ def release_models(clear_ram_cache: bool = True):
 def unload_inactive():
     from ..vae import run as vae_run
 
+    freed = False
     for model in list(_models.values()):
         if model.opened:
             unload(model, keep=False)
-    vae_run.release_all()
+            freed = True
+    freed = bool(vae_run.release_all()) or freed
     refits.clear()
     staging.trim_pin_pool(force=True)
+    if freed:
+        release_unet_arena()
+        gpu.promote_pool(flush=True)
+        common.mm().soft_empty_cache(force=True)
 
 
 def memory_snapshot() -> dict:

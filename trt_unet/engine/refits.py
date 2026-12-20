@@ -21,7 +21,7 @@ from ..common import gib, logger
 
 FLOOR = 0.05
 READS = 5  # retries reading OS memory counts before keeping anyway
-INTERVAL = 2.0  # seconds between commit-limit checks while engines are kept
+INTERVAL = 2.0
 PAGE = mmap.PAGESIZE
 CHUNK = 64 << 20  # Linux releases each CHUNK via MADV_FREE as it's copied
 _FILL_SUB = 8 << 20  # L3-friendly sub-chunk for parallel memcpy + page-marking
@@ -39,7 +39,7 @@ _WORK_POOL = None
 _WORK_POOL_LOCK = threading.Lock()
 
 
-def _work_pool():
+def work_pool():
     global _WORK_POOL
     if _WORK_POOL is None:
         with _WORK_POOL_LOCK:
@@ -48,6 +48,22 @@ def _work_pool():
                     max_workers=_fill_workers(), thread_name_prefix="trt-refit-work"
                 )
     return _WORK_POOL
+
+
+def _run_spans(start: int, end: int, step: int, fn, *, parallel: bool, on_finally=None) -> bool:
+    if not parallel:
+        return fn((start, end)) is not False
+    pool = work_pool()
+    fs = []
+    try:
+        for a in range(start, end, step):
+            fs.append(pool.submit(fn, (a, min(a + step, end))))
+        return all(f.result() is not False for f in fs)
+    finally:
+        if on_finally is not None:
+            on_finally()
+        if fs:
+            concurrent.futures.wait(fs)
 
 
 class _Memory:
@@ -60,6 +76,8 @@ class _Memory:
         self._fill_done.set()
         self._give_done = threading.Event()
         self._give_done.set()
+        self._open_done = threading.Event()
+        self._open_done.set()
         self._fill_error = None
 
     def _can_async_give(self) -> bool:
@@ -69,6 +87,8 @@ class _Memory:
         with self._state:
             self._fill_error = None
             self._fill_done.clear()
+            with _pending_lock:
+                _pending_fills.add(self)
 
     def _end_fill(self, error=None) -> bool:
         # Records fill result and releases failed/doomed memory while keeping _fill_done unset so waiters wait until
@@ -92,24 +112,12 @@ class _Memory:
         self._give_done.wait()
 
     def _fill_chunks(self, total: int, copy_span, after_chunk=None) -> bool:
-        workers = _fill_workers() if total >= (16 << 20) else 1
-        pool = _work_pool() if workers > 1 else None
+        parallel = total >= (16 << 20) and _fill_workers() > 1
         for start in range(0, total, CHUNK):
             if self._doomed:
                 return False
             end = min(start + CHUNK, total)
-            if pool is None:
-                copy_span((start, end))
-            else:
-                fs = []
-                try:
-                    for s in range(start, end, _FILL_SUB):
-                        fs.append(pool.submit(copy_span, (s, min(s + _FILL_SUB, end))))
-                    for f in fs:
-                        f.result()
-                finally:
-                    if fs:
-                        concurrent.futures.wait(fs)
+            _run_spans(start, end, _FILL_SUB, copy_span, parallel=parallel)
             if after_chunk is not None:
                 after_chunk(start, end)
         return not self._doomed
@@ -119,8 +127,9 @@ class _Memory:
         while True:
             self._fill_done.wait()
             self._give_done.wait()
+            self._open_done.wait()
             with self._state:
-                if not self._fill_done.is_set() or not self._give_done.is_set():
+                if self._open or not self._fill_done.is_set() or not self._give_done.is_set():
                     continue
                 try:
                     whole = not self._freed and not self._doomed and self._fill_error is None and self._take()
@@ -130,24 +139,36 @@ class _Memory:
                 if not whole:
                     self._release()
                 self._open = whole
+                if whole:
+                    self._open_done.clear()
                 break
         if not whole:
             yield None
             return
-        full = self._view()
-        data = full[: self.nbytes]
+        full = data = None
         try:
+            full = self._view()
+            data = full[: self.nbytes]
             yield data
         finally:
-            data.release()
-            full.release()
+            released = True
+            for mv in (data, full):
+                if mv is None:
+                    continue
+                try:
+                    mv.release()
+                except BufferError:
+                    released = False
             run_async = False
             with self._state:
                 self._open = False
-                if self._doomed:
-                    self._release()
+                self._open_done.set()
+                if not released or self._doomed:
+                    self._release(can_unmap=released)
                 elif self._can_async_give():
                     self._give_done.clear()
+                    with _pending_lock:
+                        _pending_fills.add(self)
                     run_async = True
                 elif not self._give():
                     self._release()
@@ -155,7 +176,6 @@ class _Memory:
                 _schedule_give(self)
 
     def free(self):
-        # Memory that's open, filling, or giving is freed when that operation exits.
         with self._state:
             if self._open or not self._fill_done.is_set() or not self._give_done.is_set():
                 self._doomed = True
@@ -251,18 +271,10 @@ class _LinuxMemory(_Memory):
             return True
 
         try:
-            if workers <= 1:
-                return take_span((0, n_pages))
-            chunk = (n_pages + workers - 1) // workers
-            fs = []
-            try:
-                for a in range(0, n_pages, chunk):
-                    fs.append(_work_pool().submit(take_span, (a, min(a + chunk, n_pages))))
-                return all(f.result() for f in fs)
-            finally:
-                aborted[0] = True
-                if fs:
-                    concurrent.futures.wait(fs)
+            return _run_spans(
+                0, n_pages, (n_pages + workers - 1) // workers, take_span,
+                parallel=workers > 1, on_finally=lambda: aborted.__setitem__(0, True),
+            )
         finally:
             del words, saved
 
@@ -283,18 +295,7 @@ class _LinuxMemory(_Memory):
         try:
             if self._doomed:
                 return False
-            if workers <= 1:
-                ok = mark((0, n_pages))
-            else:
-                chunk = (n_pages + workers - 1) // workers
-                fs = []
-                try:
-                    for a in range(0, n_pages, chunk):
-                        fs.append(_work_pool().submit(mark, (a, min(a + chunk, n_pages))))
-                    ok = all(f.result() for f in fs)
-                finally:
-                    if fs:
-                        concurrent.futures.wait(fs)
+            ok = _run_spans(0, n_pages, (n_pages + workers - 1) // workers, mark, parallel=workers > 1)
             if not ok or self._doomed:
                 return False
             self._map.madvise(_MADV_FREE)
@@ -307,7 +308,7 @@ class _LinuxMemory(_Memory):
     def _view(self):
         return memoryview(self._map)
 
-    def _release(self):
+    def _release(self, can_unmap: bool = True):
         if self._freed:
             return
         self._freed = True
@@ -334,16 +335,15 @@ class _LinuxMemory(_Memory):
             return None
         finally:
             mv.release()
-        return int(np.count_nonzero(np.frombuffer(buf, dtype=np.uint64) >> np.uint64(63))) * PAGE  # bit 63: present
+        return int(np.count_nonzero(np.frombuffer(buf, dtype=np.int64) < 0)) * PAGE  # bit 63 (sign bit): present
 
     def resident(self) -> int:
         if self.freed or self._open or not self._fill_done.is_set() or not self._give_done.is_set() or not self.pagemap:
             return super().resident()
         present = self._pagemap_present()
-        if present is None:
-            _LinuxMemory.pagemap = False
-            return self.size
-        return present
+        if self.freed:
+            return 0
+        return self.size if present is None else present
 
 
 class _MemoryStatus(ctypes.Structure):
@@ -417,11 +417,12 @@ class _WindowsMemory(_Memory):
     def _give(self) -> bool:
         return _kernel32().OfferVirtualMemory(self._address, self.size, _OFFER_PRIORITY) == 0
 
-    def _release(self):
+    def _release(self, can_unmap: bool = True):
         if not self._freed:
             self._freed = True
-            if getattr(self, "_address", None):
-                _kernel32().VirtualFree(self._address, 0, 0x8000)  # MEM_RELEASE
+            addr, self._address = getattr(self, "_address", None), None
+            if addr and can_unmap:
+                _kernel32().VirtualFree(addr, 0, 0x8000)  # MEM_RELEASE
 
     def __del__(self):
         with contextlib.suppress(Exception):
@@ -433,6 +434,20 @@ def _libc():
     libc = ctypes.CDLL(None)
     libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
     return libc
+
+
+def hint_hugepage(t):
+    if not sys.platform.startswith("linux") or not t.is_cpu:
+        return
+    with contextlib.suppress(Exception):
+        libc = _libc()
+        if not hasattr(libc, "madvise"):
+            return
+        ptr, nbytes = t.data_ptr(), t.numel() * t.element_size()
+        start = (ptr + PAGE - 1) & ~(PAGE - 1)
+        end = (ptr + nbytes) & ~(PAGE - 1)
+        if end > start:
+            libc.madvise(start, end - start, _MADV_HUGEPAGE)
 
 
 @functools.lru_cache(maxsize=1)
@@ -500,6 +515,7 @@ _kept = {}
 _uses = {}  # engine key -> (load count at previous load, load count at latest load); see _may_go
 _count = 0
 _lock = threading.RLock()
+_pending_lock = threading.Lock()  # leaf lock solely for _pending_fills (never nests another lock)
 _watcher = None
 _fill_exec = None
 _pending_fills = set()
@@ -581,7 +597,7 @@ def _give_back():
 
 
 def _wait_pending():
-    with _lock:
+    with _pending_lock:
         pending = list(_pending_fills)
     for m in pending:
         m.wait_fill()
@@ -595,10 +611,6 @@ def _get_fill_exec():
 
 
 def _schedule_give(memory: _Memory):
-    with _lock:
-        executor = _get_fill_exec()
-        _pending_fills.add(memory)
-
     def _run():
         ok = False
         try:
@@ -607,14 +619,16 @@ def _schedule_give(memory: _Memory):
         except Exception:
             ok = False
         finally:
-            with _lock:
-                _pending_fills.discard(memory)
             with memory._state:
                 if memory._doomed or not ok:
                     memory._release()
                 memory._give_done.set()
+            with _pending_lock:
+                _pending_fills.discard(memory)
 
     try:
+        with _lock:
+            executor = _get_fill_exec()
         executor.submit(_run)
     except BaseException:
         _run()
@@ -632,9 +646,6 @@ def store_async(source, on_error=None):
         _give_back()
         raise
     memory.start_fill()
-    with _lock:
-        executor = _get_fill_exec()
-        _pending_fills.add(memory)
 
     def _run():
         nonlocal source
@@ -653,19 +664,21 @@ def store_async(source, on_error=None):
                     with contextlib.suppress(Exception):
                         on_error(err, memory)
             finally:
-                with _lock:
-                    _pending_fills.discard(memory)
                 memory._complete_fill()
+                with _pending_lock:
+                    _pending_fills.discard(memory)
 
     try:
+        with _lock:
+            executor = _get_fill_exec()
         executor.submit(_run)
     except BaseException:
-        with _lock:
-            _pending_fills.discard(memory)
         source = None
         _give_back()
         memory._end_fill(RuntimeError("couldn't schedule background RAM fill"))
         memory._complete_fill()
+        with _pending_lock:
+            _pending_fills.discard(memory)
         raise
     return memory
 
@@ -719,6 +732,7 @@ def resident() -> int:
 def snapshot() -> dict:
     with _lock:
         items = [(k, entry.label, entry.nbytes, list(entry.blobs.values())) for k, entry in _kept.items()]
+    with _pending_lock:
         pending = len(_pending_fills)
     entries = []
     logical_total = resident_total = 0
@@ -768,7 +782,6 @@ def room(nbytes: int, key: str = None) -> bool:
     def fits(ram: int, commit) -> bool:
         return ram - need >= floor and (commit is None or commit[0] - 2 * nbytes >= FLOOR * commit[1])
 
-    dropped = []
     with _lock:
         if kind is _WindowsMemory:
             supply -= sum(entry.nbytes for entry in _kept.values())  # Windows can count offered memory as available
@@ -777,12 +790,16 @@ def room(nbytes: int, key: str = None) -> bool:
             if commit is not None:
                 _last["commit"] = commit
             return True
-        others = [k for k in _kept if k != key and _may_go(k, key)]
-        gains = {k: (_kept[k].resident() if kind is _LinuxMemory else _kept[k].nbytes, _kept[k].nbytes) for k in others}
-        _last.update(need=need, supply=supply, floor=floor, others=sum(ram for ram, _ in gains.values()))
+        candidates = [(k, _kept[k]) for k in _kept if k != key and _may_go(k, key)]
+    # Read /proc/self/pagemap outside _lock so concurrent lookups/evictions aren't blocked by multi-MiB scans.
+    gains = {k: (entry.resident() if kind is _LinuxMemory else entry.nbytes, entry.nbytes) for k, entry in candidates}
+    dropped = []
+    with _lock:
+        others = [k for k, entry in candidates if _kept.get(k) is entry]
+        _last.update(need=need, supply=supply, floor=floor, others=sum(gains[k][0] for k in others))
         if commit is not None:
             _last["commit"] = commit
-        everything = (commit[0] + sum(c for _, c in gains.values()), commit[1]) if commit is not None else None
+        everything = (commit[0] + sum(gains[k][1] for k in others), commit[1]) if commit is not None else None
         if not fits(supply + _last["others"], everything):
             return False
         while not fits(supply, commit) and others:

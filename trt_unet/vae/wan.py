@@ -1,7 +1,6 @@
-# Single-frame (T == 1) 2D TensorRT adapter for WanVAE (Anima, Qwen-Image, Krea 2) and Qwen2DVAE.
-# Maps both 3D CausalConv3d (T==1 last temporal slice) and native 2D Qwen2DVAE weights onto one canonical
-# 2D architecture so both share TRT engines on disk and run bit-exact whole or overlapping halo-strip
-# decode/encode through the exact same pre/post engine pair (zero extra strip .plan files).
+# Single-frame (T == 1) 2D TensorRT adapter for WanVAE (Anima, Qwen-Image, Krea 2), Qwen2DVAE, and Wan22VAE (Qwen2.1).
+# Maps 3D CausalConv3d (T==1 last temporal slice) and native 2D Qwen2DVAE weights onto canonical 2D architectures
+# so both run bit-exact whole or overlapping halo-strip decode/encode through the pre/post engine pair.
 import contextlib
 import hashlib
 import json
@@ -61,49 +60,58 @@ def _padding_map(fsm, encoding: bool = False, *, ignore_circular: bool = False) 
 def _check_side(fsm, sub, dim_mult: list, base_dim, encoding: bool) -> str:
     role = "encoder" if encoding else "decoder"
     err = f"an unusual {role}"
-    is_w22 = _is_wan22(fsm)
-    if _is_3d(fsm):
-        conv_attr, seq_attr = ("conv1", "downsamples") if encoding else ("conv2", "upsamples")
-        if not (hasattr(fsm, conv_attr) and all(hasattr(sub, a) for a in ("conv1", "middle", seq_attr, "head"))):
-            return err
-        if len(sub.middle) != 3 or len(sub.head) != 3 or getattr(sub.conv1.weight, "ndim", 0) != 5:
-            return err
-        if is_w22:
-            ps = getattr(fsm, "patch_size", 1)
-            if not common.is_int(ps, 1):
-                return "an unusual Wan22 VAE" if not encoding else err
-            if len(getattr(sub, seq_attr)) != len(dim_mult):
+    try:
+        is_w22 = _is_wan22(fsm)
+        if _is_3d(fsm):
+            conv_attr, seq_attr = ("conv1", "downsamples") if encoding else ("conv2", "upsamples")
+            if not (getattr(fsm, conv_attr, None) is not None and all(getattr(sub, a, None) is not None for a in ("conv1", "middle", seq_attr, "head"))):
                 return err
-            raw_ch = int(sub.conv1.in_channels if encoding else sub.head[-1].out_channels)
-            if raw_ch % (ps * ps) != 0 or (raw_ch // (ps * ps)) not in (3, 4):
+            if len(sub.middle) != 3 or len(sub.head) != 3 or getattr(sub.conv1.weight, "ndim", 0) != 5:
                 return err
-            t_attr = "temporal_downsample" if encoding else "temporal_upsample"
-            t_flags = list(getattr(sub, t_attr, getattr(fsm, t_attr, ())) or ())
-            if encoding:
-                dims = [int(base_dim) * int(u) for u in [1] + dim_mult]
-                for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
-                    ft = 2 if (i < len(t_flags) and bool(t_flags[i])) else 1
-                    fs = 2 if i != len(dim_mult) - 1 else 1
-                    if (in_d * ft * fs * fs) % out_d != 0:
-                        return err
-            else:
-                dims = [int(base_dim) * int(u) for u in [dim_mult[-1]] + dim_mult[::-1]]
-                for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
-                    if i != len(dim_mult) - 1:
+            if is_w22:
+                ps = getattr(fsm, "patch_size", 1)
+                if not common.is_int(ps, 1):
+                    return "an unusual Wan22 VAE" if not encoding else err
+                if len(getattr(sub, seq_attr)) != len(dim_mult):
+                    return err
+                raw_ch = int(sub.conv1.in_channels if encoding else sub.head[-1].out_channels)
+                if raw_ch % (ps * ps) != 0 or (raw_ch // (ps * ps)) not in (3, 4):
+                    return err
+                t_attr = "temporal_downsample" if encoding else "temporal_upsample"
+                t_flags = list(getattr(sub, t_attr, getattr(fsm, t_attr, ())) or ())
+                if encoding:
+                    dims = [int(base_dim) * int(u) for u in [1] + dim_mult]
+                    for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
                         ft = 2 if (i < len(t_flags) and bool(t_flags[i])) else 1
-                        if (out_d * ft * 4) % in_d != 0:
+                        fs = 2 if i != len(dim_mult) - 1 else 1
+                        if (in_d * ft * fs * fs) % out_d != 0:
                             return err
-        elif encoding and int(sub.conv1.in_channels) not in (3, 4):
+                else:
+                    dims = [int(base_dim) * int(u) for u in [dim_mult[-1]] + dim_mult[::-1]]
+                    for i, (in_d, out_d) in enumerate(zip(dims[:-1], dims[1:])):
+                        if i != len(dim_mult) - 1:
+                            ft = 2 if (i < len(t_flags) and bool(t_flags[i])) else 1
+                            if (out_d * ft * 4) % in_d != 0:
+                                return err
+            elif encoding and int(sub.conv1.in_channels) not in (3, 4):
+                return err
+            return ""
+        conv_2d, blocks_2d = ("quant_conv", "down_blocks") if encoding else ("post_quant_conv", "up_blocks")
+        if not (getattr(fsm, conv_2d, None) is not None and all(getattr(sub, a, None) is not None for a in ("conv_in", "mid_block", blocks_2d, "norm_out", "conv_out"))):
+            return err
+        if len(getattr(sub.mid_block, "attentions", ())) != 1 or len(getattr(sub.mid_block, "resnets", ())) != 2:
+            return err
+        if encoding and int(sub.conv_in.in_channels) not in (3, 4):
             return err
         return ""
-    conv_2d, blocks_2d = ("quant_conv", "down_blocks") if encoding else ("post_quant_conv", "up_blocks")
-    if not (hasattr(fsm, conv_2d) and all(hasattr(sub, a) for a in ("conv_in", "mid_block", blocks_2d, "norm_out", "conv_out"))):
+    except (AttributeError, IndexError, TypeError):
         return err
-    if len(getattr(sub.mid_block, "attentions", ())) != 1 or len(getattr(sub.mid_block, "resnets", ())) != 2:
-        return err
-    if encoding and int(sub.conv_in.in_channels) not in (3, 4):
-        return err
-    return ""
+
+
+def _base_dim(fsm, sub):
+    if _is_wan22(fsm):
+        return getattr(sub, "dim", getattr(fsm, "dim", None))
+    return getattr(fsm, "dim", None) if _is_3d(fsm) else getattr(fsm, "base_dim", None)
 
 
 def unsupported(vae) -> str:
@@ -119,7 +127,7 @@ def unsupported(vae) -> str:
     d = getattr(fsm, "decoder", None)
     if d is None or _has_norm_bias(d):
         return "an unusual decoder"
-    base_dim = getattr(d, "dim", None) if is_w22 else (getattr(fsm, "dim", None) if _is_3d(fsm) else getattr(fsm, "base_dim", None))
+    base_dim = _base_dim(fsm, d)
     if not (common.is_int(base_dim, 1) and common.is_int(getattr(fsm, "z_dim", None), 1) and common.is_int(getattr(fsm, "num_res_blocks", None), 1)):
         return "an unusual Wan/Qwen VAE"
     if any(k for k, v in (getattr(getattr(vae, "patcher", None), "patches", None) or {}).items() if v):
@@ -139,7 +147,7 @@ def encoder_unsupported(vae) -> str:
         return "an unusual encoder"
     if _padding_map(fsm, encoding=True, ignore_circular=True):
         return "non-zero conv padding"
-    base_dim = getattr(e, "dim", getattr(fsm, "dim", None)) if _is_wan22(fsm) else None
+    base_dim = _base_dim(fsm, e) if _is_wan22(fsm) else None
     if _is_wan22(fsm) and not common.is_int(base_dim, 1):
         return "an unusual encoder"
     return _check_side(fsm, e, list(fsm.dim_mult), base_dim, encoding=True)
@@ -150,40 +158,30 @@ def _config(vae, encoding: bool = False) -> dict:
     sub = fsm.encoder if encoding else fsm.decoder
     ch_mult = [int(x) for x in fsm.dim_mult]
     z_dim = int(fsm.z_dim)
-    is_w22, is_3d = _is_wan22(fsm), _is_3d(fsm)
-    if is_w22:
-        ps = int(getattr(fsm, "patch_size", 1))
-        base_dim = int(getattr(sub, "dim", getattr(fsm, "dim", None))) if encoding else int(sub.dim)
-        t_attr = "temporal_downsample" if encoding else "temporal_upsample"
-        cfg = {
-            "kind": "wan22",
-            "ch": base_dim,
-            "ch_mult": ch_mult,
-            "num_res_blocks": int(fsm.num_res_blocks),
-            "latent_channels": z_dim,
-            "patch_size": ps,
-            "scale": (2 ** (len(ch_mult) - 1)) * ps,
-            t_attr: [bool(x) for x in getattr(sub, t_attr, getattr(fsm, t_attr, ()))],
-            "mid_channels": base_dim * ch_mult[-1],
-        }
-        if encoding:
-            cfg.update(in_channels=int(sub.conv1.in_channels) // (ps * ps), moments=z_dim * 2)
-        else:
-            cfg["out_ch"] = int(sub.head[-1].out_channels) // (ps * ps)
-        return cfg
-    base_dim = int(fsm.dim if is_3d else fsm.base_dim)
+    is_w22 = _is_wan22(fsm)
+    is_3d = _is_3d(fsm)
+    ps = int(getattr(fsm, "patch_size", 1)) if is_w22 else 1
+    base_dim = int(_base_dim(fsm, sub))
     cfg = {
-        "kind": "wan2d",
+        "kind": "wan22" if is_w22 else "wan2d",
         "ch": base_dim,
         "ch_mult": ch_mult,
         "num_res_blocks": int(fsm.num_res_blocks),
         "latent_channels": z_dim,
         "mid_channels": base_dim * ch_mult[-1],
     }
+    if is_w22:
+        t_attr = "temporal_downsample" if encoding else "temporal_upsample"
+        cfg.update(
+            patch_size=ps,
+            scale=(2 ** (len(ch_mult) - 1)) * ps,
+            **{t_attr: [bool(x) for x in (getattr(sub, t_attr, getattr(fsm, t_attr, ())) or ())]},
+        )
     if encoding:
-        cfg.update(in_channels=int(sub.conv1.in_channels if is_3d else sub.conv_in.in_channels), moments=z_dim * 2)
+        in_ch = int(sub.conv1.in_channels if is_3d else sub.conv_in.in_channels) // (ps * ps)
+        cfg.update(in_channels=in_ch, moments=z_dim * 2)
     else:
-        cfg["out_ch"] = int(sub.head[-1].out_channels if is_3d else sub.conv_out.out_channels)
+        cfg["out_ch"] = int(sub.head[-1].out_channels if is_3d else sub.conv_out.out_channels) // (ps * ps)
     return cfg
 
 
@@ -560,56 +558,32 @@ def weight_map(fsm, encoding: bool = False, *, state: dict = None) -> dict:
     mult = list(fsm.dim_mult)
     n_res = int(fsm.num_res_blocks)
     is_w22 = _is_wan22(fsm)
-    if encoding:
-        out["encoder.conv_in.weight"] = "encoder.conv1.weight"
-        out["encoder.conv_in.bias"] = "encoder.conv1.bias"
-        if is_w22:
-            for i in range(len(mult)):
-                for j in range(n_res):
-                    _map_resblock(out, f"encoder.down_blocks.{i}.resnets.{j}", f"encoder.downsamples.{i}.downsamples.{j}", state)
-                if i != len(mult) - 1:
-                    out[f"encoder.down_blocks.{i}.downsampler.resample.1.weight"] = f"encoder.downsamples.{i}.downsamples.{n_res}.resample.1.weight"
-                    out[f"encoder.down_blocks.{i}.downsampler.resample.1.bias"] = f"encoder.downsamples.{i}.downsamples.{n_res}.resample.1.bias"
-        else:
-            idx = 0
-            for i in range(len(mult)):
-                for _ in range(n_res):
-                    _map_resblock(out, f"encoder.down_blocks.{idx}", f"encoder.downsamples.{idx}", state)
-                    idx += 1
-                if i != len(mult) - 1:
-                    out[f"encoder.down_blocks.{idx}.resample.1.weight"] = f"encoder.downsamples.{idx}.resample.1.weight"
-                    out[f"encoder.down_blocks.{idx}.resample.1.bias"] = f"encoder.downsamples.{idx}.resample.1.bias"
-                    idx += 1
-        _map_resblock(out, "encoder.mid_block.resnets.0", "encoder.middle.0", state)
-        _map_attn(out, "encoder.mid_block.attentions.0", "encoder.middle.1")
-        _map_resblock(out, "encoder.mid_block.resnets.1", "encoder.middle.2", state)
-        out["encoder.norm_out.gamma"] = "encoder.head.0.gamma"
-        out["encoder.conv_out.weight"] = "encoder.head.2.weight"
-        out["encoder.conv_out.bias"] = "encoder.head.2.bias"
-        out["quant_conv.weight"] = "conv1.weight"
-        out["quant_conv.bias"] = "conv1.bias"
-    else:
-        out["post_quant_conv.weight"] = "conv2.weight"
-        out["post_quant_conv.bias"] = "conv2.bias"
-        out["decoder.conv_in.weight"] = "decoder.conv1.weight"
-        out["decoder.conv_in.bias"] = "decoder.conv1.bias"
-        _map_resblock(out, "decoder.mid_block.resnets.0", "decoder.middle.0", state)
-        _map_attn(out, "decoder.mid_block.attentions.0", "decoder.middle.1")
-        _map_resblock(out, "decoder.mid_block.resnets.1", "decoder.middle.2", state)
-        u_idx = 0
-        for i in range(len(mult)):
-            for j in range(n_res + 1):
-                src = f"decoder.upsamples.{i}.upsamples.{j}" if is_w22 else f"decoder.upsamples.{u_idx}"
-                _map_resblock(out, f"decoder.up_blocks.{i}.resnets.{j}", src, state)
-                u_idx += 1
-            if i != len(mult) - 1:
-                src = f"decoder.upsamples.{i}.upsamples.{n_res + 1}" if is_w22 else f"decoder.upsamples.{u_idx}"
-                out[f"decoder.up_blocks.{i}.upsamplers.0.resample.1.weight"] = f"{src}.resample.1.weight"
-                out[f"decoder.up_blocks.{i}.upsamplers.0.resample.1.bias"] = f"{src}.resample.1.bias"
-                u_idx += 1
-        out["decoder.norm_out.gamma"] = "decoder.head.0.gamma"
-        out["decoder.conv_out.weight"] = "decoder.head.2.weight"
-        out["decoder.conv_out.bias"] = "decoder.head.2.bias"
+    side = "encoder" if encoding else "decoder"
+    qc_dst, qc_src = ("quant_conv", "conv1") if encoding else ("post_quant_conv", "conv2")
+    for dst, src in ((f"{side}.conv_in", f"{side}.conv1"), (f"{side}.conv_out", f"{side}.head.2"), (qc_dst, qc_src)):
+        out[f"{dst}.weight"], out[f"{dst}.bias"] = f"{src}.weight", f"{src}.bias"
+    out[f"{side}.norm_out.gamma"] = f"{side}.head.0.gamma"
+    _map_resblock(out, f"{side}.mid_block.resnets.0", f"{side}.middle.0", state)
+    _map_attn(out, f"{side}.mid_block.attentions.0", f"{side}.middle.1")
+    _map_resblock(out, f"{side}.mid_block.resnets.1", f"{side}.middle.2", state)
+    n_blk = n_res if encoding else (n_res + 1)
+    blk_dir = "down" if encoding else "up"
+    idx = 0
+    for i in range(len(mult)):
+        for j in range(n_blk):
+            src = f"{side}.{blk_dir}samples.{i}.{blk_dir}samples.{j}" if is_w22 else f"{side}.{blk_dir}samples.{idx}"
+            dst = f"{side}.{blk_dir}_blocks.{idx}" if (encoding and not is_w22) else f"{side}.{blk_dir}_blocks.{i}.resnets.{j}"
+            _map_resblock(out, dst, src, state)
+            idx += 1
+        if i != len(mult) - 1:
+            src = f"{side}.{blk_dir}samples.{i}.{blk_dir}samples.{n_blk}" if is_w22 else f"{side}.{blk_dir}samples.{idx}"
+            if encoding:
+                dst = f"encoder.down_blocks.{i}.downsampler" if is_w22 else f"encoder.down_blocks.{idx}"
+            else:
+                dst = f"decoder.up_blocks.{i}.upsamplers.0"
+            out[f"{dst}.resample.1.weight"] = f"{src}.resample.1.weight"
+            out[f"{dst}.resample.1.bias"] = f"{src}.resample.1.bias"
+            idx += 1
     return {k: v for k, v in out.items() if v in state}
 
 
@@ -643,14 +617,12 @@ def scaled_bias(canonical_name: str) -> bool:
     return canonical_name.endswith(".bias") and canonical_name not in _UNSCALED_BIASES and not canonical_name.endswith(".to_qkv.bias")
 
 
-def extract_weight(tensor: torch.Tensor, canonical_name: str, device=None, scale: float = 1.0) -> torch.Tensor:
+def extract_weight(tensor: torch.Tensor, canonical_name: str, scale: float = 1.0) -> torch.Tensor:
     t = tensor.data
     if t.ndim == 5:
         t = t[:, :, -1, :, :].contiguous()
     elif canonical_name.endswith(".gamma") and t.ndim == 4:
         t = t.squeeze(-1).contiguous()
-    if device is not None:
-        t = t.to(device)
     return t.float() * scale if scale != 1.0 and scaled_bias(canonical_name) else t
 
 

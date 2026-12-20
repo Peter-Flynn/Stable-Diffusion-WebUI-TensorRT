@@ -13,7 +13,7 @@ class TensorRT(scripts.Script):
         return "TensorRT"
 
     def show(self, is_img2img):
-        return scripts.AlwaysVisible
+        return scripts.AlwaysVisible if _INSTALLED else False
 
     def process(self, p, *args):
         if _INSTALLED:

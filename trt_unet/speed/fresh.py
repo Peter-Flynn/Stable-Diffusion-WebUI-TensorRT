@@ -46,11 +46,16 @@ def _sampling_cache_key(model_sampling, device):
         sig_key = None
         if isinstance(sig, torch.Tensor) and sig.numel() > 0:
             flat = sig.detach().reshape(-1)
-            sig_key = (flat.numel(), float(flat[0]), float(flat[flat.numel() // 2]), float(flat[-1]))
+            n = flat.numel()
+            idx = flat.new_tensor([0, n // 2, n - 1], dtype=torch.long)
+            sig_key = (n, *flat.index_select(0, idx).float().cpu().tolist())
         return (
             type(model_sampling),
             lo,
             hi,
+            getattr(model_sampling, "prediction_type", None),
+            getattr(model_sampling, "zsnr", None),
+            getattr(model_sampling, "beta_schedule", None),
             getattr(model_sampling, "shift", None),
             getattr(model_sampling, "multiplier", None),
             getattr(model_sampling, "sigma_data", None),
@@ -69,7 +74,9 @@ def tables(model_sampling, device) -> torch.Tensor:
         hit = _TABLES_CACHE.get(key)
         if hit is not None:
             return hit
-    lo, hi = float(model_sampling.sigma_min), float(model_sampling.sigma_max)
+    lo, hi = max(float(model_sampling.sigma_min), 1e-6), float(model_sampling.sigma_max)
+    if not (hi > lo):
+        raise RuntimeError(f"{type(model_sampling).__name__} has invalid sigma range [{lo}, {hi}]")
     grid = torch.linspace(math.log(lo / 2), math.log(hi * 2), GRID, dtype=torch.float64)
     sigma = grid.exp().float().to(device)
     ones, zeros = torch.ones(GRID, 1, device=device), torch.zeros(GRID, 1, device=device)
@@ -84,7 +91,7 @@ def tables(model_sampling, device) -> torch.Tensor:
     alpha = columns[-1]
     valid = alpha >= LATENT
     ratio = grid[valid] - alpha[valid].log()
-    if not bool((ratio[1:] > ratio[:-1]).all()):
+    if int(valid.sum()) < 2 or not bool((ratio[1:] > ratio[:-1]).all()):
         raise RuntimeError(f"{type(model_sampling).__name__}'s noise to latent ratio doesn't rise with sigma")
     inverse = torch.linspace(float(ratio[0]), float(ratio[-1]), GRID, dtype=torch.float64)
     at = torch.from_numpy(numpy.interp(inverse.numpy(), ratio.numpy(), grid[valid].exp().numpy()))
@@ -97,7 +104,6 @@ def tables(model_sampling, device) -> torch.Tensor:
 
 
 def _lookup(grid, rows, value):
-    # rows at each value, linear in log value between the points of grid (log values, evenly spaced)
     position = ((value.log() - grid[0]) / (grid[1] - grid[0])).clamp(0, GRID - 1.001)
     index = position.floor()
     weight = position - index
@@ -164,7 +170,6 @@ def shallow(run, sample, timesteps, inputs: dict):
     white = _white(noise)
     below = (variance < CEILING * s2) & (alpha >= LATENT)
     share = excess / s2
-    # A negligible residual (deterministic samplers) runs the plain shallow UNet, at the sampler's own timestep
     negligible = share <= NOISY
     apply = consistent & white & below & ~negligible
     # When N is nearly all of x's noise (a long wait with an ancestral sampler), x - N is close to the previous
@@ -223,6 +228,29 @@ def input_shapes(unet_shapes: dict, channels: int) -> dict:
     return shapes
 
 
+def untracked_inputs(tables_t: torch.Tensor, channels: int, sample: torch.Tensor, cache: dict = None) -> dict:
+    # One image of zeros, which every UNet row is a block of: the rows fail the gate, so shallow() returns the plain
+    # shallow UNet's output, after fitting that one image rather than one per row.
+    _, _, h, w = sample.shape
+    dev = tables_t.device
+    if cache is not None:
+        def _const(shape, val: float = 0.0):
+            key = (shape, val)
+            t = cache.get(key)
+            if t is None:
+                t = cache[key] = torch.full(shape, val, dtype=torch.float32, device=dev)
+            return t
+    else:
+        def _const(shape, val: float = 0.0):
+            return torch.full(shape, val, dtype=torch.float32, device=dev)
+    image = _const((1, channels, h, w), 0.0)
+    one = _const((1,), 1.0)
+    values = {"x": image, "sigma": one, "tables": tables_t}
+    values.update({name: image for name in IMAGES})
+    values.update({name: one for name in VECTORS})
+    return values
+
+
 class Entry:
     __slots__ = ("index", "shape", "x", "sigma", "denoised", "uncond", "uncond_rows", "removed", "reason", "origin")
 
@@ -238,8 +266,15 @@ class Entry:
         return self.uncond
 
 
+def _store_x_sigma(entry: Entry, x: torch.Tensor, sigma: torch.Tensor):
+    n = entry.shape[0]
+    entry.x = _f32(x[:n])
+    s = sigma.reshape(-1).to(device=entry.x.device, dtype=torch.float32)
+    s_n = s[:n] if s.shape[0] >= n else (s.expand(n) if s.shape[0] == 1 else s[:1].expand(n))
+    entry.sigma = s_n.clone(memory_format=torch.contiguous_format)
+
+
 class Tracker:
-    # Tracks per-step latents and async shallow-graph readbacks across a sampling pass.
     def __init__(self, model_sampling, device, channels: int):
         self.sampling = model_sampling
         self.device = device
@@ -279,20 +314,14 @@ class Tracker:
             self._jumps.send(index, ((a * b).sum(1) / (a.norm(dim=1) * b.norm(dim=1)).clamp_min(1e-30)).min())
 
     def see(self, x, sigma):
-        # apply_model's arguments, for every UNet call. The step's first full-size call's are copied: a sampler may write
-        # to its x in place.
+        # Copied on the step's first full-size call because samplers may mutate x in place.
         entry = self.current
         if entry is None or entry.x is not None or x.shape[0] % entry.shape[0] or tuple(x.shape[1:]) != entry.shape[1:]:
             return
-        n = entry.shape[0]
-        entry.x = _f32(x[:n])
-        sigma = sigma.reshape(-1).to(torch.float32)
-        entry.sigma = (sigma[:n] if sigma.shape[0] >= n else sigma.expand(n)).clone(memory_format=torch.contiguous_format)
+        _store_x_sigma(entry, x, sigma)
 
     def call(self, sample, rows: int):
-        # The Entry a UNet call belongs to, if its rows are blocks of the denoiser's images: not crops, as sliding window
-        # guidance and area conds send. rows: the real ones; a batch padded to a profile's minimum repeats them, which
-        # keeps the padded rows in blocks too.
+        # Only matches full-size calls (not SWG/area crops); padded rows repeat whole-batch blocks.
         entry = self.current
         if entry is None or entry.x is None:
             return None
@@ -303,9 +332,7 @@ class Tracker:
         return entry
 
     def valid(self, origin) -> bool:
-        # Whether the deep feature of denoiser call origin is on this call's path: no call since has jumped (JUMP). Waits
-        # for this call's comparison: a sync right before the engine call, so the GPU idles only for the host's work up
-        # to it.
+        # Waits for this step's jump cosine readback before engine launch so mid-step GPU syncs are avoided.
         if self._jumps.pending:
             self._jumps.wait()
         self._collect()
@@ -330,9 +357,7 @@ class Tracker:
         return self.anchored(entry, origin)
 
     def probe(self, index: int) -> bool:
-        # Whether a call that runs in full because safe() refused also runs the shallow engine, whose status can show the
-        # fit working again. All slots of the chosen step probe together; while statuses keep showing it failing, each
-        # probe waits twice as long as the last (up to PROBES evaluations).
+        # Exponentially backed-off retry probe (up to PROBES evals); all slots of the chosen step probe together.
         if index == self._probe_step:
             return True
         if index < self._probe_at:
@@ -364,18 +389,10 @@ class Tracker:
         return values
 
     def _untracked(self, sample) -> dict:
-        # One image of zeros, which every UNet row is a block of: the rows fail the gate, so shallow() returns the plain
-        # shallow UNet's output, after fitting that one image rather than one per row
-        _, _, h, w = sample.shape
-        image = self._constant((1, self.channels, h, w))
-        values = {"x": image, "sigma": self._constant((1,), 1.0), "tables": self.tables}
-        values.update({name: image for name in IMAGES})
-        values.update({name: self._constant((1,), 1.0) for name in VECTORS})
-        return values
+        return untracked_inputs(self.tables, self.channels, sample, self._constants)
 
     def after_call(self, entry, out, cond_or_uncond):
-        # Every tracked UNet call: the uncond rows, whose denoised value CFG++ samplers step with. A view of the engine's
-        # output, which nothing writes to after the call (reForge's apply_model takes a float copy).
+        # Captures an uncond slice view for CFG++ samplers (reForge's apply_model copies to float without mutating it).
         n = entry.shape[0]
         if entry.uncond is None and entry.uncond_rows is None and cond_or_uncond and 1 in cond_or_uncond and len(cond_or_uncond) * n == out.shape[0]:
             i = cond_or_uncond.index(1)
@@ -400,7 +417,7 @@ class Tracker:
             got = True
             self.read = True
             self.noisy = self.noisy or any(s > NOISY for s in shares)
-            failed = any(r > 0 for r in reasons)
+            failed = any(not (r <= 0) for r in reasons)
             if step is not None and failed:
                 self._bad.add(step)
             if step is not None and step == self._status_step:
@@ -422,15 +439,14 @@ class Tracker:
         check, self.check = self.check, None
         if entry is None:
             return None
-        if tuple(output.shape) != entry.shape or (entry.x is None and (eps or x is None)):
+        if tuple(output.shape) != entry.shape or (entry.x is None and (eps or x is None or sigma is None)):
             self.history.clear()
             return None
         if entry.x is None:
             # No UNet call of the step was on the whole image (tiled diffusion sends tiles): the denoiser's own x and
             # sigma, and the fit in PyTorch until a step shows fresh noise (2-call ancestral/churn samplers add noise
             # after step 0's second call, so stopping at the first read misses them)
-            entry.x = _f32(x)
-            entry.sigma = sigma.reshape(-1).to(torch.float32).expand(entry.shape[0]).clone(memory_format=torch.contiguous_format)
+            _store_x_sigma(entry, x, sigma)
             if not self.noisy:
                 self._measure(entry)
         if eps:
@@ -439,6 +455,9 @@ class Tracker:
             # Copied: LCM's sampler adds its noise to the denoised value in place
             entry.denoised = _f32(output)
         self.history.append(entry)
+        if len(self.history) > UNCOND:
+            aged = self.history[-UNCOND - 1]
+            aged.uncond = aged.uncond_rows = None
         if check is None or check[0] is not entry:
             return None
         return self._error(entry, torch.cat(check[2]), torch.cat(check[3])), check[1]
@@ -459,7 +478,6 @@ class Tracker:
 
     @contextlib.contextmanager
     def park(self):
-        """Temporarily moves CUDA tensors to CPU while resuming TRT from PyTorch mode."""
         dev = self.device
         self._jumps.wait()
         self._statuses.wait()
@@ -472,7 +490,6 @@ class Tracker:
                 setattr(obj, attr, t.cpu())
                 moved.append((obj, attr))
 
-        _move_cpu(self, "tables")
         for entry in (*self.history, self.current):
             if entry is not None:
                 for attr in Entry.__slots__:
@@ -503,10 +520,7 @@ class Tracker:
         self._jumps.clear()
 
     def _error(self, entry, full, checked):
-        # A check's error in the denoiser's output, relative to it. How the output depends on each block of UNet rows
-        # comes from a least-squares fit of the output on the blocks' denoised values, per image: CFG's 1 - s and s, and
-        # for other guidance (APG, sliding window guidance) its local weights. linalg.solve_ex skips the error check, so
-        # nothing here waits for the GPU.
+        # Per-image ridge least-squares fit of denoised output onto block outputs (handles CFG, APG, SWG); solve_ex avoids GPU sync.
         n = entry.shape[0]
         k = full.shape[0] // n
         sigma, x = entry.sigma.repeat(k), entry.x.repeat(k, 1, 1, 1)

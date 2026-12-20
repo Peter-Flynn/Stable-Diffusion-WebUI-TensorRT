@@ -1,7 +1,9 @@
 # Runtime eligibility guards: patch/wrapper inspection, Skip Layer Guidance static bytecode check,
 # Edit Mode reference validation, ControlNet inspection, and spatial padding helpers.
 import dis
+import functools
 import inspect
+import math
 import types
 
 import torch
@@ -22,18 +24,40 @@ _DISALLOWED_CODE_FLAGS = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.C
 
 
 def padded_hw(arch, h: int, w: int) -> tuple:
-    spec = dit_specs.spec_for(arch.kind) if arch.is_dit else None
-    ps = spec.patch_spatial if spec is not None else 1
+    ps = (arch.multiple // arch.downscale) if (arch.is_dit and arch.downscale > 0) else 1
     if ps > 1:
         return h + ((-h) % ps), w + ((-w) % ps)
     return h, w
 
 
 def is_nonempty_dm_wrappers(wrappers) -> bool:
-    dm = (wrappers or {}).get("diffusion_model")
+    if not wrappers:
+        return False
+    if not isinstance(wrappers, dict):
+        return True
+    dm = wrappers.get("diffusion_model")
     if not dm:
         return False
     return any(bool(v) for v in dm.values()) if isinstance(dm, dict) else True
+
+
+def _nonempty_patch_group(val) -> bool:
+    return (isinstance(val, dict) and any(val.values())) or (bool(val) and not isinstance(val, dict))
+
+
+def _patch_group_keys(options: dict) -> list:
+    keys = set()
+    for group in ("patches", "patches_replace"):
+        val = options.get(group)
+        if isinstance(val, dict):
+            keys.update(k for k, v in val.items() if v)
+        elif val:
+            keys.add(group)
+    return sorted(keys)
+
+
+def _has_extra_options(options: dict) -> bool:
+    return any(options.get(k) for k in EXTRA_TRANSFORMER_OPTIONS)
 
 
 def is_spectrum_wrapper(patcher) -> bool:
@@ -97,12 +121,8 @@ def is_slg_cond_batch(fn) -> bool:
     )
 
 
-def skips_block(fn) -> bool:
-    # Static bytecode check matching Forge Neo's slg.py `def skip(args, extra_args): return args`
-    # without executing arbitrary third-party callbacks.
-    if not isinstance(fn, types.FunctionType) or fn.__closure__:
-        return False
-    code = fn.__code__
+@functools.lru_cache(maxsize=32)
+def _skips_code(code) -> bool:
     if (
         code.co_argcount != 2
         or code.co_kwonlyargcount != 0
@@ -123,18 +143,22 @@ def skips_block(fn) -> bool:
     return len(ops) == 2 and ops[0][0] in _RETURN_ARG0_OPS and ops[0][1] == 0 and ops[1][0] == "RETURN_VALUE"
 
 
+def skips_block(fn) -> bool:
+    # Static bytecode check matching Forge Neo's slg.py `def skip(args, extra_args): return args`
+    # without executing arbitrary third-party callbacks.
+    return isinstance(fn, types.FunctionType) and not fn.__closure__ and _skips_code(fn.__code__)
+
+
 def skipped_blocks(p, transformer_options: dict):
-    # Returns a sorted tuple of block indices to skip when every patch in transformer_options is a
-    # supported Skip Layer Guidance bypass for this engine, or None if any unsupported patch is present.
     spec = p._dit_spec
     if spec is None or not spec.skip_blocks or p.skip_count <= 0:
         return None
-    if any(transformer_options.get(k) for k in EXTRA_TRANSFORMER_OPTIONS) or is_nonempty_dm_wrappers(transformer_options.get("wrappers")):
+    if (
+        _has_extra_options(transformer_options)
+        or is_nonempty_dm_wrappers(transformer_options.get("wrappers"))
+        or _nonempty_patch_group(transformer_options.get("patches"))
+    ):
         return None
-    patches = transformer_options.get("patches")
-    if patches:
-        if not isinstance(patches, dict) or any(patches.values()):
-            return None
     pr = transformer_options.get("patches_replace")
     if not pr:
         return ()
@@ -177,11 +201,11 @@ def edit_dims_for(arch, h: int, w: int, refs=()) -> dict:
     return dit_specs.edit_dims(dit_specs.spec_for(arch.kind), h, w, refs)
 
 
-def edit_supported(arch, records, refs, moss_method=None, *, x=None) -> tuple:
+def edit_supported(arch, refs, moss_method=None, *, x=None) -> tuple:
     if not refs:
         return True, ""
     spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
-    if spec is None or not spec.edit_mode or not records:
+    if spec is None or not spec.edit_mode:
         return False, "reference images (Edit mode)"
     if spec.edit_mode == "ref_kv" and moss_method in ("index", "index_timestep_zero", None):
         return False, f"MOSS non-isolated reference mode ({moss_method!r})"
@@ -206,7 +230,7 @@ def moss_ref_kv_bytes(arch, module, refs, dtype=torch.bfloat16) -> int:
     n_ref = sum(int(r.shape[-2]) * int(r.shape[-1]) for r in refs)
     if n_ref <= 0:
         return 0
-    b_ref = max(int(r.shape[0]) for r in refs)
+    b_ref = math.lcm(*(int(r.shape[0]) for r in refs))
     n_layers = dit_specs._moss_layers(module)
     hidden_dim = dit_specs._moss_hidden_dim(module)
     return b_ref * n_layers * 2 * n_ref * hidden_dim * dtype.itemsize
@@ -254,15 +278,8 @@ def unsupported(patcher, arch=None, records=(), *, x=None, sigmas=None) -> str:
     extra_cc = getattr(patcher, "extra_concat_condition", None)
     if extra_cc is not None:
         kmodel_mc = compat.model_config(patcher)
-        dm = getattr(getattr(patcher, "model", None), "diffusion_model", None)
-        if arch is not None and not arch.is_dit:
-            out_ch, arch_inpaint = arch.out_channels or 4, arch.is_inpaint
-        elif arch is not None:
-            out_ch = dit_specs.out_channels(dm, arch) if dm is not None else (arch.out_channels or arch.in_channels)
-            arch_inpaint = arch.in_channels > out_ch > 0
-        else:
-            out_ch, arch_inpaint = 4, False
-        is_inpaint = bool(getattr(kmodel_mc, "inpaint", False)) or arch_inpaint
+        out_ch = (arch.out_channels or (arch.in_channels if arch.is_dit else 4)) if arch is not None else 4
+        is_inpaint = bool(getattr(kmodel_mc, "inpaint", False)) or (arch is not None and arch.is_inpaint)
         if not (compat.is_neo() and not is_inpaint):
             want_ndim = arch.latent_ndim if arch is not None else 4
             if arch is None or not isinstance(extra_cc, torch.Tensor) or extra_cc.ndim != want_ndim:
@@ -274,14 +291,15 @@ def unsupported(patcher, arch=None, records=(), *, x=None, sigmas=None) -> str:
     if getattr(kmodel, "_torch_compile_config", None) or getattr(getattr(kmodel, "apply_model", None), "_torch_compile_wrapper", False):
         return "torch.compile"
     spec = dit_specs.spec_for(arch.kind) if (arch is not None and arch.is_dit) else None
-    calc_fn = patcher.model_options.get("sampler_calc_cond_batch_function")
+    model_options = getattr(patcher, "model_options", None) or {}
+    calc_fn = model_options.get("sampler_calc_cond_batch_function")
     if calc_fn is not None:
-        if not (spec is not None and spec.skip_blocks and is_slg_cond_batch(calc_fn) and records and records[0].skip_count > 0):
+        if not (spec is not None and spec.skip_blocks and is_slg_cond_batch(calc_fn) and records and all(r.skip_count > 0 for r in records)):
             return "custom sampler conditioning (e.g. Skip Layer Guidance)"
     if arch is not None and arch.is_dit:
         refs, _, moss_method = get_edit_context()
         if refs:
-            ok, why = edit_supported(arch, records, refs, moss_method, x=x)
+            ok, why = edit_supported(arch, refs, moss_method, x=x)
             if not ok:
                 return why
     module = getattr(kmodel, "diffusion_model", None)
@@ -290,11 +308,8 @@ def unsupported(patcher, arch=None, records=(), *, x=None, sigmas=None) -> str:
         paddings = {m.padding_mode for m in module.modules() if isinstance(m, torch.nn.Conv2d) and m.padding_mode not in allowed_pad}
         if paddings:
             return "tiling (circular padding)" if paddings == {"circular"} else f"non-zero conv padding ({', '.join(sorted(paddings))})"
-    options = patcher.model_options.get("transformer_options", {})
-    kinds = sorted({k for group in ("patches", "patches_replace") for k, v in options.get(group, {}).items() if v})
-    for extra in EXTRA_TRANSFORMER_OPTIONS:
-        if options.get(extra):
-            kinds.append(extra)
+    options = model_options.get("transformer_options") or {}
+    kinds = _patch_group_keys(options) + [k for k in EXTRA_TRANSFORMER_OPTIONS if options.get(k)]
     if is_nonempty_dm_wrappers(options.get("wrappers")) or is_nonempty_dm_wrappers(getattr(patcher, "wrappers", None)):
         kinds.append("UNet wrappers")
     if any(k.startswith("diffusion_model.") for k in getattr(patcher, "object_patches", {})):
@@ -322,11 +337,11 @@ def check_transformer_options(p, transformer_options: dict, kind: str = "model")
         skipped = skipped_blocks(p, transformer_options)
         if skipped is not None:
             return skipped
-    patches = transformer_options.get("patches")
-    pr = transformer_options.get("patches_replace")
-    has_patches = (isinstance(patches, dict) and any(patches.values())) or (bool(patches) and not isinstance(patches, dict))
-    has_pr = (isinstance(pr, dict) and any(pr.values())) or (bool(pr) and not isinstance(pr, dict))
-    if has_patches or has_pr or any(transformer_options.get(k) for k in EXTRA_TRANSFORMER_OPTIONS):
+    if (
+        _nonempty_patch_group(transformer_options.get("patches"))
+        or _nonempty_patch_group(transformer_options.get("patches_replace"))
+        or _has_extra_options(transformer_options)
+    ):
         p.fall_back(f"TensorRT engines can't apply {kind} patches")
     if is_nonempty_dm_wrappers(transformer_options.get("wrappers")):
         p.fall_back(f"TensorRT engines can't apply {kind} wrappers")
