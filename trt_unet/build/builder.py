@@ -75,7 +75,8 @@ class Logger(trt.ILogger):
                 self._seen.add(msg)
                 emit = f"Builder warning: {msg}"
         if emit is not None:
-            log("DEBUG", emit)
+            with contextlib.suppress(BrokenPipeError, OSError):
+                log("DEBUG", emit)
 
 
 # TensorRT 11 spends ~95% of build time inside subphases of "Building engine from subgraph" (total=1) without advancing
@@ -100,7 +101,8 @@ class Progress(trt.IProgressMonitor):
     def _close(self, name):
         phase = self.phases.pop(name, None)
         if phase and phase["bar"] is not None:
-            phase["bar"].close()
+            with contextlib.suppress(BrokenPipeError, OSError):
+                phase["bar"].close()
 
     def _progress_of(self, name) -> float:
         phase = self.phases[name]

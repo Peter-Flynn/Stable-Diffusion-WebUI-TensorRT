@@ -665,16 +665,31 @@ class Pass(torch_fallback.TorchFallbackMixin):
         ):
             self._sync_model(model)
         if self._wants_shallow(model) and not model.shallow_loaded:
-            model.want_shallow = True
-            try:
-                with torch.inference_mode(), self._hold_only(model, self.patcher, *self._cnet_models):
-                    model.load_shallow(keep_act_scales=self._lora_transitioned)
-            except Exception as e:
-                self._disable_shallow(record.key)
-                notify(f"Couldn't load the Speed Hacks part of the {model.name}, so it runs without Speed Hacks: {e}")
+            need = self._need_for(model, True, call_shape)
+            arena = trt_model.arena_bytes(model)
+            avail = common.obtainable(model.load_device, keep=[model, self.patcher, *self._cnet_models], at_least=max(0, need - arena)) + arena
+            if avail < need:
+                if self.bcv_owns:
+                    self._disable_bcv_shslg()
+                    logger.info("Skipped UNet ShSLG HF for this pass (not enough VRAM for the shallow engine).")
+                else:
+                    self._disable_shallow(record.key)
+                    logger.info(f"Skipped the Speed Hacks part of the {model.name} (not enough VRAM).")
             else:
-                if uuid is not None and model.shallow_loaded:
-                    self._synced[record.key] = (uuid, True)
+                model.want_shallow = True
+                try:
+                    with torch.inference_mode(), self._hold_only(model, self.patcher, *self._cnet_models):
+                        model.load_shallow(keep_act_scales=self._lora_transitioned)
+                except Exception as e:
+                    if self.bcv_owns:
+                        self._disable_bcv_shslg()
+                        logger.info(f"Skipped UNet ShSLG HF for this pass ({e}).")
+                    else:
+                        self._disable_shallow(record.key)
+                        notify(f"Couldn't load the Speed Hacks part of the {model.name}, so it runs without Speed Hacks: {e}")
+                else:
+                    if uuid is not None and model.shallow_loaded:
+                        self._synced[record.key] = (uuid, True)
         if self.dit_speed is not None:
             self.dit_speed.set_has_shallow(model.shallow_loaded)
         return model
@@ -734,15 +749,20 @@ class Pass(torch_fallback.TorchFallbackMixin):
     def _sched(self):
         return self.schedule if self.schedule is not None else self.dit_speed
 
+    def _disable_bcv_shslg(self):
+        self._bcv_shslg_disabled = True
+        self.bcv_shslg_needed = False
+        self._bcv_shslg_w = 0.0
+        self._shslg_tables = self._shslg_stash = None
+        self._shslg_consts.clear()
+
     def _release_speed_hacks(self):
         for obj in (self.schedule, self.tracker, self.dit_speed):
             if obj is not None:
                 obj.release()
         self.schedule = self.tracker = self.dit_speed = None
-        self.bcv_shslg_needed = False
-        self._bcv_shslg_w = 0.0
-        self._shslg_tables = self._shslg_stash = self._dit_sigma_cache = None
-        self._shslg_consts.clear()
+        self._dit_sigma_cache = None
+        self._disable_bcv_shslg()
 
     @contextlib.contextmanager
     def _speed_hacks(self, rethrow_oom: bool = False):
@@ -911,13 +931,14 @@ class Pass(torch_fallback.TorchFallbackMixin):
             if isinstance(s, torch.Tensor):
                 ver = common.tensor_version(s)
                 if ver is not None:
-                    ckey = (id(s), s.data_ptr(), ver, timesteps.device)
+                    meta = (s.data_ptr(), tuple(s.shape), s.stride(), s.dtype, ver, timesteps.device)
                     cached = self._dit_sigma_cache
-                    if cached is not None and cached[0] == ckey:
-                        st = cached[1]
+                    if cached is not None and cached[0] is s and cached[1] == meta:
+                        st = cached[2]
                     else:
                         st = s.to(device=timesteps.device, dtype=torch.float32).reshape(-1)
-                        self._dit_sigma_cache = (ckey, st)
+                        # Hold a strong ref to s so pymalloc and the CUDA allocator cannot reuse (id, data_ptr) across steps.
+                        self._dit_sigma_cache = (s, meta, st)
                 else:
                     st = s.to(device=timesteps.device, dtype=torch.float32).reshape(-1)
             else:
@@ -1364,7 +1385,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 if isinstance(e, torch.cuda.OutOfMemoryError) or trt_model.is_oom(e, failures):
                     common.clear_traceback(e)
                     _drop_shallow_for_vram(self.model, self)
-                    self._bcv_shslg_disabled = True
+                    self._disable_bcv_shslg()
                     logger.info("Disabled UNet ShSLG HF for the rest of this pass due to VRAM pressure.")
                     return out
                 raise
@@ -1372,7 +1393,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             if sh_key not in self.shallow_checked:
                 self.shallow_checked.add(sh_key)
                 if not torch.isfinite(out_sh).all():
-                    self._bcv_shslg_disabled = True
+                    self._disable_bcv_shslg()
                     logger.warning("Disabled UNet ShSLG HF for this pass (shallow engine produced NaN/Inf).")
                     return out
             delta = weight * dit_math.highpass_fft(out[out_c_slc].float() - out_sh[sh_c_slc].float(), cutoff=bcv.SHSLG_CUTOFF)
@@ -1386,7 +1407,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             self._shslg_stash = (tuple(x.shape), self._eval_id, delta)
             return out[:b].float() + delta
         except Exception as e:
-            self._bcv_shslg_disabled = True
+            self._disable_bcv_shslg()
             notify(f"UNet ShSLG HF failed ({e}), so the rest of this pass runs without it.", unexpected(e))
             return out
 
@@ -1545,11 +1566,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     self.model.engine.release_activations()
                     _drop_shallow_for_vram(self.model, self)
                     if self.bcv_owns:
-                        self._bcv_shslg_disabled = True
-                        self.bcv_shslg_needed = False
-                        self._bcv_shslg_w = 0.0
-                        self._shslg_tables = self._shslg_stash = None
-                        self._shslg_consts.clear()
+                        self._disable_bcv_shslg()
                         logger.info("Disabled UNet ShSLG HF for the rest of this pass due to VRAM pressure.")
                     elif self.schedule is not None:
                         self.drop_speed_hacks("Speed Hacks ran out of VRAM")

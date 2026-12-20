@@ -271,10 +271,7 @@ class CheckpointQuantInfo:
         return self.labels.get(dom, dom)
 
     def is_native_passthrough(self, precision: str) -> bool:
-        if precision == FP8:
-            native, tot = self.counts.get(FP8, 0), self.total
-        else:
-            native, tot = self.native_counts.get(precision, (0, 0))
+        native, tot = self.native_counts.get(precision, (0, 0))
         return tot > 0 and native * 5 >= tot * 4
 
     @property
@@ -416,7 +413,7 @@ def _compute_checkpoint_quant_info(dm, backup: dict, arch=None) -> tuple:
     if not entries:
         return CheckpointQuantInfo(), w_mods, pcount
     counts, labels = {}, {}
-    native_counts = {FP4: [0, 0], MXFP8: [0, 0], INT8: [0, 0]}
+    native_counts = {FP4: [0, 0], MXFP8: [0, 0], FP8: [0, 0], INT8: [0, 0]}
     int8_skips = _arch_opt(arch, "int8_skip_substrings")
     for w_name, w, mod, shape in entries:
         fmt, lbl = staging.layer_quant_format(w, mod)
@@ -429,6 +426,7 @@ def _compute_checkpoint_quant_info(dm, backup: dict, arch=None) -> tuple:
         elig = (
             (FP4, FP4, not _fp4_uses_fp8_fallback(w_name, arch=arch) and shape[1] % FP4_BLOCK_SIZE == 0, not_transposed and (not is_gguf or shape[1] % 64 == 0)),
             (MXFP8, MXFP8, shape[1] % MXFP8_BLOCK_SIZE == 0, not_transposed),
+            (FP8, FP8, True, not_transposed),
             (
                 INT8, "convrot_int8",
                 shape[1] % CONVROT_GROUP == 0 and shape[1] <= CONVROT_MAX_K and (not int8_skips or not any(s in w_name for s in int8_skips)),

@@ -548,14 +548,10 @@ class _RhoTimer:
                     rest.append((is_b2, s, e))
             self._pending = rest
             if sync_first and (self.t_b2 is None or self.n_b1 < min_b1) and self._pending:
-                still = []
                 for is_b2, s, e in self._pending:
-                    if (is_b2 and self.t_b2 is None) or (not is_b2 and self.n_b1 < min_b1):
-                        e.synchronize()
-                        self._record(is_b2, float(s.elapsed_time(e)))
-                    else:
-                        still.append((is_b2, s, e))
-                self._pending = still
+                    e.synchronize()
+                    self._record(is_b2, float(s.elapsed_time(e)))
+                self._pending = []
         if self.t_b2 is None or self.t_b1 is None or self.n_b1 < min_b1 or self.t_b2 <= 0.0:
             return None
         return max(RHO_MIN, min(RHO_MAX, self.t_b1 / self.t_b2))
@@ -827,10 +823,10 @@ class BcvController:
             sssi_g_max = plan["sssi_g_max"]
             use_sssi = sssi_str > 0.0
             has_refiner = _has_active_refiner(model)
-            if strategy == "shslg" and hasattr(pass_obj, "bcv_shslg_needed"):
+            if strategy == "shslg" and extra_steps and hasattr(pass_obj, "bcv_shslg_needed"):
                 pass_obj.bcv_shslg_needed = True
 
-            rho_timer = _RhoTimer(x.device) if (x.is_cuda and strategy in ("mid_b1", "hybrid_b2") and extra_cands) else None
+            rho_timer = _RhoTimer(x.device) if (x.is_cuda and not has_refiner and strategy in ("mid_b1", "hybrid_b2") and extra_cands) else None
             first_cand = extra_cands[0] if extra_cands else n
             rho_synced = cached_rho is not None
             last_rho = init_rho
@@ -1060,11 +1056,12 @@ class BcvController:
                 old_den, old_dc, s_prev = den, dc, sc
             return x
         finally:
-            if rho_timer is not None:
+            if rho_timer is not None and not self.aborted and is_pass_live():
                 final_rho = rho_timer.rho(sync_first=False, min_b1=rho_min_samples)
                 trt_m = getattr(pass_obj, "model", None)
                 rc = getattr(trt_m, "_rho_cache", None)
                 if final_rho is not None and isinstance(rc, dict):
+                    rc.pop(rho_key, None)
                     if len(rc) >= 16:
                         rc.pop(next(iter(rc)))
                     rc[rho_key] = final_rho

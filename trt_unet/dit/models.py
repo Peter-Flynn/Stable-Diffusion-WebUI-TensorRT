@@ -1464,7 +1464,10 @@ def qwen21_edit_inputs(module, h: int, w: int, text_len: int, refs, image_slots,
         gather, mask = _cached(cache, ("qwen21_t2i_prefix", text_len, str(dtype), str(device)), _t2i_prefix)
         return {"rope_img": rope_img, "rope_txt": rope_txt, "ref_tokens": ref_zero, "prefix_gather": gather, "prefix_mask": mask}
 
-    slots = sorted(max(0, min(int(s), text_len)) for s in (list(image_slots or []) + [text_len] * len(refs))[: len(refs)])
+    raw_slots = (list(image_slots or []) + [text_len] * len(refs))[: len(refs)]
+    paired = sorted(((max(0, min(int(s), text_len)), idx) for idx, s in enumerate(raw_slots)), key=lambda x: x[0])
+    slots = [s for s, _ in paired]
+    refs = [refs[idx] for _, idx in paired]
     bounds = [0] + slots + [text_len]
     ref_offsets, cur_ref = [], 0
     for r in refs:
@@ -1481,8 +1484,7 @@ def qwen21_edit_inputs(module, h: int, w: int, text_len: int, refs, image_slots,
     def _build_edit():
         gather_parts, prefix_ids, segs = [], [], []
         pos = length = 0
-        for seg_i, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
-            s_c, e_c = max(0, min(int(start), text_len)), max(0, min(int(end), text_len))
+        for seg_i, (s_c, e_c) in enumerate(zip(bounds[:-1], bounds[1:])):
             n = e_c - s_c
             if n > 0:
                 gather_parts.append(torch.arange(s_c, e_c, dtype=torch.int64, device=device))

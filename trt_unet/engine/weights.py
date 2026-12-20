@@ -187,7 +187,8 @@ class EffectiveWeights:
                         if p_val is not None:
                             full = prefix + p_name
                             init_params[full] = p_val
-                            self.weight_modules[full] = m
+                            if p_name == "weight":
+                                self.weight_modules[full] = m
                             if prefix and (has_c or ("convert_" + p_name) in md):
                                 fn = getattr(m, "convert_" + p_name, None)
                                 if callable(fn):
@@ -201,7 +202,8 @@ class EffectiveWeights:
             for n, m in self.module.named_modules():
                 for p, _ in m.named_parameters(recurse=False):
                     full = f"{n}.{p}" if n else p
-                    self.weight_modules[full] = m
+                    if p == "weight":
+                        self.weight_modules[full] = m
                     if n and callable(getattr(m, f"convert_{p}", None)):
                         self.converters[full] = getattr(m, f"convert_{p}")
         self.passthrough_count = 0
@@ -389,8 +391,6 @@ class EffectiveWeights:
     _LORA_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
     def _has_module_scale(self, base_name: str) -> bool:
-        if not base_name.endswith(".weight"):
-            return False
         mod = self.weight_modules.get(base_name)
         return mod is not None and isinstance(getattr(mod, "scale_weight", None), torch.Tensor)
 
@@ -422,7 +422,7 @@ class EffectiveWeights:
             return cached
         entries, cuda_by_dev = {}, {}
         for base_name, mod in self.weight_modules.items():
-            if not base_name.endswith(".weight") or not self.has(base_name):
+            if not self.has(base_name):
                 continue
             found = staging.native_input_scale(mod, self.base(base_name), kind)
             if found is None:
@@ -606,7 +606,7 @@ class EffectiveWeights:
             dev = gpu_base.device if device is None else device
             return self.apply_fast_lora(gpu_base, [(u.to(dev), d.to(dev), s) for u, d, s in items], dtype)
         conv = self.converters.get(base_name)
-        mod = self.weight_modules.get(base_name) if base_name.endswith(".weight") else None
+        mod = self.weight_modules.get(base_name)
         patches = self._patches_for(base_name)
         if conv is None and not self._has_module_scale(base_name) and not patches and type(gpu_base) is torch.Tensor:
             # Direct cast avoids an FP32 intermediate; copy=True prevents aliasing reusable staging buffers.
@@ -706,8 +706,7 @@ class EffectiveWeights:
         if gpu_lora is None and not self._patches_for(base_name) and not quant.is_transposed_weight(name):
             native = staging.passthrough_quant(
                 gpu_base, quant_kind, scale_dtype, gscale_dtype=gscale_dtype,
-                module=self.weight_modules.get(base_name) if base_name.endswith(".weight") else None,
-                orig_base=self.base(base_name),
+                module=self.weight_modules.get(base_name), orig_base=self.base(base_name),
             )
             if native is not None:
                 self.passthrough_count += 1

@@ -791,6 +791,7 @@ def start_api_build(data: dict) -> tuple:
 def cancel_build():
     from ..build import export
 
+    _pending_active()
     with _BUILD_STATE_LOCK:
         if not (BUILDING.is_set() or _pending_until > time.monotonic()):
             return
