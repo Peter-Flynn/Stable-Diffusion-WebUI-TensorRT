@@ -122,14 +122,13 @@ ATTENTION_NORM = "encoder.mid.attn_1.norm"
 
 
 def choices(fsm, padding: dict, encoding: bool = False) -> list:
-    pad = lambda name: padding.get(name, "zeros")  # noqa: E731
     out = []
     for prefix, blk, _, link in _blocks(fsm, encoding):
-        pads = {pad(prefix + "conv1"), pad(prefix + "conv2")}
+        pads = {padding.get(prefix + "conv1", "zeros"), padding.get(prefix + "conv2", "zeros")}
         has_conv_sc = getattr(blk, "use_conv_shortcut", False) and int(blk.in_channels) != int(blk.out_channels)
         chained = len(pads) == 1 and pads <= set(CHAINED) and not has_conv_sc
         ways = [STORE] + ([RECOMPUTE] if chained else [])
-        if not encoding and chained and link is not None and pad(link + "conv") in pads:
+        if not encoding and chained and link is not None and padding.get(link + "conv", "zeros") in pads:
             ways.append(FUSED)
         out.append(tuple(ways))
     return out
@@ -137,14 +136,13 @@ def choices(fsm, padding: dict, encoding: bool = False) -> list:
 
 def stages(fsm, padding: dict, modes: dict = None, encoding: bool = False) -> list:
     modes = modes or {}
-    pad = lambda name: padding.get(name, "zeros")  # noqa: E731
     found = []
 
     def add(op, cin, cout, convs, scale, src, block, res=None, res_channels=0, norms=(), keep=True, padded=None):
         weights = {}
         for local, module in convs.items():
             weights[f"{local}.weight"], weights[f"{local}.bias"] = f"{module}.weight", f"{module}.bias"
-        mode = padded or pad(convs.get("conv") or convs.get("conv1") or convs["up"])
+        mode = padded or padding.get(convs.get("conv") or convs.get("conv1") or convs["up"], "zeros")
         found.append(Stage(Kind(op, cin, cout, res_channels, 0, mode), weights, scale, src, res, tuple(norms), mode, keep, block))
         return len(found) - 1
 
@@ -528,36 +526,45 @@ def _layout(events: list, sizes: dict) -> tuple:
     return offsets, size, at
 
 
-_pinned = {"tensor": None, "kind": None, "used": False, "device": None}
+_pinned = {"tensor": None, "kind": None, "used": False, "device": None, "high_water": 0}
 
 
 def _host_slab(nbytes: int):
-    # Pinned via cudaHostRegister (avoids PyTorch's power-of-2 pinned allocator rounding); trimmed after 1 idle generation.
+    # Pinned via cudaHostRegister (avoids PyTorch's power-of-2 pinned allocator rounding); trimmed after 1 idle generation
+    # or once peak demand drops below half the allocation (>64 MiB).
     t = _pinned["tensor"]
     if t is not None and t.numel() >= nbytes:
         _pinned["used"] = True
+        if nbytes > _pinned["high_water"]:
+            _pinned["high_water"] = nbytes
         return t
     release_pinned()
     size = max(nbytes, 1)
     dev = None
-    t, kind = torch.empty(size, dtype=torch.uint8), "pageable"
-    with contextlib.suppress(Exception):
-        dev = common.device()
-        with common.on_device(dev):
-            cudart = torch.cuda.cudart()
-            if int(cudart.cudaHostRegister(t.data_ptr(), t.numel(), 0)) == 0:
-                kind = "registered"
-            else:
-                cudart.cudaGetLastError()
-    if kind == "pageable":
-        del t
-        try:
-            dev = dev or common.device()
-            with common.on_device(dev):
-                t, kind = torch.empty(size, dtype=torch.uint8, pin_memory=True), "pinned"
-        except RuntimeError:
-            t, dev = torch.empty(size, dtype=torch.uint8), None
-    _pinned.update(tensor=t, kind=kind, used=True, device=dev)
+    if torch.cuda.is_available():
+        with contextlib.suppress(Exception):
+            cand = common.device()
+            if cand.type == "cuda":
+                dev = cand
+    with torch.inference_mode(False):
+        t, kind = torch.empty(size, dtype=torch.uint8), "pageable"
+        if dev is not None:
+            from ..engine import gpu
+
+            with contextlib.suppress(Exception), common.on_device(dev):
+                cudart = torch.cuda.cudart()
+                if int(cudart.cudaHostRegister(t.data_ptr(), t.numel(), 1)) == 0:  # cudaHostRegisterPortable
+                    kind = "registered"
+                else:
+                    gpu.clear_cuda_error(dev)
+            if kind == "pageable":
+                del t
+                try:
+                    with common.on_device(dev):
+                        t, kind = torch.empty(size, dtype=torch.uint8, pin_memory=True), "pinned"
+                except Exception:
+                    t, dev = torch.empty(size, dtype=torch.uint8), None
+    _pinned.update(tensor=t, kind=kind, used=True, device=dev, high_water=nbytes)
     return t
 
 
@@ -565,17 +572,23 @@ def release_pinned():
     t = _pinned["tensor"]
     if t is not None and _pinned["kind"] == "registered":
         with contextlib.suppress(Exception):
+            from ..engine import gpu
+
             dev = _pinned["device"] or common.device()
             with common.on_device(dev):
                 torch.cuda.synchronize(dev)
-                torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
-    _pinned.update(tensor=None, kind=None, used=False, device=None)
+                if int(torch.cuda.cudart().cudaHostUnregister(t.data_ptr())) != 0:
+                    gpu.clear_cuda_error(dev)
+    _pinned.update(tensor=None, kind=None, used=False, device=None, high_water=0)
 
 
 def trim_pinned():
-    if _pinned["tensor"] is not None:
-        if _pinned["used"]:
+    t = _pinned["tensor"]
+    if t is not None:
+        hw = _pinned["high_water"]
+        if _pinned["used"] and hw > 0 and t.numel() <= max(64 << 20, hw * 2):
             _pinned["used"] = False
+            _pinned["high_water"] = 0
         else:
             release_pinned()
 
@@ -847,11 +860,15 @@ class Decode:
                     t = inputs.pop(0)
                     _record_stream(side, t)
                     held[key].t.copy_(t[0].permute(1, 0, 2))
-                if self.encoding and self.scale != 1.0:
-                    held[-1].t.mul_(self.scale)
 
             held, stats = self._run(plan, h, w, fill)
-            out = self._out(held[len(plan.stages) - 1].t)
+            last_t = held[len(plan.stages) - 1].t
+            del held
+            if self.arena is not None:
+                if side is not None and self.arena.memory is not None:
+                    _record_stream(side, self.arena.memory)
+                self.arena.release()
+            out = self._out(last_t)
             return (out, stats) if self.encoding else out
 
         res, orig = self._run_on_stream(execute)
@@ -872,8 +889,9 @@ class Decode:
             elif self.device.type == "cuda":
                 need = t.numel() * t.element_size() * 2 + (64 << 20)
                 with contextlib.suppress(Exception):
-                    if common._free_now(self.device, trim_cache=False) >= need:
-                        return t.to(self.device, non_blocking=True).permute(1, 0, 2).unsqueeze(0).contiguous()
+                    if common.free(self.device, at_least=need) >= need:
+                        # Blocking H2D: t aliases the shared _host_slab which callers reuse immediately after _run returns.
+                        return t.to(self.device).permute(1, 0, 2).unsqueeze(0).contiguous()
         out = torch.empty((1, t.shape[1], t.shape[0], t.shape[2]), dtype=t.dtype, device=target_dev)
         out[0].copy_(t.permute(1, 0, 2))
         return out
@@ -890,6 +908,8 @@ class Decode:
             held[key] = Held(base[offset:offset + nbytes].view(self.dtype).view(shape), key in plan.host)
         fill(held)
         io = torch.empty(max(max(plan.io), 1), dtype=torch.uint8, device=self.device)
+        if plan.host and self.copy_stream is not None:
+            _record_stream(self.copy_stream, io)
         if self.arena is not None:
             self.arena.get(plan.act)  # sized once to max stage activation so no engine rebinds
         stats_last = {key: n for n, st in enumerate(found) for _, key in st.norms}
@@ -901,12 +921,12 @@ class Decode:
                     if stats_last[key] == n:
                         stats.pop(key, None)
         except BaseException:
-            if self.copy_stream is not None:
+            if plan.host and self.copy_stream is not None:
                 with contextlib.suppress(Exception):
                     self.copy_stream.synchronize()
             raise
         finally:
-            if self.copy_stream is not None:
+            if plan.host and self.copy_stream is not None:
                 torch.cuda.current_stream(self.device).wait_stream(self.copy_stream)
         return held, stats.get(len(found) - 1)
 
@@ -963,6 +983,10 @@ class Decode:
         compute = torch.cuda.current_stream(self.device) if copy is not None else None
         if copy is not None:
             copy.wait_stream(compute)  # previous stage is done with working slab
+            load_evs = [torch.cuda.Event(), torch.cuda.Event()]
+            consumed_evs = [torch.cuda.Event(), torch.cuda.Event()]
+            ready_evs = [torch.cuda.Event(), torch.cuda.Event()]
+            stored_evs = [torch.cuda.Event(), torch.cuda.Event()]
         loaded, consumed, stored = {}, [None, None], [None, None]
 
         def load(k):
@@ -987,7 +1011,7 @@ class Decode:
                     views[name] = view
                 event = None
                 if copy is not None:
-                    event = torch.cuda.Event()
+                    event = load_evs[slot]
                     event.record(copy)
             loaded[k] = (views, event)
 
@@ -1011,12 +1035,12 @@ class Decode:
             if copy is None:
                 out.t[a:b].copy_(staging)
                 return
-            ready = torch.cuda.Event()
+            ready = ready_evs[slot]
             ready.record(compute)
             with torch.cuda.stream(copy):
                 copy.wait_event(ready)
                 out.t[a:b].copy_(staging, non_blocking=True)
-                stored[slot] = torch.cuda.Event()
+                stored[slot] = stored_evs[slot]
                 stored[slot].record(copy)
 
         try:
@@ -1048,7 +1072,7 @@ class Decode:
                         rv[0].copy_(res.t[a:b].permute(1, 0, 2))
                     feed["res"] = rv
                 if staged and compute is not None:
-                    done = torch.cuda.Event()
+                    done = consumed_evs[k % 2]
                     done.record(compute)
                     consumed[k % 2] = done
                 if pending is not None:

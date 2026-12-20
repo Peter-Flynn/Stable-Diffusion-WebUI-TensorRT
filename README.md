@@ -67,10 +67,11 @@ sizes outside every profile) is run on PyTorch instead, with a notice.
 - Builds engines per architecture, rather than per checkpoint. Engines hold no weights – those of
   the loaded checkpoint (including fine-tunes, merges, v-prediction, and quantized FP8 / MXFP8 /
   NVFP4 / INT8 / GGUF checkpoints), and LoRAs are loaded into them.
-- Lets you choose **Engine precision** (under **Advanced**): `Auto` matches quantized checkpoints
-  natively, or picks the highest-quality precision your GPU and VRAM can fit (`FP16` / `BF16`,
-  `FP8` on RTX&nbsp;40-series+, `MXFP8` / `NVFP4` on RTX&nbsp;50-series, `INT8`, `INT4`). Optionally
-  keeps engines for multiple precisions on disk so you can switch without rebuilding.
+- Lets you choose **Engine precision** (under **Advanced**, and in the X/Y/Z plot script): `Auto`
+  matches native quantized checkpoints without re-quantizing, or picks the highest-quality precision
+  your GPU and VRAM can fit (`FP16` / `BF16`, `FP8` on RTX&nbsp;40-series+, `MXFP8` / `NVFP4` on
+  RTX&nbsp;50-series, `INT8`, `INT4`). Optionally keeps engines for multiple precisions on disk so
+  you can switch without rebuilding.
 - Offers two engine modes, chosen on first build:
   - *Per-profile engines* (default) – one engine per resolution profile, loaded as needed.
   - *Merged engine* – every profile in one engine, which never needs swapping. Requires 24&nbsp;GB
@@ -78,30 +79,41 @@ sizes outside every profile) is run on PyTorch instead, with a notice.
 
   The mode can only be changed while no engines exist.
 - Runs ControlNet and T2I-Adapter directly in UNet engines, Edit Mode reference images on supported
-  DiTs (Anima, MOSS-Image, Flux, Flux.2, Qwen-Image, Krea&nbsp;2), and Skip Layer Guidance on
-  MOSS-Image.
+  DiTs (Anima, MOSS-Image, Flux, Flux.2, Qwen-Image&nbsp;/&nbsp;2.1, Krea&nbsp;2), and Skip Layer
+  Guidance on MOSS-Image.
 - Builds engines for the VAE's encoder and decoder alongside the model (covering standard SD / SDXL,
-  Flux, and single-frame Wan / Qwen VAEs). Large decodes (ex. Hires. fix) are split into strips to
-  save VRAM, with identical results.
+  Flux / Flux.2, and single-frame Wan / Qwen VAEs). Large decodes and encodes (ex. Hires. fix) are
+  split into strips to save VRAM, with identical results.
 - Checks that a generation fits in VRAM before loading anything, and falls back to PyTorch if it
   doesn't.
 - Keeps swapped-out engines in RAM (with their weights) when there's room to spare, making them
   quick to bring back, with memory usage and unload controls in the **TensorRT** tab.
 
 ### Speed Hacks
-- On **UNets** (SD&nbsp;1.x, SD&nbsp;2.x, SDXL, Mugen), implements [DeepCache][] – about half of the
-  denoising steps are computed by a small engine of the outermost blocks, using cached features from
-  a recent full step.
-- On **DiTs** (Flux.1, Flux.2, Chroma, Lumina2 / Z-Image, Anima, MOSS-Image, Qwen-Image,
-  Krea&nbsp;2), adaptively skips redundant denoising steps and accelerates CFG passes with no extra
-  engines or VRAM.
+Accelerates denoising without changing your step count, controlled by a **quality** setting from
+`0.0` to `1.2` (`0.8` by default):
 
-Generations of 12 steps or more are roughly 1.7–2.4x faster, though images differ slightly from
-those made without Speed Hacks, even with the same seed. Shorter generations are unaffected.
+- **Standard &amp; fast (`0.0`–`1.0`):**
+  - On **UNets** (SD&nbsp;1.x, SD&nbsp;2.x, SDXL, Mugen), uses [DeepCache][] – a small shallow engine
+    of the outermost blocks handles roughly half of the interior steps using cached deep features,
+    while keeping ancestral/SDE noise exact.
+  - On **DiTs** (Flux.1, Flux.2, Chroma, Lumina2 / Z-Image, Anima, MOSS-Image, Qwen-Image,
+    Krea&nbsp;2), uses a Split-Depth shallow engine that reuses deep core-block residuals while
+    recomputing early and late blocks (plus trajectory and CFG shortcuts at lower quality). At
+    `1.0`, DiTs switch to bidirectional CFG smoothing with no shallow engine.
+  - Below `1.0`, spectral detail restoration compensates for high-frequency smoothing. Typical
+    speedups are roughly 1.4–2.4x at default to low quality, while `1.0` targets visual parity with
+    `Automatic`.
+- **Beyond-baseline quality (`1.0`–`1.2`):** reinvests CFG-smoothing savings to push fine detail
+  beyond `Automatic` while still running faster – adding midpoint stages on deterministic DiTs
+  (~1.12–1.21x), exact hybrid sub-step/midpoint stages on ancestral DiTs (~1.03–1.05x), and dense
+  high-frequency shallow self-guidance on 1st-order UNets (~1.20x). 2nd-order multistep UNets
+  (`DPM++ 2M` / `SDE`) and `CFG = 1` DiTs pass through untouched.
 
-The first 15%, and last 5% of steps are always computed in full, as they determine composition, and
-fine detail. Both are adjustable in **Settings → Stable Diffusion → TensorRT**, along with a quality
-setting that trades fine detail for speed (and all three are available in the X/Y/Z plot script).
+Short schedules (under 8–12 steps, depending on architecture and mode) are unaffected. By default,
+the first 15% and last 5% of steps run in full to preserve composition and fine detail (adjustable
+down to 0%). All three controls are in **Settings → Stable Diffusion → TensorRT**, and available in
+the X/Y/Z plot script.
 
 <br>
 

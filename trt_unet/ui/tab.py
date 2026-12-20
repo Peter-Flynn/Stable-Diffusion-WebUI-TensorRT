@@ -1,5 +1,4 @@
 # Gradio TensorRT tab UI, WebUI Speed Hacks settings, and X/Y/Z plot axes.
-# Non-Gradio state/build orchestration and FastAPI /trt/* endpoints live in api.py.
 import contextlib
 import json
 import re
@@ -12,7 +11,7 @@ from modules.ui_common import refresh_symbol
 from modules.ui_components import ToolButton
 
 from . import api
-from .. import common, compat, store
+from .. import arch as arch_mod, common, compat, store
 from ..build import quant
 from ..vae import records as vae_mod
 from ..profiles import FIELDS, PRESETS, Profile, default_profiles, presets_for
@@ -29,7 +28,7 @@ HELP = """
 
 **Profiles** set the resolutions, batch sizes, and prompt lengths the engines are built for. Each is tuned for its optimal values, and accepts anything from min to max – narrower ranges build faster, and can run slightly faster. UNet engines support ControlNet and T2I-Adapter directly in the same engine; anything unsupported (Control-LoRA, DiT ControlNet, model patches like FreeU, unsupported custom sampler hooks, or sizes outside every profile) is run on PyTorch instead, with a notice.
 
-**Engine precision** (in **Advanced**, for DiTs and for UNets on Ada/Hopper/Blackwell GPUs) chooses the execution precision. `Auto` matches dedicated `NVFP4`, `MXFP8` (Blackwell), and `FP8` (Ada/Hopper/Blackwell) checkpoints natively for zero re-quantization loss, and otherwise picks the highest-quality precision supported by your GPU that fits VRAM (`FP16` / `BF16`, `MXFP8` / `NVFP4` on Blackwell, `FP8`, `INT8`, `INT4`). On UNets, `FP8` / `MXFP8` quantizes SpatialTransformer Linear layers only (keeping Conv2d layers in 16-bit). Pre-quantized `NVFP4`, `GGUF NVFP4`, `MXFP8`, `FP8`, and standard `INT8` weights (and calibrated `input_scale`s) pass straight through into matching engines without re-quantizing; GPUs without hardware support for a checkpoint's format upcast automatically. **Keep engines for other precisions** retains previously built precisions on disk so you can switch between them without rebuilding; uncheck it to remove other precisions on the next build.
+**Engine precision** (in **Advanced**, for DiTs and for UNets on Ada/Hopper/Blackwell GPUs) chooses the execution precision. `Auto` matches dedicated `NVFP4`, `MXFP8` (Blackwell), `FP8` (Ada/Hopper/Blackwell), and ConvRot `INT8` checkpoints natively for zero re-quantization loss, and otherwise picks the highest-quality precision supported by your GPU that fits VRAM (`FP16` / `BF16`, `MXFP8` / `NVFP4` on Blackwell, `FP8`, `INT8`, `INT4`). Pre-quantized `NVFP4`, `GGUF NVFP4`, `MXFP8`, `FP8`, and ConvRot `INT8` weights (and calibrated `input_scale`s) pass straight through into matching engines without re-quantizing. `INT8` engines are ConvRot W8A8 (Hadamard-rotated, with per-token activation scales), so other INT8 checkpoints are rotated and re-quantized; GPUs without hardware support for a checkpoint's format upcast automatically. **Keep engines for other precisions** retains previously built precisions on disk so you can switch between them without rebuilding; uncheck it to remove other precisions on the next build.
 
 **Engine modes** are chosen on first build, and can only be changed while no engines exist:
 - *Per-profile engines* – one engine per profile, loaded as needed. Only one is loaded at a time, using about as much VRAM as the checkpoint's model. Each batch starts on the engine that fits it best, and stays on it for any later pass (ex. Hires. fix) it covers.
@@ -43,11 +42,12 @@ Swapped-out engines are kept in RAM (with their weights) when there's room to sp
 
 **The VAE**'s encoder and decoder get engines too (for SD 1.x / SD 2.x / SDXL / Mugen, 16-ch Flux / Chroma / Lumina2 / Z-Image, Flux.2 / MOSS-Image, and single-frame Wan / Qwen2D / Qwen2.1 VAEs for Anima, Qwen-Image, and Krea 2), built alongside the UNet/DiT's for the sizes its profiles cover. Whole images run in the precision the WebUI uses for the VAE (BF16, or FP16/FP32 on GPUs without it). Large decodes (ex. Hires. fix) are split into exact strips to save VRAM, with identical results – scaled down between normalizations in FP16 so nothing overflows. Each decode and encode takes the first of these with room: whole, in strips, then either with the model engine unloaded – otherwise, it runs on PyTorch.
 
-**Speed Hacks** accelerate denoising steps with adaptive closed-loop error control:
-- On **UNets** (SD 1.x / SD 2.x / SDXL / Mugen), they implement [DeepCache](https://github.com/horseee/DeepCache) – about half of the steps run on a small engine of the outermost blocks using cached deep features, with fresh noise separated out for ancestral/SDE samplers.
-- On **DiTs** (Flux.1, Flux.2, Chroma, Lumina2 / Z-Image, Anima, MOSS-Image, Qwen-Image, Krea 2), they combine quality-tiered trajectory forecasting (self-selecting between VDE and FreqCa in clean-image $\\hat{x}_0$-space with Wiener/guidance-aware error checks) and late/mid-pass CFG acceleration, with zero extra engine or VRAM overhead while keeping ancestral/SDE samplers fresh-noise safe.
+**Speed Hacks** accelerate denoising without changing your step count, across a **quality** scale from `0.0` to `1.2`:
+- On **UNets** (SD 1.x / SD 2.x / SDXL / Mugen), quality `≤ 1.0` uses [DeepCache](https://github.com/horseee/DeepCache) with a shallow outer-block engine (keeping ancestral/SDE fresh noise exact) and Stein-pure spectral detail restoration (`SSSI-Stein`) below `1.0`.
+- On **DiTs** (Flux.1, Flux.2, Chroma, Lumina2 / Z-Image, Anima, MOSS-Image, Qwen-Image / Qwen-Image 2.1, Krea 2), quality `< 1.0` uses a Split-Depth shallow engine (reusing deep core-block residuals while recomputing early and late blocks, plus trajectory/CFG shortcuts at low quality) paired with `SSSI-Stein`; quality `1.0` switches to bidirectional CFG control-variate smoothing (`BCV-RTS`).
+- Above `1.0` (up to `1.2`), `CFG > 1` models reinvest `BCV-RTS` savings alongside `SSSI-Stein` to push visual detail beyond `Automatic` while staying faster: deterministic DiTs add `B=1` midpoint stages (`Mid2S`), ancestral DiTs add exact `B=2` hybrid sub-step/midpoint stages, and 1st-order UNets add dense high-frequency shallow self-guidance (`ShSLG HF`); 2nd-order multistep UNets (`DPM++ 2M` / `SDE`) and `CFG = 1` DiTs stand down cleanly.
 
-The first 15%, and last 5% of steps are always computed in full, as they determine composition, and fine detail. In between, **quality** sets how long a full step may wait while the measured error stays within tolerance. All three are adjustable in **Settings → Stable Diffusion → TensorRT**, and in the X/Y/Z plot script.
+`1.0` targets visual identity with `Automatic`, `0.8` is the default speed/quality balance, and `0.0` is the maximum-speed floor. The first 15% and last 5% of steps default to running in full (adjustable down to 0%). All three controls are in **Settings → Stable Diffusion → TensorRT**, and in the X/Y/Z plot script.
 """
 
 
@@ -83,11 +83,9 @@ def _mode_of(label) -> str:
     return next((m for m, text in MODE_LABELS.items() if text == label), store.PER_PROFILE)
 
 
-def _mode_outputs(selected=None):
-    have = bool(store.records())
+def _mode_outputs(selected=None, *, have: bool, mode: str):
     if have:
         SETTLED.set()
-    mode = store.mode()
     asking = not SETTLED.is_set()
     shown = _mode_of(selected) if selected and not have else mode
     if asking:
@@ -98,7 +96,7 @@ def _mode_outputs(selected=None):
         title = f"**Engine mode:** {MODE_LABELS[mode]} · there are no engines, so it can still change."
     return (
         title,
-        gr.update(value=MODE_LABELS[shown], visible=not have, interactive=not api.BUILDING.is_set()),
+        gr.update(value=MODE_LABELS[shown], visible=not have, interactive=not api.is_busy()),
         gr.update(value=_mode_help(shown), visible=not have),
         gr.update(visible=asking),
         gr.update(visible=not asking),
@@ -109,8 +107,26 @@ def _flat(p) -> list:
     return [v for f in FIELDS for v in (p[f] if isinstance(p, dict) else getattr(p, f))]
 
 
-def _preset_values():
-    return {name: _flat(p) for presets in PRESETS.values() for name, p in presets.items()}
+_PRESET_VALUES = {name: _flat(p) for presets in PRESETS.values() for name, p in presets.items()}
+_NUMBER_FIELDS = tuple(f"{f}_{l}" for f in FIELDS for l in LEVEL_LABELS)
+_REFRESH_FIELDS = (
+    "status", "draft_arch", "draft", "table", "selector", "build_button",
+    *_NUMBER_FIELDS,
+    "preset", "engines", "engine_choice", "delete_button", "cancel_button",
+    "mode_title", "mode_radio", "mode_help", "mode_confirm", "main",
+    "load_button", "precision_dropdown", "keep_precisions_cb",
+    "memory_view", "unload_button", "force_rebuild_cb", "rebuild_vae_button", "clear_cache_button",
+    "add_button", "save_button", "remove_button",
+)
+_BUILD_DISABLE_KEYS = (
+    "mode_radio", "precision_dropdown", "keep_precisions_cb", "force_rebuild_cb",
+    "rebuild_vae_button", "clear_cache_button", "unload_button", "delete_button",
+    "add_button", "save_button", "remove_button",
+)
+
+
+def _no_refresh():
+    return (gr.update(),) * len(_REFRESH_FIELDS)
 
 
 def _last_run_line() -> str:
@@ -156,7 +172,7 @@ def _last_run_line() -> str:
                 bits.append("evicted UNet")
             parts.append(f"VAE {verb}: {', '.join(bits)}")
         else:
-            reason = ev.get("fallback_reason") or ev.get("reason") or "fallback"
+            reason = ev.get("fallback_reason") or "fallback"
             parts.append(f"VAE {verb}: PyTorch ({reason})")
     return f"**Last run:** {' · '.join(parts)}" if parts else ""
 
@@ -191,21 +207,19 @@ def _memory_view() -> str:
     return "\n".join(lines)
 
 
-_UNSET = object()
-
-
-def _status(sd_model, arch, records, precision=None, asking=False, patcher=None, pending=_UNSET) -> str:
+def _status(
+    sd_model, arch, records, precision, asking, pending,
+    *, ckpt_info, arch_records, vae, vae_records,
+) -> str:
     try:
         version = common.trt_version()
     except Exception as e:
         return f"### TensorRT isn't available\n`{e}`\n\nRestart the WebUI: the extension installs or updates it."
-    if pending is _UNSET:
-        pending = api.pending_neo_checkpoint()
-    if not compat.is_loaded_sd_model(sd_model):
+    if sd_model is None:
         if pending is not None:
             return f"Checkpoint `{pending.model_name}` is selected, but Forge Neo hasn't loaded it yet. Click **Load selected checkpoint** (or generate an image first), then build engines."
         return "No checkpoint is loaded. Load one, then refresh this tab."
-    name = sd_model.sd_checkpoint_info.model_name
+    name = getattr(sd_model.sd_checkpoint_info, "model_name", "unknown")
     pending_note = (
         f"*Selected checkpoint `{pending.model_name}` isn't loaded yet — click **Load selected checkpoint** to switch before building.*"
         if pending is not None else ""
@@ -213,7 +227,6 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
     if arch is None:
         base = f"`{name}` isn't a model TensorRT engines can run (SD 1.x, SD 2.x, SDXL, Mugen, Flux.1, Flux.2, Chroma, Lumina2 / Z-Image, Anima, MOSS-Image, Qwen-Image, Krea 2, and PixelDiT architectures are supported)."
         return f"{base}\n\n{pending_note}" if pending_note else base
-    ckpt_info = quant.checkpoint_quant_info(patcher, arch=arch) if patcher is not None else quant.CheckpointQuantInfo()
     native_pt = bool(precision and ckpt_info.is_native_passthrough(precision))
     label = api.prec_label(precision)
     prec_badge = f" · **Precision:** {label}" + (" (native pass-through)" if native_pt else "") if precision else ""
@@ -221,16 +234,14 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
     if pending_note:
         lines.append(pending_note)
     if not records:
-        other_precs = []
-        with contextlib.suppress(Exception):
-            other_precs = sorted({api.prec_label(r.precision) for r in store.engines(arch.id)})
+        other_precs = sorted({api.prec_label(r.precision) for r in arch_records if r.loadable})
         if other_precs:
             lines.append(
                 f"There are no {label} engines for this architecture yet "
                 f"(built precisions: {', '.join(other_precs)}). Build them below, or pick a built precision in **Advanced**."
             )
         else:
-            stale = api.stale(arch)
+            stale = api.stale(arch, arch_records=arch_records)
             if stale:
                 if stale[0].same_env:
                     lines.append(
@@ -255,30 +266,36 @@ def _status(sd_model, arch, records, precision=None, asking=False, patcher=None,
                 lines.append(
                     f"**Warning (Low-Quality 4-Bit Quant):** Building `{label}` engines quantizes weights on the fly "
                     f"to 4-bit, which noticeably degrades image quality. For better quality, consider downloading a dedicated "
-                    f"quantized checkpoint ({api.fourbit_ckpt_advice(markdown=True)}"
+                    f"quantized checkpoint {api.fourbit_ckpt_advice(markdown=True)}"
                 )
-        if (last_line := _last_run_line()):
-            lines.append(last_line)
-        return "\n\n".join(lines)
-    held, created = len(store.slots(records)), max(r.meta["created"] for r in records)
-    if records[0].merged:
-        lines.append(f"**Engine:** merged, {api.plural(held, 'profile')}, built {created}; it takes at least {common.gib(records[0].weight_bytes)} of VRAM.")
     else:
-        lines.append(f"**Engines:** {api.plural(held, 'profile')}, last built {created}; the one in use takes about {common.gib(records[0].weight_bytes)} of VRAM.")
-    setting = getattr(shared.opts, "sd_unet", "Automatic")
-    if setting in ("Automatic", "Speed Hacks"):
-        extra = " `Speed Hacks` runs them faster, a little less precisely." if setting == "Automatic" else ""
-        suffix = ", with Speed Hacks" if setting == "Speed Hacks" else ""
-        lines.append(f"`SD Unet` is `{setting}`, so every {arch.name} checkpoint runs on them{suffix}.{extra}")
-    else:
-        lines.append(f"**`SD Unet` is `{setting}`, so generations don't use these engines.** Set it to `Automatic` or `Speed Hacks` in Settings, Stable Diffusion.")
-    if (vae_engines := _vae_status(arch)):
+        held, created = len(store.slots(records)), max(r.meta["created"] for r in records)
+        if records[0].merged:
+            lines.append(f"**Engine:** merged, {api.plural(held, 'profile')}, built {created}; it takes at least {common.gib(records[0].weight_bytes)} of VRAM.")
+        else:
+            lines.append(f"**Engines:** {api.plural(held, 'profile')}, last built {created}; the one in use takes about {common.gib(records[0].weight_bytes)} of VRAM.")
+        from ..runtime import diagnostics
+
+        setting = diagnostics.setting()
+        if setting in (diagnostics.AUTOMATIC, diagnostics.SPEED_HACKS):
+            extra = " `Speed Hacks` runs them faster." if setting == diagnostics.AUTOMATIC else ""
+            suffix = ", with Speed Hacks" if setting == diagnostics.SPEED_HACKS else ""
+            lines.append(f"`SD Unet` is `{setting}`, so every {arch.name} checkpoint runs on them{suffix}.{extra}")
+        else:
+            lines.append(f"**`SD Unet` is `{setting}`, so generations don't use these engines.** Set it to `Automatic` or `Speed Hacks` in Settings, Stable Diffusion.")
+    if (vae_engines := _vae_status(arch, vae=vae, vae_records=vae_records)):
         lines.append(vae_engines)
-    failed = [r for r in records if not r.supports_speed_hacks]
+    failed = [r for r in records if not r.supports_speed_hacks or (r.speed_hacks is None and "speed_hacks_error" in r.meta)]
     if failed:
         retry = "building again retries once" if any(r.retry_speed_hacks for r in failed) else "to try again, delete them and build again"
         reason = failed[0].meta.get("speed_hacks_error") or "not built"
-        lines.append(f"Speed Hacks couldn't be built for {api.plural(len(failed), 'engine')} (`{reason}`), so they run without them; {retry}.")
+        if arch.is_dit:
+            lines.append(
+                f"Split-Depth Speed Hacks couldn't be built for {api.plural(len(failed), 'engine')} (`{reason}`), "
+                f"so they run without Split-Depth shallow acceleration; {retry}."
+            )
+        else:
+            lines.append(f"Speed Hacks couldn't be built for {api.plural(len(failed), 'engine')} (`{reason}`), so they run without them; {retry}.")
     if (last_line := _last_run_line()):
         lines.append(last_line)
     return "\n\n".join(lines)
@@ -288,10 +305,9 @@ def _reach_phrase(verb: str, reach: str) -> str:
     return f"{verb} {reach}" if reach == "no sizes" else f"{verb} up to {reach}"
 
 
-def _vae_status(arch) -> str:
+def _vae_status(arch, *, vae, vae_records) -> str:
     try:
-        vae = vae_mod.loaded_vae()
-        record = vae_mod.record_for(arch.id, vae, ignore_circular=True) if vae is not None and not vae_mod.unsupported(vae) else None
+        record = vae_mod.record_for(arch.id, vae, ignore_circular=True, vae_records=vae_records) if vae is not None and not vae_mod.unsupported(vae) else None
         if record is None:
             return ""
         text = f"**VAE engines:** {vae_mod.precision_label(record.dtype)}; {_reach_phrase('decodes', record.reach())}"
@@ -303,22 +319,21 @@ def _vae_status(arch) -> str:
         return ""
 
 
-def _vae_line(part: str, arch=None) -> str:
+def _vae_line(part: str, arch=None, *, vae=None) -> str:
     if not vae_mod.available():
         return ""
-    if getattr(arch, "kind", None) == "pid":
-        return "*PixelDiT decodes in pixel space (no VAE engines needed).*"
     if part:
         return f"**Building also builds the engines for {part}.**"
-    vae = vae_mod.loaded_vae()
-    reason = "no VAE is loaded" if vae is None else vae_mod.unsupported(vae)
+    reason = vae_mod.unavailable_reason(arch, vae=vae)
+    if getattr(arch, "kind", None) == "pid":
+        return f"*{reason}.*"
     return f"*The VAE runs on PyTorch: {reason}.*" if reason else "*The VAE's engines are built for these sizes.*"
 
 
-def _draft_view(profiles: list, records, mode, vae_part: str = "", precision=None, prune_other: int = 0, plan=None, force: bool = False, arch=None) -> str:
+def _draft_view(profiles: list, records, mode, vae_part: str, precision, prune_other: int, plan: tuple, force: bool, arch, *, vae=None) -> str:
     if not profiles:
         return "*No profiles. Add at least one to build an engine.*"
-    todo, extra = plan if plan is not None else api.plan(profiles, records, mode, precision=precision, force=force)
+    todo, extra = plan
     by_key = {r.engine_key: r for r in records}
     merged_key = next(iter(store.wanted_keys(profiles, mode, precision=precision))) if mode == store.MERGED else None
     rows = ["| # | Width | Height | Batch size | Prompt tokens | Engine |", "|:-:|:-:|:-:|:-:|:-:|:-:|"]
@@ -341,7 +356,7 @@ def _draft_view(profiles: list, records, mode, vae_part: str = "", precision=Non
         rows.append(f"**Building also deletes the {api.plural(extra, 'engine')} of profiles no longer listed.**")
     if prune_other:
         rows.append(f"**Building also deletes the {api.plural(prune_other, 'engine')} of other precisions.**")
-    rows.append(_vae_line(vae_part, arch=arch))
+    rows.append(_vae_line(vae_part, arch=arch, vae=vae))
     return "\n".join(rows)
 
 
@@ -354,20 +369,31 @@ def _index(choice):
     return int(match.group(1)) - 1 if match else None
 
 
-def _draft_outputs(draft, records, select=None, arch=None, precision=None, sync_arch=None, force_rebuild: bool = False):
-    mode = store.mode()
+def _draft_outputs(
+    draft, records, select=None, arch=None, precision=None, sync_arch=None, force_rebuild: bool = False,
+    *, mode=None, arch_records=None, vae=None, vae_records=None,
+):
+    mode = store.mode() if mode is None else mode
     profiles = [Profile.from_dict(d) for d in draft]
     choices = [NEW] + [_label(i, p) for i, p in enumerate(profiles)]
     selected = choices[select + 1] if select is not None and select < len(profiles) else NEW
     todo, extra = api.plan(profiles, records, mode, precision=precision, force=bool(force_rebuild))
-    prune_other = api.other_precision_count(arch, precision)
-    vpart = api.vae_part(profiles, arch, force=bool(force_rebuild)) if profiles else ""
+    prune_other = api.other_precision_count(arch, precision, arch_records=arch_records)
+    vpart = api.vae_part(profiles, arch, force=bool(force_rebuild), vae=vae, vae_records=vae_records) if profiles else ""
     has_changes = bool(todo or extra or prune_other or vpart)
     if sync_arch is not None and arch is not None and arch.id == sync_arch and store.load_draft(arch.id) is not None:
-        if not profiles or not has_changes:
+        if not profiles:
             store.clear_draft(arch.id)
         else:
-            store.save_draft(arch.id, profiles)
+            if force_rebuild:
+                u_todo, u_extra = api.plan(profiles, records, mode, precision=precision, force=False)
+                unforced_changes = bool(u_todo or u_extra or prune_other or api.vae_part(profiles, arch, force=False, vae=vae, vae_records=vae_records))
+            else:
+                unforced_changes = has_changes
+            if not unforced_changes:
+                store.clear_draft(arch.id)
+            else:
+                store.save_draft(arch.id, profiles)
     if todo:
         verb = "Rebuild" if force_rebuild else "Build"
         build_label = f"{verb} the merged engine" if mode == store.MERGED else f"{verb} {api.plural(len(todo), 'engine')}"
@@ -376,31 +402,29 @@ def _draft_outputs(draft, records, select=None, arch=None, precision=None, sync_
     else:
         build_label = "Update engines" if (extra or prune_other) else "Engines up to date"
     return (
-        _draft_view(profiles, records, mode, vpart, precision=precision, prune_other=prune_other, plan=(todo, extra), force=bool(force_rebuild), arch=arch),
+        _draft_view(profiles, records, mode, vpart, precision, prune_other, (todo, extra), bool(force_rebuild), arch, vae=vae),
         gr.update(choices=choices, value=selected),
-        gr.update(value=build_label, interactive=bool(profiles) and has_changes and not api.BUILDING.is_set()),
+        gr.update(value=build_label, interactive=bool(profiles) and has_changes and not api.is_busy()),
     )
 
 
 def _group_parts(r) -> tuple:
-    label = f"{r.arch.label} [{api.prec_label(r.precision)}]" if r.precision else r.arch.label
-    return label, f"{r.meta['gpu_name']}, TensorRT {r.meta['trt']}"
+    return f"{r.arch.label} [{api.prec_label(r.precision)}]", f"{r.meta['gpu_name']}, TensorRT {r.meta['trt']}"
 
 
-def _groups() -> dict:
+def _groups(all_records=None) -> dict:
     by_group = {}
-    for r in store.records():
+    for r in (store.records() if all_records is None else all_records):
         by_group.setdefault(r.group, []).append(r)
     return {" · ".join(_group_parts(rs[-1])): rs for rs in by_group.values()}
 
 
-def _engines_view(arch, precision=None, groups=None) -> str:
-    groups = _groups() if groups is None else groups
+def _engines_view(arch, precision, groups: dict) -> str:
     if not groups:
         return "*No engines yet.*"
     rows = ["| Architecture | Profiles | VRAM | Built for |", "|---|:-:|:-:|---|"]
     for group in groups.values():
-        r = group[0]
+        r = group[-1]
         label, built_for = _group_parts(r)
         any_loadable = any(e.loadable for e in group)
         all_loadable = all(e.loadable for e in group)
@@ -417,60 +441,84 @@ def _engines_view(arch, precision=None, groups=None) -> str:
     return "\n".join(rows)
 
 
-def _can_rebuild_vae(arch, draft) -> bool:
-    if arch is None or getattr(arch, "kind", None) == "pid" or not draft or not vae_mod.available():
-        return False
-    vae = vae_mod.loaded_vae()
-    return vae is not None and not vae_mod.unsupported(vae)
+def _can_rebuild_vae(arch, draft, *, vae=None) -> bool:
+    return arch is not None and bool(draft) and not vae_mod.unavailable_reason(arch, vae=vae)
 
 
-def refresh(draft=None, draft_arch=None, selected=None, *, force_rebuild: bool = False):
-    sd_model, patcher, arch, records, precision = api.current()
-    form = [gr.update()] * (len(FIELDS) * 3)
+def refresh(draft=None, draft_arch=None, force_rebuild: bool = False, selected=None, *, reset_force: bool = False):
+    sd_model, patcher, arch = arch_mod.current()
+    all_records = store.records()
+    arch_records = [r for r in all_records if r.arch.id == arch.id] if arch is not None else []
+    ckpt_info = quant.checkpoint_quant_info(patcher, arch=arch) if (arch is not None and patcher is not None) else quant.CheckpointQuantInfo()
+    precision = store.active_precision(arch, patcher, ckpt_info=ckpt_info) if arch is not None else None
+    records = [r for r in arch_records if r.loadable and r.precision == precision] if arch is not None else []
+    vae = vae_mod.loaded_vae() if arch is not None else None
+    vae_records = vae_mod.records(arch.id) if (arch is not None and vae is not None) else []
+    form = [gr.update()] * len(_NUMBER_FIELDS)
+    arch_switched = draft_arch is not None and (arch is None or draft_arch != arch.id)
     if arch is not None and (draft is None or draft_arch != arch.id):
-        draft = api.baseline_draft(arch, records)
+        draft = api.baseline_draft(arch, records, arch_records=arch_records)
         form = _flat(default_profiles(arch)[0])
     elif arch is None:
         draft = []
-    groups = _groups()
+    mode = store.mode(all_records)
+    groups = _groups(all_records)
     engines = list(groups)
-    mode_outputs = _mode_outputs(selected)
+    m_title, m_radio, m_help, m_confirm, m_main = _mode_outputs(selected, have=bool(all_records), mode=mode)
     pending = api.pending_neo_checkpoint()
     prec_vis = api.precision_visible(arch)
-    prec_choices, prec_value = api.precision_choices(arch, patcher)
-    preset_choices = list(_preset_values()) if arch is None else list(presets_for(arch))
+    prec_choices, prec_value = api.precision_choices(arch, patcher, ckpt_info=ckpt_info)
+    preset_choices = list(_PRESET_VALUES) if arch is None else list(presets_for(arch))
     tc_bytes = store.timing_cache_bytes()
     tc_label = f"Clear timing cache ({common.gib(tc_bytes)})" if tc_bytes else "Clear timing cache (empty)"
-    busy = api.BUILDING.is_set()
-    return (
-        _status(sd_model, arch, records, precision=precision, asking=not SETTLED.is_set(), patcher=patcher, pending=pending),
-        arch.id if arch else None,
-        draft,
-        *_draft_outputs(draft, records, arch=arch, precision=precision, force_rebuild=force_rebuild),
-        *form,
-        gr.update(choices=preset_choices, value=None),
-        _engines_view(arch, precision=precision, groups=groups),
-        gr.update(choices=engines, value=None, visible=bool(engines)),
-        gr.update(visible=bool(engines), interactive=not busy),
-        gr.update(visible=busy),
-        *mode_outputs,
-        gr.update(visible=pending is not None and not busy),
-        gr.update(choices=prec_choices, value=prec_value, visible=prec_vis, interactive=not busy),
-        gr.update(value=store.keep_precisions(), visible=prec_vis, interactive=not busy),
-        _memory_view(),
-        gr.update(interactive=not busy),
-        gr.update(value=bool(force_rebuild), interactive=not busy),
-        gr.update(interactive=_can_rebuild_vae(arch, draft) and not busy),
-        gr.update(value=tc_label, interactive=bool(tc_bytes) and not busy),
+    busy = api.is_busy()
+    btn_upd = gr.update(interactive=not busy)
+    hide_btn = gr.update(visible=False, interactive=not busy)
+    reset_f = reset_force or arch_switched
+    force_eff = False if reset_f else bool(force_rebuild)
+    force_upd = gr.update(value=False, interactive=not busy) if reset_f else btn_upd
+    table_v, sel_v, build_v = _draft_outputs(
+        draft, records, arch=arch, precision=precision, force_rebuild=force_eff,
+        mode=mode, arch_records=arch_records, vae=vae, vae_records=vae_records,
     )
-
-
-def toggle_force_rebuild(force_rebuild, draft, draft_arch):
-    return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild))
+    vals = {
+        "status": _status(
+            sd_model, arch, records, precision, not SETTLED.is_set(), pending,
+            ckpt_info=ckpt_info, arch_records=arch_records, vae=vae, vae_records=vae_records,
+        ),
+        "draft_arch": arch.id if arch else None,
+        "draft": draft,
+        "table": table_v,
+        "selector": sel_v,
+        "build_button": build_v,
+        **dict(zip(_NUMBER_FIELDS, form)),
+        "preset": gr.update(choices=preset_choices, value=None),
+        "engines": _engines_view(arch, precision, groups),
+        "engine_choice": gr.update(choices=engines, value=None, visible=bool(engines)),
+        "delete_button": gr.update(visible=bool(engines), interactive=not busy),
+        "cancel_button": gr.update(visible=busy),
+        "mode_title": m_title,
+        "mode_radio": m_radio,
+        "mode_help": m_help,
+        "mode_confirm": m_confirm,
+        "main": m_main,
+        "load_button": gr.update(visible=pending is not None and not busy),
+        "precision_dropdown": gr.update(choices=prec_choices, value=prec_value, visible=prec_vis, interactive=not busy),
+        "keep_precisions_cb": gr.update(value=store.keep_precisions(), visible=prec_vis, interactive=not busy),
+        "memory_view": _memory_view(),
+        "unload_button": btn_upd,
+        "force_rebuild_cb": force_upd,
+        "rebuild_vae_button": gr.update(interactive=_can_rebuild_vae(arch, draft, vae=vae) and not busy),
+        "clear_cache_button": gr.update(value=tc_label, interactive=bool(tc_bytes) and not busy),
+        "add_button": btn_upd,
+        "save_button": hide_btn,
+        "remove_button": hide_btn,
+    }
+    return tuple(vals[k] for k in _REFRESH_FIELDS)
 
 
 def load_checkpoint(draft=None, draft_arch=None):
-    if compat.is_neo() and not api.BUILDING.is_set():
+    if compat.is_neo() and not api.is_busy():
         from modules import sd_models
         from modules.call_queue import queue_lock
 
@@ -481,58 +529,66 @@ def load_checkpoint(draft=None, draft_arch=None):
                     reload_fn()
             except Exception as e:
                 common.notify(f"Couldn't load the selected checkpoint: {e}", e)
-    return refresh(draft, draft_arch)
+    return refresh(draft, draft_arch, reset_force=True)
 
 
-def _set_mode(label, draft, draft_arch, settle: bool):
+def _set_mode(label, draft, draft_arch, force_rebuild, settle: bool):
     if not settle and not SETTLED.is_set():
-        return refresh(draft, draft_arch, selected=label)
+        return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild), selected=label)
     mode = _mode_of(label)
-    if settle or (mode != store.mode() and not api.BUILDING.is_set()):
+    if not settle and (api.is_busy() or mode == store.mode()):
+        return _no_refresh()
+    if not api.is_busy() and (settle or mode != store.mode()):
         try:
             store.set_mode(mode)
             if settle:
                 SETTLED.set()
         except Exception as e:
             common.logger.warning(f"Couldn't {'set' if settle else 'change'} the engine mode: {e}")
-    return refresh(draft, draft_arch)
+    return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild))
 
 
-def choose_mode(label, draft, draft_arch):
-    return _set_mode(label, draft, draft_arch, settle=True)
+def change_precision(label, draft, draft_arch, force_rebuild=False):
+    new_prec = api.canonical_precision(label)
+    if api.is_busy() or new_prec is None:
+        return _no_refresh()
+    _, patcher, arch = arch_mod.current()
+    if arch is None:
+        return _no_refresh()
+    saved = store.saved_precision(arch.id)
+    supported = quant.supported_precisions_for(arch)
+    if (new_prec != quant.AUTO and new_prec not in supported) or new_prec == saved or (new_prec == quant.AUTO and saved not in supported):
+        return _no_refresh()
+    unmodified = draft is None or draft_arch != arch.id or draft == api.baseline_draft(arch, store.engines(arch.id, precision=store.active_precision(arch, patcher)))
+    try:
+        store.set_precision(arch.id, new_prec)
+        api.bump_ui_epoch()
+    except Exception as e:
+        common.logger.warning(f"Couldn't change the engine precision: {e}")
+    else:
+        if unmodified and store.load_draft(arch.id) is None:
+            draft = draft_arch = None
+    return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild))
 
 
-def change_mode(label, draft, draft_arch):
-    return _set_mode(label, draft, draft_arch, settle=False)
+def change_keep_precisions(keep, draft, draft_arch, force_rebuild=False):
+    if api.is_busy() or bool(keep) == store.keep_precisions():
+        return _no_refresh()
+    try:
+        store.set_keep_precisions(bool(keep))
+    except Exception as e:
+        common.logger.warning(f"Couldn't save precision retention setting: {e}")
+    return refresh(draft, draft_arch, force_rebuild=bool(force_rebuild))
 
 
-def change_precision(label, draft, draft_arch):
-    if not api.BUILDING.is_set():
-        _, _, arch, old_records, _ = api.current()
-        if arch is not None:
-            new_prec = api.precision_of(label)
-            saved = store.saved_precision(arch.id)
-            supported = quant.supported_precisions_for(arch)
-            if new_prec != saved and not (new_prec == quant.AUTO and saved not in supported):
-                unmodified = draft is None or draft_arch != arch.id or draft == api.baseline_draft(arch, old_records)
-                try:
-                    store.set_precision(arch.id, new_prec)
-                    api.bump_ui_epoch()
-                except Exception as e:
-                    common.logger.warning(f"Couldn't change the engine precision: {e}")
-                else:
-                    if unmodified and store.load_draft(arch.id) is None:
-                        draft = draft_arch = None
-    return refresh(draft, draft_arch)
-
-
-def change_keep_precisions(keep, draft, draft_arch):
-    if not api.BUILDING.is_set() and bool(keep) != store.keep_precisions():
-        try:
-            store.set_keep_precisions(bool(keep))
-        except Exception as e:
-            common.logger.warning(f"Couldn't save precision retention setting: {e}")
-    return refresh(draft, draft_arch)
+def _toggle_force_rebuild(force_rebuild, draft, draft_arch):
+    if api.is_busy():
+        return gr.update(), gr.update()
+    _, _, arch, records, precision = api.current()
+    if arch is None or (draft_arch is not None and arch.id != draft_arch):
+        return gr.update(), gr.update()
+    table_v, _, build_v = _draft_outputs(draft or [], records, arch=arch, precision=precision, force_rebuild=bool(force_rebuild))
+    return table_v, build_v
 
 
 def select_profile(draft, choice):
@@ -545,7 +601,7 @@ def select_profile(draft, choice):
 def _read_profile(values, arch):
     try:
         numbers = [int(v) for v in values]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, "Fill in every field with a whole number."
     if min(numbers) < 1:
         return None, "Every value must be at least 1."
@@ -561,7 +617,11 @@ def _same_as(draft, profile, skip=None):
 
 
 def _edit_profile(draft, draft_arch, choice=None, values=None, *, adding: bool = False, force_rebuild: bool = False):
+    if api.is_busy():
+        return (draft, gr.update(), gr.update(), gr.update(), "Wait for the current build to finish.", gr.update())
     _, _, arch, records, precision = api.current()
+    if arch is None or (draft_arch is not None and arch.id != draft_arch):
+        return (draft, gr.update(), gr.update(), gr.update(), "The loaded checkpoint changed — refresh this tab before editing profiles.", gr.update())
     index = None if adding else _index(choice)
     select, sync_arch, note = index, None, ""
     if values is None:
@@ -569,7 +629,9 @@ def _edit_profile(draft, draft_arch, choice=None, values=None, *, adding: bool =
             draft, sync_arch, select = [d for i, d in enumerate(draft) if i != index], draft_arch, None
     else:
         profile, note = _read_profile(values, arch)
-        if profile is not None and (adding or (index is not None and index < len(draft))):
+        if profile is None:
+            return (draft, gr.update(), gr.update(), gr.update(), note, gr.update())
+        if adding or (index is not None and index < len(draft)):
             same = _same_as(draft, profile, skip=index)
             if same is not None:
                 select = same if adding else index
@@ -581,62 +643,42 @@ def _edit_profile(draft, draft_arch, choice=None, values=None, *, adding: bool =
                     select = len(draft) - 1
                 else:
                     draft[index] = profile.to_dict()
-    return (draft, *_draft_outputs(draft, records, select=select, arch=arch, precision=precision, sync_arch=sync_arch, force_rebuild=bool(force_rebuild)), note)
-
-
-def add_profile(draft, draft_arch, force_rebuild, *values):
-    return _edit_profile(draft, draft_arch, values=values, adding=True, force_rebuild=bool(force_rebuild))
-
-
-def save_profile(draft, draft_arch, choice, force_rebuild, *values):
-    return _edit_profile(draft, draft_arch, choice=choice, values=values, force_rebuild=bool(force_rebuild))
-
-
-def remove_profile(draft, draft_arch, choice, force_rebuild=False):
-    return _edit_profile(draft, draft_arch, choice=choice, force_rebuild=bool(force_rebuild))
-
-
-def _ui_build(draft, draft_arch, optimization_level, *, force_rebuild: bool, vae_only: bool, progress):
-    opt_level = int(optimization_level)
-    cb = (lambda f, t: progress(f, desc=t)) if progress is not None else None
-    if not api.BUILD_LOCK.acquire(blocking=False):
-        return "### A build is already running\nWait for it to finish or cancel it.", draft
-    api.BUILDING.set()
-    msg, out_draft, _ = api.run_build_locked(
-        draft, draft_arch, opt_level, force_rebuild=force_rebuild, vae_only=vae_only, progress_cb=cb, check_arch=True,
+    vae = vae_mod.loaded_vae()
+    return (
+        draft,
+        *_draft_outputs(draft, records, select=select, arch=arch, precision=precision, sync_arch=sync_arch, force_rebuild=bool(force_rebuild), vae=vae),
+        note,
+        gr.update(interactive=_can_rebuild_vae(arch, draft, vae=vae) and not api.is_busy()),
     )
-    return msg, out_draft
 
 
 def build(draft, draft_arch, optimization_level, force_rebuild=False, progress=gr.Progress()):
-    return _ui_build(draft, draft_arch, optimization_level, force_rebuild=bool(force_rebuild), vae_only=False, progress=progress)
+    cb = (lambda f, t: progress(f, desc=t)) if progress is not None else None
+    return api.run_ui_build(draft, draft_arch, optimization_level, force_rebuild=bool(force_rebuild), vae_only=False, progress_cb=cb)
 
 
 def rebuild_vae(draft, draft_arch, optimization_level, progress=gr.Progress()):
-    return _ui_build(draft, draft_arch, optimization_level, force_rebuild=True, vae_only=True, progress=progress)
+    cb = (lambda f, t: progress(f, desc=t)) if progress is not None else None
+    return api.run_ui_build(draft, draft_arch, optimization_level, force_rebuild=True, vae_only=True, progress_cb=cb)
 
 
 def _build_started():
-    from ..build import export
-
-    if not api.BUILDING.is_set() and not api.BUILD_LOCK.locked():
-        export.CANCEL.clear()
-    return (gr.update(interactive=False), gr.update(visible=True), "", *(gr.update(interactive=False),) * 8)
+    api.mark_pending_build()
+    return (gr.update(interactive=False), gr.update(visible=True), "", gr.update(visible=False), *(gr.update(interactive=False),) * len(_BUILD_DISABLE_KEYS))
 
 
-def clear_timing_cache_action(draft, draft_arch):
-    if api.BUILDING.is_set() or not api.BUILD_LOCK.acquire(blocking=False):
-        note = "### Timing cache unchanged\nCannot clear the timing cache while a build is running."
+def clear_timing_cache_action(draft, draft_arch, force_rebuild=False):
+    res = api.clear_timing_cache()
+    if not res.get("ok"):
+        note = f"### Timing cache unchanged\n{res.get('error', 'Busy.')}"
+    elif res.get("freed_bytes"):
+        note = f"### Timing cache cleared\nFreed {common.gib(res['freed_bytes'])}."
     else:
-        try:
-            freed = store.clear_timing_cache()
-        finally:
-            api.BUILD_LOCK.release()
-        note = f"### Timing cache cleared\nFreed {common.gib(freed)}." if freed else "### Timing cache\nTiming cache is already empty."
-    return (note, *refresh(draft, draft_arch))
+        note = "### Timing cache\nTiming cache is already empty."
+    return (note, *refresh(draft, draft_arch, force_rebuild=bool(force_rebuild)))
 
 
-def unload_action(draft, draft_arch):
+def unload_action(draft, draft_arch, force_rebuild=False):
     res = api.unload_memory(clear_ram_cache=True)
     if res.get("ok"):
         parts = []
@@ -648,28 +690,19 @@ def unload_action(draft, draft_arch):
         note = f"### Memory freed\n{detail}"
     else:
         note = f"### Could not unload right now\n{res.get('error', 'Busy.')}"
-    return (note, *refresh(draft, draft_arch))
+    return (note, *refresh(draft, draft_arch, force_rebuild=bool(force_rebuild)))
 
 
-def delete_engine(choice, draft, draft_arch):
-    from modules.call_queue import queue_lock
-
-    if choice and not api.BUILDING.is_set() and api.BUILD_LOCK.acquire(blocking=False):
-        try:
-            with queue_lock:
-                group = _groups().get(choice)
-                if group:
-                    api.release_engines()
-                    dropped = {r.key for r in group}
-                    base_group = group[0].group[:3]
-                    if not any(r.group[:3] == base_group for r in store.records() if r.key not in dropped):
-                        vae_mod.delete_for(group[0].meta["arch"]["id"], group[0].meta["gpu"], group[0].meta["trt"])
-                    store.delete(group)
-                    api.bump_ui_epoch()
-                    common.logger.info(f"Deleted {api.plural(len(group), 'engine')}: {choice}.")
-        finally:
-            api.BUILD_LOCK.release()
-    return refresh(draft, draft_arch)
+def delete_engine(choice, draft, draft_arch, force_rebuild=False):
+    if not choice:
+        return (gr.update(), *_no_refresh())
+    note = gr.update()
+    res = api.delete_engine_group(choice, _groups)
+    if not res.get("ok"):
+        note = f"### Could not delete right now\n{res.get('error', 'Busy.')}"
+    elif res.get("deleted"):
+        note = f"### Engines deleted\nDeleted {api.plural(res['deleted'], 'engine')}: `{choice}`."
+    return (note, *refresh(draft, draft_arch, force_rebuild=bool(force_rebuild)))
 
 
 def on_ui_settings():
@@ -682,8 +715,8 @@ def on_ui_settings():
          "where composition and colors settle; more keeps images closer to running without Speed Hacks, less runs faster"),
         (runtime.FULL_END, round(speed.TAIL * 100), "Speed Hacks: share of steps at the end that run in full (%)", pct,
          "where fine detail settles; the last step always runs in full"),
-        (runtime.QUALITY, speed.QUALITY, "Speed Hacks: quality", {"minimum": 0, "maximum": 1, "step": 0.01},
-         "higher stays closer to full denoising; 0.9 is the default balance; lower skips more work (longer gaps between full UNet steps, looser error tolerance and more CFG shortcuts on DiTs) for extra speed, down to maximum skipping between the start and end shares at 0"),
+        (runtime.QUALITY, speed.QUALITY, "Speed Hacks: quality", {"minimum": 0, "maximum": speed.QUALITY_MAX, "step": 0.01},
+         f"1.2 maximizes visual quality while staying faster than Automatic; 1.0 targets visual identity with Automatic; {speed.QUALITY:g} is the default balance; lower values skip progressively more work down to maximum speed at 0.0"),
     ):
         shared.opts.add_option(
             key, shared.OptionInfo(default, title, gr.Slider, params, section=section, category_id="sd", infotext=runtime.INFOTEXT[key]).info(info),
@@ -708,23 +741,24 @@ def add_xyz_axes():
             xyz.axis_options.append(xyz.AxisOption(label, kind, xyz.apply_override(key)))
     if "[TensorRT] Engine precision" not in labels:
         def _prec_choices():
-            _, _, arch, _, _ = api.current()
+            arch = arch_mod.detect()
             precs = quant.supported_precisions_for(arch) if arch is not None else quant.supported_precisions()
             return ["Auto"] + [quant.LABELS[p] for p in precs]
 
         def _prec_confirm(p, xs):
-            _, _, arch, _, _ = api.current()
-            supported = set(quant.supported_precisions_for(arch) if arch is not None else quant.supported_precisions())
+            arch = arch_mod.detect()
+            # Validate against GPU-wide precisions so cross-architecture Checkpoint x Precision plots aren't rejected.
+            supported = set(quant.supported_precisions())
             built = {r.precision for r in store.engines(arch.id)} if arch is not None else None
             for x in xs:
                 canon = api.canonical_precision(x)
                 if canon is None:
                     raise RuntimeError(f"Unknown TensorRT engine precision: {x!r}")
                 if canon != quant.AUTO and canon not in supported:
-                    raise RuntimeError(f"TensorRT engine precision {x!r} is not supported on this GPU/architecture.")
+                    raise RuntimeError(f"TensorRT engine precision {x!r} is not supported on this GPU.")
                 if built is not None and canon != quant.AUTO and canon not in built:
                     common.logger.info(
-                        f"XYZ Plot: {arch.name} has no built {api.prec_label(canon)} engines yet; those cells will fall back to another built precision or PyTorch."
+                        f"XYZ Plot: {arch.name} has no built {api.prec_label(canon)} engines yet; those cells will fall back to PyTorch."
                     )
 
         def _prec_apply(p, x, xs):
@@ -748,7 +782,6 @@ def add_xyz_axes():
 
 
 def on_ui_tabs():
-    presets = _preset_values()
     first = _flat(default_profiles(2816)[0])
     with gr.Blocks(analytics_enabled=False) as tab:
         with gr.Row(equal_height=False):
@@ -787,7 +820,7 @@ def on_ui_tabs():
                         choices=["Auto"],
                         value="Auto",
                         visible=False,
-                        info="Auto matches native NVFP4/MXFP8/FP8 checkpoints on supported GPUs (zero re-quantization) and otherwise picks the highest-quality precision that fits VRAM.",
+                        info="Auto matches native NVFP4/MXFP8/FP8/ConvRot INT8 checkpoints on supported GPUs (zero re-quantization) and otherwise picks the highest-quality precision that fits VRAM.",
                         elem_id="trt_precision",
                     )
                     keep_precisions_cb = gr.Checkbox(
@@ -822,51 +855,56 @@ def on_ui_tabs():
                     gr.Markdown(HELP)
         for dynamic in (mode_radio, selector, preset, engine_choice, precision_dropdown, keep_precisions_cb, force_rebuild_cb):
             dynamic.do_not_save_to_config = True
-        draft_outputs = [draft, table, selector, build_button]
-        mode_outputs = [mode_title, mode_radio, mode_help, mode_confirm, main]
-        outputs = [
-            status, draft_arch, *draft_outputs, *numbers, preset, engines, engine_choice, delete_button, cancel_button,
-            *mode_outputs, load_button, precision_dropdown, keep_precisions_cb,
-            memory_view, unload_button, force_rebuild_cb, rebuild_vae_button, clear_cache_button,
-        ]
+        comp = {
+            "status": status, "draft_arch": draft_arch, "draft": draft, "table": table,
+            "selector": selector, "build_button": build_button, **dict(zip(_NUMBER_FIELDS, numbers)),
+            "preset": preset, "engines": engines, "engine_choice": engine_choice,
+            "delete_button": delete_button, "cancel_button": cancel_button,
+            "mode_title": mode_title, "mode_radio": mode_radio, "mode_help": mode_help,
+            "mode_confirm": mode_confirm, "main": main, "load_button": load_button,
+            "precision_dropdown": precision_dropdown, "keep_precisions_cb": keep_precisions_cb,
+            "memory_view": memory_view, "unload_button": unload_button,
+            "force_rebuild_cb": force_rebuild_cb, "rebuild_vae_button": rebuild_vae_button,
+            "clear_cache_button": clear_cache_button,
+            "add_button": add_button, "save_button": save_button, "remove_button": remove_button,
+        }
+        outputs = [comp[k] for k in _REFRESH_FIELDS]
+        edit_outputs = [draft, table, selector, build_button, note, rebuild_vae_button]
         # Outputs null to the preset menu last, emptying it, so picking the same preset again still fires .change.
         preset.change(
             None, [preset, *numbers], [*numbers, preset],
-            **{JS: f"(name, ...current) => [...(({json.dumps(presets)})[name] || current.slice(0, {len(numbers)})), null]"},
+            **{JS: f"(name, ...current) => [...(({json.dumps(_PRESET_VALUES)})[name] || current.slice(0, {len(numbers)})), null]"},
         )
         quiet = {"show_progress": "hidden"}
         # javascript/tensorrt.js clicks this button whenever the tab is opened: the loaded checkpoint may have changed.
-        refresh_button.click(refresh, [draft, draft_arch], outputs, **quiet)
+        refresh_button.click(refresh, [draft, draft_arch, force_rebuild_cb], outputs, **quiet)
         load_button.click(load_checkpoint, [draft, draft_arch], outputs)
         tab.load(refresh, None, outputs, **quiet)
-        mode_confirm.click(choose_mode, [mode_radio, draft, draft_arch], outputs, **quiet)
-        mode_radio.change(change_mode, [mode_radio, draft, draft_arch], outputs, **quiet)
-        precision_dropdown.change(change_precision, [precision_dropdown, draft, draft_arch], outputs, **quiet)
-        keep_precisions_cb.change(change_keep_precisions, [keep_precisions_cb, draft, draft_arch], outputs, **quiet)
-        force_rebuild_cb.change(toggle_force_rebuild, [force_rebuild_cb, draft, draft_arch], outputs, **quiet)
+        mode_confirm.click(lambda lbl, d, da, fr=False: _set_mode(lbl, d, da, fr, settle=True), [mode_radio, draft, draft_arch, force_rebuild_cb], outputs, **quiet)
+        mode_radio.change(lambda lbl, d, da, fr=False: _set_mode(lbl, d, da, fr, settle=False), [mode_radio, draft, draft_arch, force_rebuild_cb], outputs, **quiet)
+        precision_dropdown.change(change_precision, [precision_dropdown, draft, draft_arch, force_rebuild_cb], outputs, **quiet)
+        keep_precisions_cb.change(change_keep_precisions, [keep_precisions_cb, draft, draft_arch, force_rebuild_cb], outputs, **quiet)
+        force_rebuild_cb.change(_toggle_force_rebuild, [force_rebuild_cb, draft, draft_arch], [table, build_button], **quiet)
         selector.change(select_profile, [draft, selector], [*numbers, save_button, remove_button], **quiet)
-        add_button.click(add_profile, [draft, draft_arch, force_rebuild_cb, *numbers], [*draft_outputs, note], **quiet)
-        save_button.click(save_profile, [draft, draft_arch, selector, force_rebuild_cb, *numbers], [*draft_outputs, note], **quiet)
-        remove_button.click(remove_profile, [draft, draft_arch, selector, force_rebuild_cb], [*draft_outputs, note], **quiet)
-        build_started_outputs = [
-            build_button, cancel_button, result, mode_radio, precision_dropdown, keep_precisions_cb,
-            force_rebuild_cb, rebuild_vae_button, clear_cache_button, unload_button, delete_button,
-        ]
+        add_button.click(lambda d, da, fr, *vals: _edit_profile(d, da, values=vals, adding=True, force_rebuild=bool(fr)), [draft, draft_arch, force_rebuild_cb, *numbers], edit_outputs, **quiet)
+        save_button.click(lambda d, da, c, fr, *vals: _edit_profile(d, da, choice=c, values=vals, force_rebuild=bool(fr)), [draft, draft_arch, selector, force_rebuild_cb, *numbers], edit_outputs, **quiet)
+        remove_button.click(lambda d, da, c, fr=False: _edit_profile(d, da, choice=c, force_rebuild=bool(fr)), [draft, draft_arch, selector, force_rebuild_cb], edit_outputs, **quiet)
+        build_started_outputs = [build_button, cancel_button, result, load_button, *(comp[k] for k in _BUILD_DISABLE_KEYS)]
         build_button.click(
             _build_started, None, build_started_outputs, queue=False, **quiet,
         ).then(
             build, [draft, draft_arch, level, force_rebuild_cb], [result, draft]
-        ).then(refresh, [draft, draft_arch], outputs, **quiet)
+        ).then(lambda d, da: refresh(d, da, reset_force=True), [draft, draft_arch], outputs, **quiet)
         rebuild_vae_button.click(
             _build_started, None, build_started_outputs, queue=False, **quiet,
         ).then(
             rebuild_vae, [draft, draft_arch, level], [result, draft]
-        ).then(refresh, [draft, draft_arch], outputs, **quiet)
-        clear_cache_button.click(clear_timing_cache_action, [draft, draft_arch], [result, *outputs], **quiet)
-        unload_button.click(unload_action, [draft, draft_arch], [result, *outputs], **quiet)
+        ).then(refresh, [draft, draft_arch, force_rebuild_cb], outputs, **quiet)
+        clear_cache_button.click(clear_timing_cache_action, [draft, draft_arch, force_rebuild_cb], [result, *outputs], **quiet)
+        unload_button.click(unload_action, [draft, draft_arch, force_rebuild_cb], [result, *outputs], **quiet)
         cancel_button.click(api.cancel_build, None, None, queue=False)
         delete_button.click(
-            delete_engine, [engine_choice, draft, draft_arch], outputs, **quiet,
-            **{JS: "(choice, ...rest) => [choice && confirm('Delete the engines of ' + choice + '? Building them again takes a while.') ? choice : null, ...rest.slice(0, 2)]"},
+            delete_engine, [engine_choice, draft, draft_arch, force_rebuild_cb], [result, *outputs], **quiet,
+            **{JS: "(choice, ...rest) => [choice && confirm('Delete the engines of ' + choice + '? Building them again takes a while.') ? choice : null, ...rest.slice(0, 3)]"},
         )
     return [(tab, "TensorRT", "tensorrt")]

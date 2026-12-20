@@ -44,13 +44,17 @@ def setting() -> str:
 def speed_settings() -> tuple:
     from modules import shared
 
-    def fraction(key, default, scale=1.0):
+    def fraction(key, default, scale=1.0, hi=1.0):
         try:
-            return min(max(float(getattr(shared.opts, key)) / scale, 0.0), 1.0)
+            return min(max(float(getattr(shared.opts, key)) / scale, 0.0), hi)
         except Exception:
             return default
 
-    return fraction(FULL_START, speed.WARMUP, 100), fraction(FULL_END, speed.TAIL, 100), fraction(QUALITY, speed.QUALITY)
+    return (
+        fraction(FULL_START, speed.WARMUP, 100),
+        fraction(FULL_END, speed.TAIL, 100),
+        fraction(QUALITY, speed.QUALITY, hi=speed.QUALITY_MAX),
+    )
 
 
 class SpeedHacksOption(sd_unet.SdUnetOption):
@@ -210,6 +214,9 @@ def update_pass_diag(entry: dict, **fields):
         entry.update(fields)
 
 
+_MODE_RANK = {"PyTorch fallback": 0, AUTOMATIC: 1, SPEED_HACKS: 2}
+
+
 def write_infotext_pass(*, mode: str = None, precision: str = None, fallback: str = None):
     if not is_generation_thread():
         return
@@ -218,13 +225,51 @@ def write_infotext_pass(*, mode: str = None, precision: str = None, fallback: st
         return
     if mode is not None:
         cur = params.get("TensorRT")
-        # Preserve Speed Hacks / Automatic once any pass ran on TRT instead of overwriting with PyTorch fallback.
-        if not (mode == "PyTorch fallback" and cur in (AUTOMATIC, SPEED_HACKS)):
+        # Keep the highest-tier TRT mode seen across passes (Speed Hacks > Automatic > PyTorch fallback).
+        if _MODE_RANK.get(mode, 1) >= _MODE_RANK.get(cur, -1):
             params["TensorRT"] = _sanitize_infotext(mode)
     if precision:
         params["TensorRT precision"] = _sanitize_infotext(quant.LABELS.get(precision, precision))
     if fallback:
         params["TensorRT fallback"] = _sanitize_infotext(fallback)
+
+
+def record_fallback(
+    stage: str,
+    category: str,
+    reason: str,
+    *,
+    entry: dict = None,
+    arch=None,
+    x=None,
+    calls_trt: int = None,
+    calls_torch: int = None,
+    create: bool = False,
+):
+    backend = "mixed" if (calls_trt and calls_trt > 0) else "pytorch"
+    if entry is None:
+        if create:
+            new_pass_diag(
+                arch,
+                x,
+                backend=backend,
+                fallback_stage=stage,
+                fallback_category=category,
+                fallback_reason=reason,
+            )
+    else:
+        fields = {
+            "backend": backend,
+            "fallback_stage": stage,
+            "fallback_category": category,
+            "fallback_reason": reason,
+        }
+        if calls_trt is not None:
+            fields["calls_trt"] = calls_trt
+        if calls_torch is not None:
+            fields["calls_torch"] = calls_torch
+        update_pass_diag(entry, **fields)
+    write_infotext_pass(mode="PyTorch fallback", fallback=reason)
 
 
 def record_vae_event(
@@ -275,6 +320,8 @@ def detach_and_clear_infotext(p):
 
 
 def note_speed_hacks(schedule):
+    if not is_generation_thread():
+        return
     params = _gen_params()
     if params is not None:
         params["TensorRT"] = SPEED_HACKS

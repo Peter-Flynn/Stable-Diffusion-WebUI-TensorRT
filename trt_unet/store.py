@@ -1,9 +1,9 @@
-# Engines on disk: models/Unet-trt/<arch id>/<gpu>-<trt>-<key>.plan, a .json of its metadata beside it, and for Speed
-# Hacks the shallow UNet's engine (with fresh.py's graph) as <...>.shallow.plan. Per-profile mode: one engine per
-# profile, keyed by the profile. Merged mode: one engine holding all the architecture's profiles, keyed "merged-" + a
-# hash of their keys. A record's "index"/"indexes" are its profiles' positions in the architecture's profile list. Plans
-# hold no weights: they're refitted from the loaded checkpoint. The mode applies to every engine and can only change
-# while none exist (models/Unet-trt/settings.json).
+# Engines on disk: models/Unet-trt/<arch id>/<gpu>-<trt>-<precision>-<key>.plan, a .json of its metadata beside it,
+# and for Speed Hacks the shallow engine (UNet DeepCache + fresh.py or DiT Split-Depth) as <...>.shallow.plan. Per-profile mode: one
+# engine per profile, keyed by the profile. Merged mode: one engine holding all the architecture's profiles, keyed
+# "merged-" + a hash of their keys. A record's "index"/"indexes" are its profiles' positions in the architecture's
+# profile list. Plans hold no weights: they're refitted from the loaded checkpoint. The mode applies to every engine and
+# can only change while none exist (models/Unet-trt/settings.json).
 import contextlib
 import functools
 import glob
@@ -11,18 +11,20 @@ import hashlib
 import json
 import os
 import shutil
+import threading
 from dataclasses import dataclass, field
 
 from . import common
 from .build import quant
-from .speed import fresh
+from .speed import dit_math, fresh
 from .arch import Arch
 from .profiles import Profile
 
 PER_PROFILE, MERGED = "per_profile", "merged"
 SHALLOW = ".shallow.plan"
 MODES = (PER_PROFILE, MERGED)
-ENGINE_VERSION = 6  # Single current engine format version; older versions require rebuild.
+ENGINE_VERSION = 8
+_SETTINGS_LOCK = threading.Lock()
 
 
 def root() -> str:
@@ -76,6 +78,10 @@ def _settings_path() -> str:
     return os.path.join(root(), "settings.json")
 
 
+_READ_LOCK = threading.Lock()
+_read_cache = {}  # meta_path -> (stat_sig, Record)
+
+
 def _read_settings() -> dict:
     try:
         data = common.read_json(_settings_path())
@@ -84,12 +90,15 @@ def _read_settings() -> dict:
         return {}
 
 
-def _update_settings(key: str, value):
-    common.write_json(_settings_path(), {**_read_settings(), key: value})
+def _update_settings(updater):
+    with _SETTINGS_LOCK:
+        data = dict(_read_settings())
+        updater(data)
+        common.write_json(_settings_path(), data)
 
 
-def mode() -> str:
-    found = {r.mode for r in records()}
+def mode(all_records: list = None) -> str:
+    found = {r.mode for r in (records() if all_records is None else all_records)}
     if len(found) == 1:
         return found.pop()
     saved = _read_settings().get("mode")
@@ -101,7 +110,7 @@ def set_mode(new: str):
         raise ValueError(f"Unknown engine mode {new!r}")
     if records():
         raise RuntimeError("The engine mode can only change while there are no engines: delete them all first.")
-    _update_settings("mode", new)
+    _update_settings(lambda d: d.__setitem__("mode", new))
 
 
 def keep_precisions() -> bool:
@@ -110,7 +119,7 @@ def keep_precisions() -> bool:
 
 
 def set_keep_precisions(keep: bool):
-    _update_settings("keep_precisions", bool(keep))
+    _update_settings(lambda d: d.__setitem__("keep_precisions", bool(keep)))
 
 
 def saved_precision(arch_id: str) -> str:
@@ -125,21 +134,23 @@ def saved_precision(arch_id: str) -> str:
 def set_precision(arch_id: str, precision: str):
     if precision not in quant.ALL_PRECISIONS:
         raise ValueError(f"Unknown engine precision {precision!r}")
-    prefs = _read_settings().get("precision")
-    _update_settings("precision", {**(prefs if isinstance(prefs, dict) else {}), arch_id: precision})
+    _update_settings(lambda d: d.__setitem__("precision", {**(d.get("precision") if isinstance(d.get("precision"), dict) else {}), arch_id: precision}))
 
 
-def active_precision(arch: Arch, patcher=None, requested: str = None) -> str:
+def active_precision(arch: Arch, patcher=None, requested: str = None, *, ckpt_info=None) -> str:
     if arch is None:
         return quant.FP16
     req = requested if requested is not None else saved_precision(arch.id)
-    return quant.resolve_precision(arch, patcher, requested=req)
+    return quant.resolve_precision(arch, patcher, requested=req, ckpt_info=ckpt_info)
 
 
 def resolve_runtime_engines(arch: Arch, patcher=None, *, sm: tuple = None, total_vram: int = None, precision_override: str = None) -> tuple:
     # Shared by runtime and UI banner so both always resolve the exact same effective precision.
+    explicit_override = precision_override in quant.EXPLICIT_PRECISIONS
     saved = precision_override if precision_override in quant.ALL_PRECISIONS else saved_precision(arch.id)
     supported = quant.supported_precisions_for(arch, sm)
+    if explicit_override and saved not in supported:
+        return [], saved, saved, saved
     effective_saved = saved if (saved == quant.AUTO or saved in supported) else quant.AUTO
     target = quant.resolve_precision(arch, patcher, requested=effective_saved, sm=sm, total_vram=total_vram)
     by_prec = {}
@@ -230,10 +241,12 @@ class Record:
 
     @property
     def speed_hacks(self):
-        if self.arch.is_dit:
-            return None
         hacks = self.meta.get("speed_hacks")
-        return hacks if hacks and hacks.get("fresh") == fresh.SIGNATURE else None
+        if not hacks:
+            return None
+        if self.arch.is_dit:
+            return hacks if hacks.get("dit_core") == dit_math.DIT_CORE_SIGNATURE else None
+        return hacks if hacks.get("fresh") == fresh.SIGNATURE else None
 
     @property
     def supports_speed_hacks(self) -> bool:
@@ -241,7 +254,9 @@ class Record:
 
     @property
     def retry_speed_hacks(self) -> bool:
-        return not self.arch.is_dit and self.speed_hacks is None and not self.meta.get("speed_hacks_retried")
+        if self.arch.is_dit:
+            return self.speed_hacks is None and "speed_hacks_error" in self.meta and not self.meta.get("speed_hacks_retried")
+        return self.speed_hacks is None and not self.meta.get("speed_hacks_retried")
 
     @functools.cached_property
     def ctrl_slots(self) -> tuple:
@@ -266,7 +281,7 @@ class Record:
             return True
         if self.meta.get("precision") not in quant.EXPLICIT_PRECISIONS:
             return True
-        if not self.arch.is_dit and "speed_hacks" in self.meta and self.speed_hacks is None:
+        if "speed_hacks" in self.meta and self.speed_hacks is None:
             return True
         return False
 
@@ -297,10 +312,7 @@ class Record:
 
     @property
     def same_env(self) -> bool:
-        try:
-            return self.meta["gpu"] == common.gpu_tag() and common.trt_tag(self.meta["trt"]) == common.trt_tag()
-        except Exception:
-            return False
+        return common.same_env(self.meta)
 
     @property
     def loadable(self) -> bool:
@@ -360,10 +372,29 @@ def _valid_shapes(shapes, arch: Arch = None) -> bool:
     return True
 
 
+def _drop_cached(meta_path: str):
+    with _READ_LOCK:
+        _read_cache.pop(meta_path, None)
+
+
 def _read(meta_path: str):
     plan = meta_path[: -len(".json")] + ".plan"
     if not os.path.isfile(plan):
+        _drop_cached(meta_path)
         return None
+    sig = common.file_stat(meta_path)
+    if sig is not None:
+        with _READ_LOCK:
+            cached = _read_cache.get(meta_path)
+            if cached is not None and cached[0] == sig:
+                _read_cache.pop(meta_path, None)
+                _read_cache[meta_path] = cached
+        if cached is not None and cached[0] == sig:
+            rec = cached[1]
+            if rec.shallow_plan is None or os.path.isfile(rec.shallow_plan):
+                return rec
+            _drop_cached(meta_path)
+            return None
     try:
         record = Record(plan, common.read_json(meta_path))
         hacks_meta = record.meta.get("speed_hacks")
@@ -373,6 +404,7 @@ def _read(meta_path: str):
             if "plan" in hacks_meta and not common.plain_name(hacks_meta["plan"]):
                 raise ValueError("invalid shallow engine plan name")
         if record.shallow_plan is not None and not os.path.isfile(record.shallow_plan):
+            _drop_cached(meta_path)
             return None
         if record.mode not in MODES:
             raise ValueError(f"unknown engine mode {record.mode!r}")
@@ -383,7 +415,9 @@ def _read(meta_path: str):
         arch = record.arch
         if arch.id != os.path.basename(os.path.dirname(meta_path)):
             raise ValueError("arch id does not match engine folder")
-        _ = record.group, record.index, record.weight_bytes
+        if not common.is_int(record.meta["weight_bytes"], 0):
+            raise ValueError("invalid weight_bytes")
+        _ = record.group, record.index
         if not isinstance(record.meta["gpu_name"], str) or not isinstance(record.meta["created"], str):
             raise TypeError("invalid engine metadata fields")
         profs, shapes, indexes = record.profiles, record.profile_shapes, record.indexes
@@ -401,6 +435,12 @@ def _read(meta_path: str):
                     raise ValueError("missing shallow engine plan")
                 if not common.is_int(record.speed_hacks["weight_bytes"], 0):
                     raise ValueError("invalid shallow weight_bytes")
+        if sig is not None and common.file_stat(meta_path) == sig:
+            with _READ_LOCK:
+                _read_cache.pop(meta_path, None)
+                while len(_read_cache) >= 256:
+                    _read_cache.pop(next(iter(_read_cache)))
+                _read_cache[meta_path] = (sig, record)
         return record
     except Exception as e:
         common.notify(f"Ignoring {meta_path}, which couldn't be read: {e}")
@@ -429,8 +469,6 @@ def save(arch: Arch, plan_tmp: str, meta: dict, shallow_tmp: str = None) -> Reco
     record = Record("", {"arch": arch.to_dict(), **meta})
     base = f"{_prefix(arch.id)}-{record.engine_key}"
     os.makedirs(os.path.dirname(base), exist_ok=True)
-    with contextlib.suppress(FileNotFoundError):
-        os.remove(base + SHALLOW)
     if shallow_tmp:
         os.replace(shallow_tmp, base + SHALLOW)
         record.meta["speed_hacks"] = {**record.meta["speed_hacks"], "plan": os.path.basename(base) + SHALLOW}
@@ -438,21 +476,30 @@ def save(arch: Arch, plan_tmp: str, meta: dict, shallow_tmp: str = None) -> Reco
         record.meta.pop("speed_hacks", None)
     os.replace(plan_tmp, base + ".plan")
     common.write_json(base + ".json", record.meta)
+    _drop_cached(base + ".json")
+    if not shallow_tmp:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(base + SHALLOW)
     return Record(base + ".plan", record.meta)
 
 
 def wanted_keys(profiles: list, mode_: str, precision: str = None) -> set:
+    if not profiles:
+        return set()
     base = {merged_key(profiles)} if mode_ == MERGED else {profile_key(p) for p in profiles}
     return {f"{precision}-{k}" for k in base} if precision else base
 
 
 def _remove_engine(base: str):
+    _drop_cached(base + ".json")
     for path in (base + ".plan", base + ".json", base + SHALLOW):
         with contextlib.suppress(FileNotFoundError):
             os.remove(path)
 
 
 def keep_only(arch_id: str, profiles: list, mode_: str, *, precision: str = None, keep_other_precisions: bool = None) -> int:
+    if profiles and precision not in quant.EXPLICIT_PRECISIONS:
+        raise ValueError(f"keep_only with non-empty profiles requires an explicit precision, got {precision!r}")
     position = {profile_key(p): i for i, p in enumerate(profiles)}
     wanted = wanted_keys(profiles, mode_, precision=precision)
     keep_others = keep_precisions() if keep_other_precisions is None else bool(keep_other_precisions)
@@ -469,6 +516,7 @@ def keep_only(arch_id: str, profiles: list, mode_: str, *, precision: str = None
             indexes = [position[profile_key(p)] for p in record.profiles]
             if indexes != record.indexes:
                 common.write_json(base + ".json", record.renumbered(indexes))
+                _drop_cached(base + ".json")
             continue
         if prec_prefix is not None and keep_others and not key.startswith(prec_prefix):
             other_prec = record is not None and record.loadable and record.precision != precision
@@ -489,8 +537,7 @@ def save_draft(arch_id: str, profiles: list):
 
 def load_draft(arch_id: str):
     try:
-        with open(_draft_path(arch_id), encoding="utf-8") as f:
-            data = json.load(f)
+        data = common.read_json(_draft_path(arch_id))
         return [Profile.from_dict(d) for d in data] if isinstance(data, list) and data else None
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -504,7 +551,7 @@ def clear_draft(arch_id: str):
 def delete(group: list):
     for record in group:
         _remove_engine(record.plan[: -len(".plan")])
-    for arch_id in {r.meta["arch"]["id"] for r in group if r.loadable}:
+    for arch_id in {r.meta["arch"]["id"] for r in group if r.same_env}:
         if not engines(arch_id):
             clear_draft(arch_id)
     for folder in {os.path.dirname(r.plan) for r in group}:

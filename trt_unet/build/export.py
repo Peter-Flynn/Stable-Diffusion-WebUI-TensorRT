@@ -23,7 +23,7 @@ import torch.nn.functional as F
 from . import quant
 from .. import common, compat, store
 from ..engine import staging
-from ..speed import fresh, unet as speed
+from ..speed import dit_math, fresh, unet as speed
 from ..arch import Arch, unet_config
 from ..common import duration, gib, logger
 
@@ -94,16 +94,17 @@ def fast_weightless_export():
 
 
 def _attention(q, k, v, mask=None, upcast=False, scale=None):
-    # Exported as plain matmul + softmax, which TensorRT fuses into FMHA. On FP16, q and k are each multiplied by
-    # sqrt(scale) so q.k can't overflow; BF16/FP32 have 8-bit exponents so post-scaling lets TRT fuse scale into FMHA.
+    # Exported as plain matmul + softmax, which TensorRT fuses into FMHA (_gemm_mha_v2 accumulates Q@K^T*sc in FP32).
+    # Post-scaling lets TRT fuse scale into FMHA on FP16 too (eliminating Q/K TranReshTranMul); keep pre-scaling only
+    # for masked FP16 attention where TRT may fall back to unfused FP16 matmul.
     sc = scale if scale is not None else 1 / math.sqrt(q.shape[-1])
     if upcast:
         q, k = q.float(), k.float()
-    if q.dtype in (torch.bfloat16, torch.float32):
-        scores = torch.matmul(q, k.transpose(-2, -1)) * sc
-    else:
+    if mask is not None and q.dtype == torch.float16:
         root = math.sqrt(sc)
         scores = torch.matmul(q * root, (k * root).transpose(-2, -1))
+    else:
+        scores = torch.matmul(q, k.transpose(-2, -1)) * sc
     if mask is not None:
         scores = scores.masked_fill(~mask, float("-inf")) if mask.dtype == torch.bool else scores + mask
     probs = scores.softmax(-1)
@@ -118,7 +119,7 @@ def _optimized_attention(q, k, v, heads, mask=None, attn_precision=None, skip_re
     else:
         b, _, dim_head = q.shape
         dim_head //= heads
-        q, k, v = (t.view(b, -1, heads, dim_head).transpose(1, 2) for t in (q, k, v))
+        q, k, v = (t.reshape(b, -1, heads, dim_head).transpose(1, 2) for t in (q, k, v))
     if mask is not None:
         mask = mask.unsqueeze(0) if mask.ndim == 2 else mask
         mask = mask.unsqueeze(1) if mask.ndim == 3 else mask
@@ -161,9 +162,28 @@ def _fp32_group_norm(input, num_groups, weight=None, bias=None, eps=1e-5):
     return y.to(input.dtype)
 
 
+def _fp32_group_norm_nhwc(input, num_groups, weight=None, bias=None, eps=1e-5):
+    # FP8 Conv2d executes inside NHWC Myelin subgraphs where NCHW reshape(B, G, -1) forces double NHWC<->NCHW Moves;
+    # permuting to [B, H, W, C] -> [B, HW, G, D] stays zero-copy NHWC and avoids __myl_Gnor.
+    if input.ndim != 4:
+        return _fp32_group_norm(input, num_groups, weight, bias, eps)
+    xh = input.permute(0, 2, 3, 1)
+    y = xh.float().reshape(input.shape[0], -1, num_groups, int(input.shape[1]) // num_groups)
+    mean = y.mean(dim=(1, 3), keepdim=True)
+    diff = y - mean
+    var = (diff * diff).mean(dim=(1, 3), keepdim=True)
+    y = (diff * torch.rsqrt(var + eps)).reshape_as(xh)
+    if weight is not None:
+        y = y * weight.float()
+    if bias is not None:
+        y = y + bias.float()
+    return y.to(input.dtype).permute(0, 3, 1, 2)
+
+
 @contextlib.contextmanager
-def _traceable_attention():
-    swaps = [(F, "scaled_dot_product_attention", _sdpa), (F, "group_norm", _fp32_group_norm)]
+def _traceable_attention(*, nhwc_group_norm: bool = False):
+    gn = _fp32_group_norm_nhwc if nhwc_group_norm else _fp32_group_norm
+    swaps = [(F, "scaled_dot_product_attention", _sdpa), (F, "group_norm", gn)]
     originals = [(owner, name, getattr(owner, name)) for owner, name, _ in swaps]
     for owner, name, fn in swaps:
         setattr(owner, name, fn)
@@ -185,7 +205,7 @@ def _randomize(model, device):
             if is_cuda:
                 t.normal_(0, 0.02)
             else:
-                t.fill_(0.01 + (idx % 997) * 1e-4)
+                t.fill_(0.01 + (idx % 8191) * 1e-4)
     return model
 
 
@@ -198,7 +218,6 @@ def _export_onnx_mem(model, args, **kwargs):
 
 
 def _scale_fill_and_prefix(elem_type: int, s_idx: int) -> tuple:
-    # Returns (1.0 element bytes, unique strictly-positive-normal prefix bytes) for an ONNX scale elem_type.
     import onnx
 
     if elem_type == onnx.TensorProto.UINT8:
@@ -206,7 +225,7 @@ def _scale_fill_and_prefix(elem_type: int, s_idx: int) -> tuple:
     if elem_type == onnx.TensorProto.FLOAT8E4M3FN:
         return b"\x38", bytes((0x20 + (s_idx % 64), 0x20 + ((s_idx // 64) % 64)))
     if elem_type == onnx.TensorProto.BFLOAT16:
-        return b"\x80\x3f", struct.pack("<HH", 0x3D01 + (s_idx % 2048), 0x3F80 + ((s_idx // 2048) % 512))
+        return b"\x80\x3f", struct.pack("<HH", 0x3501 + (s_idx % 4096), 0x3F80 + ((s_idx // 4096) % 512))
     if elem_type == onnx.TensorProto.FLOAT16:
         return struct.pack("<e", 1.0), struct.pack("<HH", 0x3001 + (s_idx % 4096), 0x3C00 + ((s_idx // 4096) % 1024))
     if elem_type == onnx.TensorProto.FLOAT:
@@ -237,20 +256,37 @@ def _weightless_graph(
         model = onnx.load(onnx_path)
     graph = model.graph
     input_set = set(input_names)
+
+    def _prune_inputs(g, keep_fn):
+        kept = [v for v in g.input if keep_fn(v)]
+        if len(kept) != len(g.input):
+            del g.input[:]
+            g.input.extend(kept)
+
     used = {name for node in graph.node for name in node.input}
-    shapes, kept_inputs = {}, []
-    for value in graph.input:
-        if value.name in input_set:
-            kept_inputs.append(value)
-        elif value.name in used:
-            shapes[value.name] = [d.dim_value for d in value.type.tensor_type.shape.dim]
-            kept_inputs.append(value)
-    if len(kept_inputs) != len(graph.input):
-        del graph.input[:]
-        graph.input.extend(kept_inputs)
+    shapes = {}
+
+    def _keep_initial(v):
+        if v.name in input_set:
+            return True
+        if v.name in used:
+            shapes[v.name] = [d.dim_value for d in v.type.tensor_type.shape.dim]
+            return True
+        return False
+
+    _prune_inputs(graph, _keep_initial)
     wrong = [k for k, s in shapes.items() if any(other.get(k) != s for other in agree_with)]
     if wrong:
         raise RuntimeError(f"{len(wrong)} exported weights don't match the loaded model's (e.g. {wrong[0]})")
+    # Rewrite trt_ext opset-23 ops to standard domain before graph.tidy() so ONNX shape inference propagates past them.
+    if any(n.domain == "trt_ext" for n in graph.node):
+        for n in graph.node:
+            if n.domain == "trt_ext":
+                n.domain = ""
+        kept_ops = [imp for imp in model.opset_import if imp.domain != "trt_ext"]
+        del model.opset_import[:]
+        model.opset_import.extend(kept_ops)
+        quant.ensure_opset(model, 23, 11)
     start = time.time()
     backup = model.SerializeToString()
     shapes_backup = dict(shapes)
@@ -267,15 +303,7 @@ def _weightless_graph(
         logger.warning(f"Couldn't tidy {os.path.basename(onnx_path)}, so it's built as exported: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
     del backup, shapes_backup
     used = {name for node in graph.node for name in node.input}
-    kept_inputs = []
-    for value in graph.input:
-        if value.name in shapes and value.name not in used:  # unused weights can't be marked refittable
-            del shapes[value.name]
-        else:
-            kept_inputs.append(value)
-    if len(kept_inputs) != len(graph.input):
-        del graph.input[:]
-        graph.input.extend(kept_inputs)
+    _prune_inputs(graph, lambda v: (shapes.pop(v.name, None), False)[1] if (v.name in shapes and v.name not in used) else True)
 
     if quantize_precision and quant.is_quantized_precision(quantize_precision):
         quant.quantize_onnx_graph(model, quantize_precision, act_dtype or torch.bfloat16, shapes=shapes, arch=arch)
@@ -315,24 +343,24 @@ def _weightless_graph(
     # normal value of its own elem_type while each scale has a unique offset & leading prefix (cuts MOSS .zeros ~40x).
     scale_groups = {}
     for value in scale_inputs:
-        t = value.type.tensor_type
-        dims = [d.dim_value for d in t.shape.dim]
-        scale_groups.setdefault(t.elem_type, []).append((value, quant.onnx_tensor_nbytes(t.elem_type, dims)))
+        scale_groups.setdefault(value.type.tensor_type.elem_type, []).append(value)
 
     scale_regions = []
     for elem_type, items in scale_groups.items():
         region_base = staging.align16(end)
         region_end = region_base
-        for s_idx, (value, _) in enumerate(items):
+        sizes = []
+        for s_idx, value in enumerate(items):
             off = region_base + s_idx * PLACEHOLDER_STRIDE
             _, nbytes = _add_external_init(value, off)
+            sizes.append(nbytes)
             region_end = max(region_end, off + nbytes)
         region_len = region_end - region_base
         if region_len > 0:
             one, _ = _scale_fill_and_prefix(elem_type, 0)
             units = (region_len + len(one) - 1) // len(one)
             buf = bytearray((one * units)[:region_len])
-            for s_idx, (_, nbytes) in enumerate(items):
+            for s_idx, nbytes in enumerate(sizes):
                 if nbytes <= 0:
                     continue
                 _, prefix = _scale_fill_and_prefix(elem_type, s_idx)
@@ -354,7 +382,11 @@ def _weightless_graph(
 
 
 def _loaded_shapes(patcher) -> dict:
-    return {k: list(staging.logical_shape(v)) for k, v in compat.module_params(patcher.model.diffusion_model).items()}
+    backup = getattr(patcher, "backup", None) or {}
+    return {
+        k: list(staging.logical_shape(compat.backup_weight(backup, "diffusion_model." + k, v)))
+        for k, v in compat.module_params(patcher.model.diffusion_model).items()
+    }
 
 
 def _finish_export(model) -> dict:
@@ -373,7 +405,7 @@ def _as_shallow(unet, x, timesteps, context, *rest):
     return fresh.shallow(lambda sample, t: speed.shallow_forward(unet, sample, t, context, y, deep), x, timesteps, tracked)
 
 
-def _dit_trace_device(patcher, requested_device):
+def _trace_device(requested_device, label: str = "ONNX"):
     dev = torch.device(requested_device)
     if dev.type != "cuda" or not torch.cuda.is_available():
         return dev
@@ -383,42 +415,151 @@ def _dit_trace_device(patcher, requested_device):
         free_vram = 0
     # Shared-slab weightless tracing uses <150 MiB VRAM even for 5B-20B DiTs; only fall back to CPU if GPU is nearly full.
     if free_vram < (512 << 20):
-        logger.debug(f"Tracing DiT ONNX on CPU ({gib(free_vram)} free VRAM).")
+        logger.debug(f"Tracing {label} ONNX on CPU ({gib(free_vram)} free VRAM).")
         return torch.device("cpu")
     return dev
 
 
+def _finalize_onnx_pair(
+    arch: Arch,
+    patcher,
+    exported: dict,
+    full_path: str,
+    full_names: list,
+    full_model,
+    full_quant_prec,
+    shallow_path: str,
+    shallow_names: list,
+    shallow_ref: list,
+    shallow_quant_prec,
+    act_dtype,
+    shallow_label: str,
+) -> tuple:
+    _release_export_memory()
+    loaded = _loaded_shapes(patcher)
+    shallow_shapes = None
+    wb_shallow = []
+    shallow_model = shallow_ref[0] if shallow_ref else None
+    if shallow_ref:
+        shallow_ref[0] = None
+    if shallow_model is not None:
+        try:
+            # Prepare shallow BEFORE unet so a shallow failure still strips the extra output from unet.onnx.
+            shallow_shapes = _weightless_graph(
+                shallow_path, shallow_names, (exported, loaded),
+                quantize_precision=shallow_quant_prec, act_dtype=act_dtype, weight_bytes_out=wb_shallow,
+                arch=arch, model=shallow_model, fuse_linears=True,
+            )
+        except Exception as e:
+            logger.warning(f"Couldn't prepare {shallow_label}, building without shallow engine: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+            shallow_shapes = None
+            del full_model.graph.output[1:]
+        finally:
+            del shallow_model
+    wb_full = []
+    full_shapes = _weightless_graph(
+        full_path, full_names, (exported, loaded),
+        quantize_precision=full_quant_prec, act_dtype=act_dtype, weight_bytes_out=wb_full,
+        arch=arch, model=full_model, fuse_linears=True,
+    )
+    return full_shapes, shallow_shapes, (wb_full[0] if wb_full else None), (wb_shallow[0] if wb_shallow else 0)
+
+
 def _export_dit_onnx(arch: Arch, patcher, folder: str, device, precision: str) -> dict:
-    from ..dit import specs as dit_specs
+    from ..dit import models as dit_models, specs as dit_specs
 
     spec = dit_specs.spec_for(arch.kind)
     if spec is None:
         raise ValueError(f"Unsupported DiT kind {arch.kind!r}")
-    act_dtype = quant.compute_dtype(precision)
-    trace_dev = _dit_trace_device(patcher, device)
-    model = _randomize(compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype, shared=True), trace_dev)
-    onnx_path = os.path.join(folder, "unet.onnx")
-    names, inputs, axes = spec.trace_inputs(arch, model, act_dtype, trace_dev)
-    full_fn = lambda m, *args: spec.trace_forward(m, *args, attn_fn=_optimized_attention)
+    act_dtype = quant.compute_dtype(precision, arch=arch)
+    trace_dev = _trace_device(device, "DiT")
+    model = inputs = cd_sample = onnx_model = shallow_model = None
+    try:
+        model = _randomize(compat.fresh_dit(arch.kind, unet_config(patcher), trace_dev, act_dtype, shared=True), trace_dev)
+        onnx_path = os.path.join(folder, "unet.onnx")
+        shallow_path = os.path.join(folder, "shallow.onnx")
+        names, inputs, axes = spec.trace_inputs(arch, model, act_dtype, trace_dev)
+        want_shallow = dit_specs.supports_core_split(arch.kind, model)
+        dit_core_info = None
+        axes_full = dict(axes)
 
-    logger.info(f"Exporting the {arch.name} DiT to ONNX ({quant.LABELS.get(precision, precision)}).")
-    with _traceable_attention(), fast_weightless_export(), quiet_warnings():
-        try:
-            model.forward = types.MethodType(full_fn, model)
-            onnx_model = _export_onnx_mem(model, inputs, input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
-        finally:
-            with contextlib.suppress(AttributeError):
-                del model.forward
+        use_op23 = precision == quant.BF16 and arch.kind in ("anima", "moss_image")
+        logger.info(f"Exporting the {arch.name} DiT to ONNX ({quant.LABELS.get(precision, precision)}).")
+        with _traceable_attention(), dit_models.opset23_context(use_op23), fast_weightless_export(), quiet_warnings():
+            if want_shallow:
+                try:
+                    _, cd_sample = spec.trace_forward(model, *inputs, attn_fn=_optimized_attention, core_mode="full")
+                    if cd_sample is None:
+                        want_shallow = False
+                    else:
+                        dit_core_info = {"hidden_dim": int(cd_sample.shape[-1])}
+                        axes_full["core_delta"] = {0: "batch", 1: "core_tokens"}
+                except Exception as e:
+                    logger.warning(f"Couldn't probe {arch.name} for Split-Depth Speed Hacks, building without shallow engine: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                    want_shallow, cd_sample, dit_core_info = False, None, None
+            while True:
+                try:
+                    kw = {"core_mode": "full"} if want_shallow else {}
+                    full_fn = lambda m, *args, _kw=kw: spec.trace_forward(m, *args, attn_fn=_optimized_attention, **_kw)
+                    model.forward = types.MethodType(full_fn, model)
+                    onnx_model = _export_onnx_mem(
+                        model, inputs, input_names=names,
+                        output_names=["latent", "core_delta"] if want_shallow else ["latent"],
+                        dynamic_axes=axes_full if want_shallow else axes, **ONNX_KWARGS,
+                    )
+                    break
+                except Exception as e:
+                    if want_shallow:
+                        logger.warning(f"Couldn't export {arch.name} for Split-Depth Speed Hacks, building without shallow engine: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                        want_shallow, cd_sample, dit_core_info = False, None, None
+                        axes_full.pop("core_delta", None)
+                    else:
+                        raise
+                finally:
+                    with contextlib.suppress(AttributeError):
+                        del model.forward
+            if want_shallow and cd_sample is not None:
+                try:
+                    shallow_fn = lambda m, *args: spec.trace_forward(m, *args[:-1], attn_fn=_optimized_attention, core_mode="shallow", core_delta=args[-1])
+                    model.forward = types.MethodType(shallow_fn, model)
+                    shallow_model = _export_onnx_mem(
+                        model, (*inputs, cd_sample), input_names=names + ["core_delta"],
+                        output_names=["latent"], dynamic_axes=axes_full, **ONNX_KWARGS,
+                    )
+                except Exception as e:
+                    logger.warning(f"Couldn't export {arch.name}'s Split-Depth shallow graph, building without shallow engine: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                    want_shallow, dit_core_info, shallow_model = False, None, None
+                    del onnx_model.graph.output[1:]
+                finally:
+                    with contextlib.suppress(AttributeError):
+                        del model.forward
 
-    exported = _finish_export(model)
-    del model, inputs
-    _release_export_memory()
-
-    wb_full = []
-    full_shapes = _weightless_graph(
-        onnx_path, names, (exported, _loaded_shapes(patcher)), quantize_precision=precision, act_dtype=act_dtype, weight_bytes_out=wb_full, arch=arch, model=onnx_model, fuse_linears=True,
-    )
-    return {"unet": full_shapes, "shallow": None, "deep": None, "weight_bytes": wb_full[0], "precision": precision}
+        exported = _finish_export(model)
+        model = inputs = cd_sample = None
+        shallow_ref = [shallow_model if want_shallow else None]
+        shallow_model = None
+        full_shapes, shallow_shapes, wb_full, wb_shallow = _finalize_onnx_pair(
+            arch, patcher, exported,
+            onnx_path, names, onnx_model, precision,
+            shallow_path, names + ["core_delta"], shallow_ref, precision,
+            act_dtype, f"{arch.name}'s Split-Depth shallow graph",
+        )
+        onnx_model = None
+    except BaseException:
+        model = inputs = cd_sample = onnx_model = shallow_model = None
+        _release_export_memory()
+        raise
+    if shallow_shapes is None:
+        dit_core_info = None
+    return {
+        "unet": full_shapes,
+        "shallow": shallow_shapes,
+        "deep": None,
+        "dit_core": dit_core_info,
+        "weight_bytes": wb_full,
+        "shallow_weight_bytes": wb_shallow,
+        "precision": precision,
+    }
 
 
 @common.inference_mode
@@ -427,138 +568,140 @@ def export_onnx(arch: Arch, patcher, folder: str, device=None, precision: str = 
     prec = precision or store.active_precision(arch, patcher)
     if arch.is_dit:
         return _export_dit_onnx(arch, patcher, folder, device, prec)
-    act_dtype = quant.compute_dtype(prec)
+    act_dtype = quant.compute_dtype(prec, arch=arch)
     q_prec = prec if quant.is_quantized_precision(prec) else None
-    unet = _randomize(compat.fresh_unet(unet_config(patcher), device, act_dtype, shared=True), device)
-    names = [n for n in INPUTS if n != "y" or arch.adm_channels]
-    inputs = [
-        torch.randn(2, arch.in_channels, 32, 40, dtype=act_dtype, device=device),
-        torch.rand(2, device=device) * 999,  # FP32: FP16 can't represent fractional timesteps near 1000
-        torch.randn(2, 77, arch.context_dim, dtype=act_dtype, device=device),
-    ]
-    if arch.adm_channels:
-        inputs.append(torch.randn(2, arch.adm_channels, dtype=act_dtype, device=device))
-    paths = {"unet": os.path.join(folder, "unet.onnx"), "shallow": os.path.join(folder, "shallow.onnx")}
-    axes = {k: v for k, v in DYNAMIC_AXES.items() if k in names or k == "latent"}
-    logger.info(f"Exporting the {arch.name} UNet to ONNX ({quant.LABELS.get(prec, prec)}).")
-    shallow = True
-    unet_model = shallow_model = None
-    ctrl_slots = []
-    full_names = list(names)
-    with _traceable_attention(), fast_weightless_export(), quiet_warnings():
-        try:
-            deep, ctrl_slots = speed.probe_control_slots(unet, *inputs)
-            scale = inputs[0].shape[2] // deep.shape[2]
-            axes["deep"] = {0: "batch", 2: "height", 3: "width"} if scale == 1 else {0: "batch", 2: "deep_height", 3: "deep_width"}
-            info = {"channels": int(deep.shape[1]), "scale": int(scale), "branch": speed.BRANCH, "latent_channels": int(unet.out_channels)}
-        except Exception as e:
-            logger.warning(f"Couldn't export the UNet for Speed Hacks, so these engines are built without them: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-            shallow, deep, info, ctrl_slots = False, None, None, []
-            axes.pop("deep", None)
-
-        ctrl_inputs = []
-        full_axes = dict(axes)
-        if ctrl_slots:
-            base_h, base_w = int(inputs[0].shape[2]), int(inputs[0].shape[3])
-            for slot in ctrl_slots:
-                cname, sc, ch = slot["name"], max(1, int(slot["scale"])), int(slot["channels"])
-                ctrl_inputs.append(torch.randn(2, ch, max(1, math.ceil(base_h / sc)), max(1, math.ceil(base_w / sc)), dtype=act_dtype, device=device))
-                full_axes[cname] = {0: "batch", 2: "height", 3: "width"} if sc == 1 else {0: "batch", 2: f"ctrl_h_{sc}", 3: f"ctrl_w_{sc}"}
-            full_names = names + [s["name"] for s in ctrl_slots]
-
-        def _make_full_forward(with_deep: bool):
-            has_y = bool(arch.adm_channels)
-            slots_tuple = tuple((s["kind"], int(s["index"])) for s in ctrl_slots)
-
-            def _fwd(self, x, timesteps, context, *rest):
-                y, ctrl_args = (rest[0], rest[1:]) if has_y else (None, rest)
-                c_in = c_out = c_mid = None
-                if ctrl_args:
-                    c_in, c_out = {}, {}
-                    for (kind, idx), tensor in zip(slots_tuple, ctrl_args):
-                        if kind == "input":
-                            c_in[idx] = tensor
-                        elif kind == "middle":
-                            c_mid = tensor
-                        elif kind == "output":
-                            c_out[idx] = tensor
-                out, d = speed.full_forward(self, x, timesteps, context, y, ctrl_in=c_in, ctrl_mid=c_mid, ctrl_out=c_out)
-                return (out, d) if with_deep else out
-
-            return _fwd
-
-        while True:
+    trace_dev = _trace_device(device, "UNet")
+    unet = inputs = deep = ctrl_inputs = unet_model = shallow_model = None
+    try:
+        unet = _randomize(compat.fresh_unet(unet_config(patcher), trace_dev, act_dtype, shared=True), trace_dev)
+        names = [n for n in INPUTS if n != "y" or arch.adm_channels]
+        inputs = [
+            torch.randn(2, arch.in_channels, 32, 40, dtype=act_dtype, device=trace_dev),
+            torch.rand(2, device=trace_dev) * 999,  # FP32: FP16 can't represent fractional timesteps near 1000
+            torch.randn(2, 77, arch.context_dim, dtype=act_dtype, device=trace_dev),
+        ]
+        if arch.adm_channels:
+            inputs.append(torch.randn(2, arch.adm_channels, dtype=act_dtype, device=trace_dev))
+        paths = {"unet": os.path.join(folder, "unet.onnx"), "shallow": os.path.join(folder, "shallow.onnx")}
+        axes = {k: v for k, v in DYNAMIC_AXES.items() if k in names or k == "latent"}
+        logger.info(f"Exporting the {arch.name} UNet to ONNX ({quant.LABELS.get(prec, prec)}).")
+        shallow = True
+        ctrl_slots = []
+        full_names = list(names)
+        with _traceable_attention(nhwc_group_norm=q_prec == quant.FP8), fast_weightless_export(), quiet_warnings():
             try:
-                if shallow or ctrl_slots:
-                    unet.forward = types.MethodType(_make_full_forward(shallow), unet)  # on the UNet itself so the weights keep their names
-                    unet_model = _export_onnx_mem(
-                        unet, (*inputs, *ctrl_inputs), input_names=full_names,
-                        output_names=["latent", "deep"] if shallow else ["latent"], dynamic_axes=full_axes, **ONNX_KWARGS,
-                    )
-                else:
+                deep, ctrl_slots = speed.probe_control_slots(unet, *inputs)
+                scale = inputs[0].shape[2] // deep.shape[2]
+                axes["deep"] = {0: "batch", 2: "height", 3: "width"} if scale == 1 else {0: "batch", 2: "deep_height", 3: "deep_width"}
+                info = {"channels": int(deep.shape[1]), "scale": int(scale), "branch": speed.BRANCH, "latent_channels": int(unet.out_channels)}
+            except Exception as e:
+                logger.warning(f"Couldn't export the UNet for Speed Hacks, so these engines are built without them: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                shallow, deep, info, ctrl_slots = False, None, None, []
+                axes.pop("deep", None)
+
+            ctrl_inputs = []
+            full_axes = dict(axes)
+            if ctrl_slots:
+                base_h, base_w = int(inputs[0].shape[2]), int(inputs[0].shape[3])
+                for slot in ctrl_slots:
+                    cname, sc, ch = slot["name"], max(1, int(slot["scale"])), int(slot["channels"])
+                    ctrl_inputs.append(torch.randn(2, ch, max(1, math.ceil(base_h / sc)), max(1, math.ceil(base_w / sc)), dtype=act_dtype, device=trace_dev))
+                    full_axes[cname] = {0: "batch", 2: "height", 3: "width"} if sc == 1 else {0: "batch", 2: f"ctrl_h_{sc}", 3: f"ctrl_w_{sc}"}
+                full_names = names + [s["name"] for s in ctrl_slots]
+
+            def _make_full_forward(with_deep: bool):
+                has_y = bool(arch.adm_channels)
+                slots_tuple = tuple((s["kind"], int(s["index"])) for s in ctrl_slots)
+
+                def _fwd(self, x, timesteps, context, *rest):
+                    y, ctrl_args = (rest[0], rest[1:]) if has_y else (None, rest)
+                    c_in = c_out = c_mid = None
+                    if ctrl_args:
+                        c_in, c_out = {}, {}
+                        for (kind, idx), tensor in zip(slots_tuple, ctrl_args):
+                            if kind == "input":
+                                c_in[idx] = tensor
+                            elif kind == "middle":
+                                c_mid = tensor
+                            elif kind == "output":
+                                c_out[idx] = tensor
+                    out, d = speed.full_forward(self, x, timesteps, context, y, ctrl_in=c_in, ctrl_mid=c_mid, ctrl_out=c_out)
+                    return (out, d) if with_deep else out
+
+                return _fwd
+
+            while True:
+                try:
+                    if shallow or ctrl_slots:
+                        unet.forward = types.MethodType(_make_full_forward(shallow), unet)  # on the UNet itself so the weights keep their names
+                        unet_model = _export_onnx_mem(
+                            unet, (*inputs, *ctrl_inputs), input_names=full_names,
+                            output_names=["latent", "deep"] if shallow else ["latent"], dynamic_axes=full_axes, **ONNX_KWARGS,
+                        )
+                    else:
+                        with contextlib.suppress(AttributeError):
+                            del unet.forward
+                        unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
+                    break
+                except Exception as e:
                     with contextlib.suppress(AttributeError):
                         del unet.forward
-                    unet_model = _export_onnx_mem(unet, tuple(inputs), input_names=names, output_names=["latent"], dynamic_axes=axes, **ONNX_KWARGS)
-                break
+                    if shallow:
+                        logger.warning(f"Couldn't export the UNet for Speed Hacks, so these engines are built without them: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                        shallow, deep, info = False, None, None
+                        axes.pop("deep", None)
+                        full_axes.pop("deep", None)
+                    elif ctrl_slots:
+                        logger.warning(f"Couldn't export ControlNet residual inputs for this UNet, falling back to plain export: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                        ctrl_slots, ctrl_inputs, full_names = [], [], list(names)
+                    else:
+                        raise
+            try:
+                if shallow:
+                    F.group_norm = _fp32_group_norm  # shallow UNet stays FP16 (NCHW GroupNorm avoids NHWC overhead)
+                    unet.forward = types.MethodType(_as_shallow, unet)
+                    shallow_model = _export_onnx_mem(
+                        unet, (*inputs, deep, *fresh.example_inputs(inputs[0], info["latent_channels"])), input_names=names + ["deep", *fresh.INPUTS],
+                        output_names=fresh.OUTPUTS, dynamic_axes={**axes, **fresh.dynamic_axes()}, **ONNX_KWARGS,
+                    )
             except Exception as e:
+                logger.warning(f"Couldn't export the UNet's Speed Hacks part, so these engines are built without it: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
+                shallow, info = False, None
+                del unet_model.graph.output[1:]
+            finally:
                 with contextlib.suppress(AttributeError):
                     del unet.forward
-                if shallow:
-                    logger.warning(f"Couldn't export the UNet for Speed Hacks, so these engines are built without them: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-                    shallow, deep, info = False, None, None
-                    axes.pop("deep", None)
-                    full_axes.pop("deep", None)
-                elif ctrl_slots:
-                    logger.warning(f"Couldn't export ControlNet residual inputs for this UNet, falling back to plain export: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-                    ctrl_slots, ctrl_inputs, full_names = [], [], list(names)
-                else:
-                    raise
-        try:
-            if shallow:
-                unet.forward = types.MethodType(_as_shallow, unet)
-                shallow_model = _export_onnx_mem(
-                    unet, (*inputs, deep, *fresh.example_inputs(inputs[0], info["latent_channels"])), input_names=names + ["deep", *fresh.INPUTS],
-                    output_names=fresh.OUTPUTS, dynamic_axes={**axes, **fresh.dynamic_axes()}, **ONNX_KWARGS,
-                )
-        except Exception as e:
-            logger.warning(f"Couldn't export the UNet's Speed Hacks part, so these engines are built without it: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-            shallow, info = False, None
-            del unet_model.graph.output[1:]
-        finally:
-            with contextlib.suppress(AttributeError):
-                del unet.forward
-    exported = _finish_export(unet)
-    del unet, inputs, deep, ctrl_inputs
-    _release_export_memory()
-    loaded = _loaded_shapes(patcher)
-    wb_unet = []
-    result = {
-        "unet": _weightless_graph(
-            paths["unet"], full_names, (exported, loaded),
-            quantize_precision=q_prec, act_dtype=act_dtype, weight_bytes_out=wb_unet, arch=arch, model=unet_model, fuse_linears=True,
-        ),
-        "shallow": None,
+        exported = _finish_export(unet)
+        unet = inputs = deep = ctrl_inputs = None
+        shallow_ref = [shallow_model if shallow else None]
+        shallow_model = None
+        unet_shapes, shallow_shapes, wb_unet, wb_shallow = _finalize_onnx_pair(
+            arch, patcher, exported,
+            paths["unet"], full_names, unet_model, q_prec,
+            paths["shallow"], names + ["deep", *fresh.INPUTS], shallow_ref, None,
+            act_dtype, "the UNet's Speed Hacks part",
+        )
+        unet_model = None
+    except BaseException:
+        unet = inputs = deep = ctrl_inputs = unet_model = shallow_model = None
+        _release_export_memory()
+        raise
+    if shallow_shapes is None:
+        info = None
+    return {
+        "unet": unet_shapes,
+        "shallow": shallow_shapes,
         "deep": info,
         "ctrl_slots": ctrl_slots,
-        "weight_bytes": wb_unet[0] if wb_unet else None,
+        "weight_bytes": wb_unet,
+        "shallow_weight_bytes": wb_shallow,
         "precision": prec,
     }
-    del unet_model
-    if shallow and shallow_model is not None:
-        try:
-            # Shallow has 0 eligible SpatialTransformer Linears and stays unquantized in act_dtype to match deep.
-            result["shallow"] = _weightless_graph(
-                paths["shallow"], names + ["deep", *fresh.INPUTS], (exported, loaded),
-                act_dtype=act_dtype, arch=arch, model=shallow_model, fuse_linears=True,
-            )
-        except Exception as e:
-            logger.warning(f"Couldn't prepare the UNet's Speed Hacks part, so these engines are built without it: {e}", exc_info=logger.isEnabledFor(logging.DEBUG))
-    return result
 
 
 def _builder_env() -> dict:
     # Drops tcmalloc from LD_PRELOAD (webui.sh preloads it): it's slow to return the memory a build frees to the system.
-    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8", TRT_BUILDER_PARENT_PID=str(os.getpid()))
     preload = [p for p in re.split(r"[\s:]+", env.get("LD_PRELOAD", "")) if p]
     if any("tcmalloc" in os.path.basename(p) for p in preload):
         preload = [p for p in preload if "tcmalloc" not in os.path.basename(p)]
@@ -593,13 +736,12 @@ def _memory_short():
     return f"Stopped before the system ran out of memory ({gib(free)} of RAM and swap left). Build fewer or narrower profiles, or close other programs."
 
 
-def _exited(proc, block=False) -> bool:
-    # WNOWAIT: doesn't reap the builder, so its PID, which is also its process group's ID, can't be reused yet, and
-    # os.killpg(proc.pid) can still safely kill whatever it started.
+def _exited(proc) -> bool:
+    # WNOWAIT: doesn't reap the builder, so its PID/PGID stays reserved until _reap_tree finishes killing grandchildren.
     if os.name == "nt":
-        return (proc.wait() if block else proc.poll()) is not None
+        return proc.poll() is not None
     try:
-        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | (0 if block else os.WNOHANG)) is not None
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
     except ChildProcessError:
         return True
 
@@ -613,6 +755,24 @@ def _kill_tree(proc):
     else:
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
+
+
+def _reap_tree(proc, *, kill: bool = True, timeout: float = 5.0):
+    if proc.returncode is None:
+        if kill:
+            _kill_tree(proc)
+        elif os.name != "nt":
+            deadline = time.monotonic() + timeout
+            while not _exited(proc) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            _kill_tree(proc)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=timeout)
+        if proc.returncode is None:
+            _kill_tree(proc)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2)
+    _close_pipes(proc)
 
 
 def _spawn_builder(extra_args: list):
@@ -657,7 +817,17 @@ def _consume_builder_stdout(stdout, progress, *, stop_on_result: bool = False) -
     return result, got_result
 
 
-def _start_builder_watcher(proc, done_ev: threading.Event, stop, *, kill_on_exit: bool = False) -> threading.Thread:
+def _watch_builder(proc, fn) -> tuple:
+    state, lock, done_ev = {}, threading.Lock(), threading.Event()
+
+    def stop(reason=None):
+        with lock:
+            if "done" not in state:
+                if reason:
+                    state.setdefault("reason", reason)
+                if proc.returncode is None:
+                    _kill_tree(proc)
+
     def watch():
         while not done_ev.is_set():
             if CANCEL.is_set():
@@ -667,45 +837,34 @@ def _start_builder_watcher(proc, done_ev: threading.Event, stop, *, kill_on_exit
             if CANCEL.is_set():
                 return stop("cancelled")
             if _exited(proc):
-                if kill_on_exit and os.name != "nt":
+                if os.name != "nt":
                     stop()
                 return
             if (short := _memory_short()):
                 return stop(short)
 
-    t = threading.Thread(target=watch, daemon=True)
-    t.start()
-    return t
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        out = fn()
+    finally:
+        with lock:
+            state["done"] = True
+            reason = state.get("reason")
+        done_ev.set()
+        watcher.join(timeout=1.0)
+    return out, reason
 
 
 def run_builder(job_path: str, progress=None) -> dict:
     proc = _spawn_builder([job_path])
-    result, state, lock = {}, {}, threading.Lock()
-    done_ev = threading.Event()
-
-    def stop(reason=None):
-        with lock:
-            if "code" not in state:
-                if reason:
-                    state.setdefault("reason", reason)
-                _kill_tree(proc)
-
-    _start_builder_watcher(proc, done_ev, stop, kill_on_exit=True)
     ended = False
     try:
-        result, _ = _consume_builder_stdout(proc.stdout, progress)
+        (result, _), reason = _watch_builder(proc, lambda: _consume_builder_stdout(proc.stdout, progress))
         ended = True
     finally:
-        if not ended:
-            stop()
-        _exited(proc, block=True)
-        with lock:
-            if os.name != "nt":
-                _kill_tree(proc)
-            state["code"] = proc.wait()
-        done_ev.set()
-        _close_pipes(proc)
-    code, reason = state["code"], state.get("reason")
+        _reap_tree(proc, kill=not ended)
+    code = proc.returncode
     if CANCEL.is_set() or reason == "cancelled":
         result = {"ok": False, "error": "cancelled"}
     elif reason:
@@ -732,72 +891,43 @@ class _BuilderWorker:
 
     def _kill(self):
         proc, self.proc = self.proc, None
-        if proc is None:
-            return
-        if proc.returncode is None:
-            _kill_tree(proc)
-            _exited(proc, block=True)
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=5)
-        _close_pipes(proc)
+        if proc is not None:
+            _reap_tree(proc, kill=True)
 
     def close(self):
         proc, self.proc = self.proc, None
         if proc is None:
             return
+        graceful = False
         try:
             if not _exited(proc) and proc.stdin is not None:
                 proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
                 proc.stdin.flush()
                 proc.stdin.close()
-                proc.wait(timeout=15)
+                graceful = True
         except Exception:
-            if proc.returncode is None:
-                _kill_tree(proc)
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=5)
-        finally:
-            if os.name != "nt" and proc.returncode is None and not _exited(proc):
-                _kill_tree(proc)
-            if proc.returncode is None:
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=2)
-            _close_pipes(proc)
+            pass
+        _reap_tree(proc, kill=not graceful, timeout=15.0 if graceful else 5.0)
 
-    def run(self, job: dict, progress=None) -> dict:
+    def run(self, job: dict, progress=None, *, allow_restart: bool = True) -> dict:
         if CANCEL.is_set():
             return {"ok": False, "error": "cancelled"}
         if self.proc is None or _exited(self.proc):
             self._kill()
+            if not allow_restart:
+                return {"ok": False, "error": "the builder exited unexpectedly"}
             self._start()
         proc = self.proc
-        result, state, lock = {}, {}, threading.Lock()
-        done_ev = threading.Event()
 
-        def stop(reason=None):
-            with lock:
-                if "done" not in state:
-                    if reason:
-                        state.setdefault("reason", reason)
-                    if proc.returncode is None:
-                        _kill_tree(proc)
+        def _exchange():
+            try:
+                proc.stdin.write(json.dumps(job) + "\n")
+                proc.stdin.flush()
+                return _consume_builder_stdout(proc.stdout, progress, stop_on_result=True)
+            except Exception as e:
+                return {"ok": False, "error": str(e) or type(e).__name__}, False
 
-        watcher = _start_builder_watcher(proc, done_ev, stop)
-        got_result = False
-        try:
-            proc.stdin.write(json.dumps(job) + "\n")
-            proc.stdin.flush()
-            result, got_result = _consume_builder_stdout(proc.stdout, progress, stop_on_result=True)
-        except Exception as e:
-            if not result:
-                result = {"ok": False, "error": str(e) or type(e).__name__}
-        finally:
-            with lock:
-                state["done"] = True
-            done_ev.set()
-            watcher.join(timeout=1.0)
-
-        reason = state.get("reason")
+        (result, got_result), reason = _watch_builder(proc, _exchange)
         if CANCEL.is_set() or reason == "cancelled":
             self._kill()
             return {"ok": False, "error": "cancelled"}
@@ -808,10 +938,9 @@ class _BuilderWorker:
             if result and not _exited(proc):
                 self._kill()
                 return result
-            with contextlib.suppress(Exception):
-                proc.wait(timeout=2)
+            self.proc = None
+            _reap_tree(proc, kill=False, timeout=2.0)
             code = proc.returncode
-            self._kill()
             if result and code is None:
                 return result
             return {"ok": False, "error": f"the builder exited unexpectedly (code {code})"}
@@ -873,25 +1002,34 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
     with contextlib.suppress(Exception):
         free_vram = common.free(common.device(), trim=False)
     vram_workers = max(1, int(free_vram // (2 << 30))) if free_vram > 0 else 1
+    ram_workers = 4
+    with contextlib.suppress(Exception):
+        from ..engine import refits
+
+        avail, swap, total = refits.memory()
+        if total:
+            headroom = max(0, avail + swap - max(MEMORY_RESERVE, total // 20))
+            ram_workers = max(1, int(headroom // (2 << 30)))
     cpu_workers = max(1, (os.cpu_count() or 2) // 2)
-    n_workers = min(4, cpu_workers, vram_workers, len(items) // 2)
+    n_workers = min(4, cpu_workers, vram_workers, ram_workers, len(items) // 2)
     if n_workers < 2:
         return _run_job(batch_job, os.path.join(folder, "batch.json"), step)
 
     import concurrent.futures
 
     shards = [items[w::n_workers] for w in range(n_workers)]
+    cache_path = batch_job.get("timing_cache")
     primary = _active_worker
     owned = []
     workers = []
     if primary is not None:
         workers.append(primary)
     else:
-        w0 = _BuilderWorker(batch_job.get("timing_cache"))
+        w0 = _BuilderWorker(cache_path)
         owned.append(w0)
         workers.append(w0)
     for _ in range(1, n_workers):
-        extra = _BuilderWorker(None)
+        extra = _BuilderWorker(cache_path)
         owned.append(extra)
         workers.append(extra)
 
@@ -902,10 +1040,10 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
     def _run_shard(idx: int) -> dict:
         shard = shards[idx]
         sub_base = {k: v for k, v in batch_job.items() if k not in ("jobs", "parallel")}
+        sub_base["quiet_progress"] = True
         if idx > 0:
-            # Extra workers skip timing-cache I/O so there is zero concurrent file write contention.
-            sub_base["timing_cache"] = None
-            shard = [{**j, "timing_cache": None} for j in shard]
+            # Extra workers load the timing cache read-only to avoid concurrent write contention.
+            sub_base["save_timing_cache"] = False
         sub_job = {**sub_base, "jobs": shard}
 
         def _shard_step(frac: float, text: str):
@@ -915,7 +1053,7 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
                 shard_done[idx] = max(0.0, min(1.0, frac)) * len(shard)
                 step(sum(shard_done) / n_total, text)
 
-        return workers[idx].run(sub_job, _shard_step if step is not None else None)
+        return workers[idx].run(sub_job, _shard_step if step is not None else None, allow_restart=False)
 
     shard_results = []
     try:
@@ -927,14 +1065,7 @@ def _build_batch(batch_job: dict, folder: str, step) -> dict:
                     w._kill()
                     w._start()
         with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="trt-strip-build") as ex:
-            fs = []
-            try:
-                for i in range(n_workers):
-                    fs.append(ex.submit(_run_shard, i))
-                shard_results = [f.result() for f in fs]
-            finally:
-                if fs:
-                    concurrent.futures.wait(fs)
+            shard_results = [f.result() for f in [ex.submit(_run_shard, i) for i in range(n_workers)]]
     finally:
         for w in owned:
             with contextlib.suppress(Exception):
@@ -997,8 +1128,10 @@ def build(
     groups = [] if vae_only else (([todo] if todo else []) if merged else [[item] for item in todo])
     total = len(groups) + (1 if vae_part else 0)
     vae_record = vae_error = None
+    from ..dit import specs as dit_specs
+
     module = getattr(getattr(patcher, "model", None), "diffusion_model", None)
-    expect_shallow = not arch.is_dit
+    expect_shallow = (not arch.is_dit) or (module is not None and dit_specs.supports_core_split(arch.kind, module))
     try:
         graphs = shapes = None
         if groups:
@@ -1006,6 +1139,13 @@ def build(
                 progress(0.0, f"Exporting the {arch.name} graph" if arch.is_dit else "Exporting the UNet graphs")
             graphs = export_onnx(arch, patcher, folder, precision=prec)
             shapes = graphs["unet"]
+        unet_opt = optimization_level
+        if env_opt := os.environ.get("TRT_EXTENSION_OPT_LEVEL", "").strip():
+            with contextlib.suppress(ValueError):
+                unet_opt = max(0, min(5, int(env_opt)))
+        if unet_opt is None and not arch.is_dit:
+            unet_opt = 2
+        shallow_opt = min(int(unet_opt), 1) if unet_opt is not None else 1
         with builder_session(store.timing_cache_path()):
             for n, group in enumerate(groups):
                 if CANCEL.is_set():
@@ -1021,9 +1161,6 @@ def build(
                     step = lambda f, t, n=n, title=title, share=share: progress((n + share * f) / total, f"{title}: {t}")
                     shallow_step = lambda f, t, n=n, title=title: progress((n + 1 - SHALLOW_SHARE + SHALLOW_SHARE * f) / total, f"{title}, Speed Hacks part: {t}")
                 unet_shapes = [p.engine_shapes(arch, module, ctrl_slots=graphs.get("ctrl_slots")) for _, p in group]
-                unet_opt = optimization_level
-                if unet_opt is None and not arch.is_dit and not os.environ.get("TRT_EXTENSION_OPT_LEVEL", "").strip():
-                    unet_opt = 2
                 unet_dist = True if not arch.is_dit and len(unet_shapes) <= 1 and not os.environ.get("TRT_EXTENSION_DISTRIBUTIVE", "").strip() else None
                 job = {
                     "onnx": os.path.join(folder, "unet.onnx"),
@@ -1047,8 +1184,13 @@ def build(
                 hacks = shallow_plan = hack_error = None
                 if expect_shallow:
                     if graphs["shallow"] is not None:
-                        shallow_profiles = [{**speed.shallow_shapes(s, graphs["deep"]), **fresh.input_shapes(s, graphs["deep"]["latent_channels"])} for s in unet_shapes]
-                        shallow_opt = min(int(optimization_level), 1) if optimization_level is not None else 1
+                        if arch.is_dit:
+                            shallow_profiles = [
+                                dit_specs.dit_shallow_shapes(arch.kind, s, graphs["dit_core"]["hidden_dim"])
+                                for s in unet_shapes
+                            ]
+                        else:
+                            shallow_profiles = [{**speed.shallow_shapes(s, graphs["deep"]), **fresh.input_shapes(s, graphs["deep"]["latent_channels"])} for s in unet_shapes]
                         shallow_job = {
                             **job,
                             "onnx": os.path.join(folder, "shallow.onnx"),
@@ -1057,7 +1199,7 @@ def build(
                             "profiles": shallow_profiles,
                             "optimization_level": shallow_opt,
                             "distributive": False,
-                            "exact_fp32": True,
+                            **({} if arch.is_dit else {"exact_fp32": True}),
                         }
                         logger.info(f"Building the {what}'s Speed Hacks part.")
                         shallow = _build_plan(shallow_job, folder, shallow_step)
@@ -1067,17 +1209,18 @@ def build(
                             break
                         if shallow["ok"]:
                             shallow_plan = shallow_job["plan"]
+                            fallback_wb = sum(math.prod(graphs["shallow"][w]) * 2 for w in shallow_job["weights"])
                             hacks = {
-                                "deep": graphs["deep"],
                                 "shapes": shallow_job["profiles"],
                                 "weights": shallow_job["weights"],
-                                "weight_bytes": sum(math.prod(graphs["shallow"][w]) * 2 for w in shallow_job["weights"]),
+                                "weight_bytes": int(graphs.get("shallow_weight_bytes") or fallback_wb),
                                 "stripped": shallow["stripped"],
-                                "fresh": fresh.SIGNATURE,
+                                **({"dit_core": dit_math.DIT_CORE_SIGNATURE, "core": graphs["dit_core"]} if arch.is_dit else {"deep": graphs["deep"], "fresh": fresh.SIGNATURE}),
                             }
                         else:
                             hack_error = str(shallow.get("error"))
-                            logger.warning(f"Couldn't build the {what}'s Speed Hacks part, so it runs without Speed Hacks: {hack_error}")
+                            what_hacks = "Split-Depth Speed Hacks part, so it runs without Split-Depth shallow acceleration" if arch.is_dit else "Speed Hacks part, so it runs without Speed Hacks"
+                            logger.warning(f"Couldn't build the {what}'s {what_hacks}: {hack_error}")
                     else:
                         hack_error = "the shallow graph couldn't be exported"
                     if hack_error:

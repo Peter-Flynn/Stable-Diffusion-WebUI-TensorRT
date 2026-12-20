@@ -1,5 +1,5 @@
 # VAE decoder/encoder compatibility, shape sizing, precision selection, and on-disk records (vae/build.py, vae/run.py).
-# Runs in 3 parts (pre -> PyTorch mid-block attention -> post) or horizontal strips (strips.py); scaled FP16 multiplies
+# Runs in 3 parts (pre -> mid-block attention -> post) or horizontal strips (strips.py); scaled FP16 multiplies
 # activations & non-post-GN conv biases by 2^-EXPONENT with FP32 GroupNorm reductions so SDXL fits FP16 range.
 import contextlib
 import glob
@@ -18,7 +18,7 @@ PRE, POST = "pre", "post"
 ENCODE_PRE, ENCODE_POST = "encode-pre", "encode-post"
 ENCODER = (ENCODE_PRE, ENCODE_POST)
 DECODE_STRIP, ENCODE_STRIP = "strip-", "encode-strip-"
-ENGINE_VERSION = 2  # Single current VAE engine format version; older versions require rebuild.
+ENGINE_VERSION = 2
 MAX_BATCH = 16
 EXPONENT, EXPONENT_STEP, EXPONENT_MAX = 6, 3, 12  # 2^-6 fits up to ~4M in FP16; strips raise by STEP on NaN/Inf
 
@@ -214,12 +214,9 @@ def dtype_name(dtype) -> str:
     return str(dtype).replace("torch.", "")
 
 
-def label(name: str) -> str:
-    return {"bfloat16": "BF16", "float32": "FP32", "float16": "FP16"}.get(name, name)
-
-
 def precision_label(dtype) -> str:
-    return label(dtype_name(dtype))
+    name = dtype_name(dtype)
+    return {"bfloat16": "BF16", "float32": "FP32", "float16": "FP16"}.get(name, name)
 
 
 def engine_dtype(vae):
@@ -242,7 +239,7 @@ _SCALED_BIASES = (
     "encoder.conv_in.bias", "encoder.mid.attn_1.proj_out.bias",
 )
 _SCALED_ENDINGS = (
-    ".conv1.bias", ".conv2.bias", ".nin_shortcut.bias", ".conv_shortcut.bias", ".upsample.conv.bias", ".downsample.conv.bias",
+    ".conv1.bias", ".conv2.bias", ".nin_shortcut.bias", ".upsample.conv.bias", ".downsample.conv.bias",
 )
 
 
@@ -267,10 +264,6 @@ PLANNED_FP16 = 1.4  # Scaled-FP16 whole engines hold an extra buffer
 
 def _planned(dtype=None, encoding: bool = False) -> float:
     return PLANNED_FP16 if scaled(dtype) else (1.0 if encoding else PLANNED)
-
-
-def gpu_vram():
-    return common.gpu_vram() or None
 
 
 def vram_budget(dtype=None, vram=None, share: float = 1.0):
@@ -385,8 +378,7 @@ def shapes_for(profiles: list, cfg: dict, dtype=None, vram=None, share: float = 
         # Not capped like the image: encodes in strips feed encode-post at full size.
         mid = side(c, full_h, full_w, hi_h, hi_w, div=scale)
         return {ENCODE_PRE: {"image": side(cfg["in_channels"], hi_h, hi_w)}, ENCODE_POST: {"x": mid, "attention": [list(s) for s in mid]}}
-    pre_cap = (hi_h, hi_w) if is_wan else (None, None)
-    return {PRE: {"latent": side(cfg["latent_channels"], full_h, full_w, *pre_cap)}, POST: {"x": side(c, hi_h, hi_w), "attention": side(c, hi_h, hi_w)}}
+    return {PRE: {"latent": side(cfg["latent_channels"], full_h, full_w, hi_h, hi_w)}, POST: {"x": side(c, hi_h, hi_w), "attention": side(c, hi_h, hi_w)}}
 
 
 def _covers(outer: dict, inner: dict) -> bool:
@@ -422,10 +414,14 @@ def _reach(main_span, scale: int, strip_span, has_strips: bool, strip_cap_w: int
     return text
 
 
-def wan_has_strips(cfg: dict, main_span, strip_span, *, encoding: bool = False) -> bool:
+def wan_has_strips(cfg: dict, main_span, strip_span, *, encoding: bool = False, full_width: bool = False) -> bool:
     _, _, _, _, ok = wan_vae.strip_bounds(cfg, main_span, int(strip_span[2][2]), encoding=encoding)
     s = vae_scale(cfg) if encoding else 1
-    return ok and max(int(main_span[0][3]), int(strip_span[0][3]) * s) <= min(int(strip_span[2][3]) * s, int(main_span[2][3]))
+    if not ok:
+        return False
+    if full_width and int(main_span[2][3]) < int(strip_span[2][3]) * s:
+        return False
+    return max(int(main_span[0][3]), int(strip_span[0][3]) * s) <= min(int(strip_span[2][3]) * s, int(main_span[2][3]))
 
 
 def folder(arch_id: str) -> str:
@@ -446,9 +442,6 @@ class Record:
 
     def strip_plan(self, kind: str, encoding: bool = False) -> str:
         return f"{self.base}.{ENCODE_STRIP if encoding else DECODE_STRIP}{kind}.plan"
-
-    def encoder_strip_plan(self, kind: str) -> str:
-        return self.strip_plan(kind, encoding=True)
 
     @property
     def is_wan(self) -> bool:
@@ -483,10 +476,7 @@ class Record:
 
     @property
     def same_env(self) -> bool:
-        try:
-            return self.meta["gpu"] == common.gpu_tag() and common.trt_tag(self.meta["trt"]) == common.trt_tag()
-        except Exception:
-            return False
+        return common.same_env(self.meta)
 
     @property
     def loadable(self) -> bool:
@@ -514,6 +504,13 @@ class Record:
     def _side_batch(self, encoding: bool) -> int:
         _, main_s, strip_s, _ = self._side_spans(encoding)
         return min(int(main_s[2][0]), int(strip_s[2][0]))
+
+    @property
+    def has_decode_strips(self) -> bool:
+        if self.is_wan:
+            cfg, main_s, strip_s, _ = self._side_spans(False)
+            return wan_has_strips(cfg, main_s, strip_s, encoding=False)
+        return bool(self.strips)
 
     def _side_reach(self, encoding: bool) -> str:
         cfg, main_s, strip_s, s = self._side_spans(encoding)
@@ -586,30 +583,55 @@ def _kinds_cover(kinds: dict, found: list, w: int) -> bool:
     return all((e := kinds.get(s.kind.name)) is not None and strips.engine_rows(e["shapes"], s.kind, w * s.scale) for s in found)
 
 
+def _valid_parts(d, parts: tuple) -> bool:
+    return (
+        isinstance(d, dict)
+        and all(isinstance(d.get(k), dict) for k in ("config", "shapes", "asked", "weights"))
+        and all(all(p in d[k] for p in parts) for k in ("shapes", "asked", "weights"))
+    )
+
+
+def _valid_strips(r: Record, strip_map, *, encoding: bool = False) -> bool:
+    return isinstance(strip_map, dict) and all(
+        common.plain_name(k)
+        and isinstance(v, dict)
+        and isinstance(v.get("shapes"), dict)
+        and os.path.isfile(r.strip_plan(k, encoding=encoding))
+        for k, v in strip_map.items()
+    )
+
+
 def records(arch_id: str) -> list:
     found = []
     for path in glob.glob(glob.escape(path_prefix(arch_id)) + "-*.json"):
         try:
             base = path[: -len(".json")]
             meta = common.read_json(path)  # shared cache: copy before changing
+            if not _valid_parts(meta, (PRE, POST)):
+                continue
+            dt = meta.get("dtype")
+            if not isinstance(dt, str) or not isinstance(getattr(torch, dt, None), torch.dtype):
+                continue
             r = Record(base, meta)
             if r.loadable and all(os.path.isfile(r.plan(p)) for p in (PRE, POST)):
-                if not all(os.path.isfile(r.strip_plan(k)) for k in r.strips):
+                if not _valid_strips(r, r.strips):
                     meta = {**meta, "strips": {}}
-                if r.encoder is not None and not all(os.path.isfile(r.plan(p)) for p in ENCODER):
+                enc = r.encoder
+                if enc is not None and (not _valid_parts(enc, ENCODER) or not all(os.path.isfile(r.plan(p)) for p in ENCODER)):
                     meta = {**meta, "encoder": None}
-                elif r.encoder is not None and not all(os.path.isfile(r.encoder_strip_plan(k)) for k in r.encoder_strips):
-                    meta = {**meta, "encoder": {**r.encoder, "strips": {}}}
+                elif enc is not None and not _valid_strips(r, r.encoder_strips, encoding=True):
+                    meta = {**meta, "encoder": {**enc, "strips": {}}}
                 found.append(Record(base, meta))
         except Exception as e:
             common.notify(f"Ignoring {path}, which couldn't be read: {e}")
     return found
 
 
-def record_for(arch_id: str, vae, *, ignore_circular: bool = False):
+def record_for(arch_id: str, vae, *, ignore_circular: bool = False, vae_records: list = None):
     try:
         wanted_d = digest(vae, ignore_circular=ignore_circular)
-        matching = [r for r in records(arch_id) if r.meta.get("digest") == wanted_d]
+        recs = records(arch_id) if vae_records is None else vae_records
+        matching = [r for r in recs if r.meta.get("digest") == wanted_d]
     except Exception as e:
         common.notify(f"Couldn't look up the VAE engines: {e}")
         return None
@@ -639,18 +661,30 @@ def available() -> bool:
         return False
 
 
+def unavailable_reason(arch, vae=None) -> str:
+    if not available():
+        return "VAE builds are not available"
+    if getattr(arch, "kind", None) == "pid":
+        return "PixelDiT decodes in pixel space (no VAE engines needed)"
+    vae = vae if vae is not None else loaded_vae()
+    return "no VAE is loaded" if vae is None else unsupported(vae)
+
+
 def wanted(vae, profiles: list) -> tuple:
-    cfg, dtype, vram = config(vae, ignore_circular=True), engine_dtype(vae), gpu_vram()
+    cfg, dtype, vram = config(vae, ignore_circular=True), engine_dtype(vae), common.gpu_vram() or None
     return cfg, dtype, vram, shapes_for(profiles, cfg, dtype, vram), strips_wanted(vae, profiles, cfg, dtype), encoder_wanted(vae, profiles, dtype, vram)
 
 
-def needs_build(arch, profiles: list, vae=None, *, force: bool = False) -> str:
+def needs_build(arch, profiles: list, vae=None, *, force: bool = False, vae_records: list = None) -> str:
     vae = vae if vae is not None else loaded_vae()
-    if arch is None or getattr(arch, "kind", None) == "pid" or not profiles or vae is None or unsupported(vae) or not available():
+    if arch is None or not profiles or unavailable_reason(arch, vae):
         return ""
     try:
         _, dtype, _, shapes, strip_wanted, enc_wanted = wanted(vae, profiles)
-        lacking = [] if force else [parts_missing(r, shapes, strip_wanted, enc_wanted) for r in records_matching(arch.id, vae, dtype, ignore_circular=True)]
+        lacking = [] if force else [
+            parts_missing(r, shapes, strip_wanted, enc_wanted)
+            for r in records_matching(arch.id, vae, dtype, ignore_circular=True, vae_records=vae_records)
+        ]
         if not force and any(not parts for parts in lacking):
             return ""
     except Exception as e:
@@ -676,9 +710,10 @@ def encoder_wanted(vae, profiles: list, dtype, vram) -> dict:
         return None
 
 
-def records_matching(arch_id: str, vae, dtype, *, ignore_circular: bool = False) -> list:
+def records_matching(arch_id: str, vae, dtype, *, ignore_circular: bool = False, vae_records: list = None) -> list:
     wanted_d = digest(vae, ignore_circular=ignore_circular)
-    return [r for r in records(arch_id) if r.meta.get("digest") == wanted_d and r.matches_dtype(dtype)]
+    recs = records(arch_id) if vae_records is None else vae_records
+    return [r for r in recs if r.meta.get("digest") == wanted_d and r.matches_dtype(dtype)]
 
 
 def strips_wanted(vae, profiles: list, cfg: dict, dtype, encoding: bool = False) -> dict:
@@ -704,8 +739,8 @@ def _missing_strips(wanted: dict, have: dict, failed, prefix: str = "") -> list:
     ]
 
 
-def parts_missing(record: Record, shapes: dict, strip_wanted: dict, enc_wanted: dict = None) -> list:
-    # Compared against "asked" (what was requested), not "shapes" (what TRT fit); failed "*_error"/"*_asked" count as built.
+def parts_missing(record: Record, shapes: dict, strip_wanted: dict, enc_wanted: dict = None, *, retry_failed: bool = False) -> list:
+    # Compared against "asked" (what was requested), not "shapes" (what TRT fit); failed "*_error"/"*_asked" count as built unless retry_failed=True.
     meta = record.meta
     out = [p for p in (PRE, POST) if not _covers(meta["asked"], {p: shapes[p]})]
     if (PRE in out) != (POST in out):
@@ -717,14 +752,14 @@ def parts_missing(record: Record, shapes: dict, strip_wanted: dict, enc_wanted: 
         have = record.encoder
         same = have is not None and have.get("digest") == enc_wanted["digest"]
         built = same and _covers(have["asked"], enc_wanted["shapes"])
-        tried = meta.get("encoder_asked") if meta.get("encoder_error") else None
+        tried = None if retry_failed else (meta.get("encoder_asked") if meta.get("encoder_error") else None)
         if not built and not (tried and tried.get("digest") == enc_wanted["digest"] and _covers(tried["shapes"], enc_wanted["shapes"])):
             out += list(ENCODER)
         if same:
-            failed = have.get("strips_asked") if have.get("strips_error") else None
+            failed = None if retry_failed else (have.get("strips_asked") if have.get("strips_error") else None)
             out += _missing_strips(enc_wanted["strips"], have.get("strips") or {}, failed, ENCODE_STRIP)
         elif ENCODE_PRE in out:
             out += [ENCODE_STRIP + name for name in enc_wanted["strips"]]
-    failed = meta.get("strips_asked") if meta.get("strips_error") else None
+    failed = None if retry_failed else (meta.get("strips_asked") if meta.get("strips_error") else None)
     out += _missing_strips(strip_wanted, record.strips, failed)
     return out

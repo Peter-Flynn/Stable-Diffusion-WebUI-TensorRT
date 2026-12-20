@@ -1,4 +1,6 @@
+import ctypes
 import hashlib
+import math
 import weakref
 
 import torch
@@ -39,56 +41,116 @@ def _identity(value):
     return ("object", _Same(value))
 
 
-_BITS = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+_C_BYTES = {k: ctypes.c_char * k for k in (4, 8, 16, 32, 64, 128)}
+_PLAIN_TENSORS = (torch.Tensor, torch.nn.Parameter)
 
 
-def checksum_tensor(t: torch.Tensor) -> torch.Tensor:
-    # The tensor's raw bits summed as int64 words, on its own device: exact for every dtype (FP8, BF16 included),
-    # changes with any value, much faster than hashing, and no copy from VRAM to RAM.
-    flat = t.detach().reshape(-1)
-    size = flat.element_size()
-    per = 8 // size
-    if not flat.is_contiguous() or flat.storage_offset() % per:
-        flat = flat.clone(memory_format=torch.contiguous_format)  # .view(torch.int64) needs contiguous, word-aligned storage
-    whole = flat.numel() // per * per
-    total = flat[:whole].view(torch.int64).sum()
-    if whole < flat.numel():
-        total = total + flat[whole:].view(_BITS[size]).sum(dtype=torch.int64)
-    return total
+def _feed_cpu_contiguous(t: torch.Tensor, limit: int, h) -> bool:
+    if not (t.is_cpu and t.is_contiguous()):
+        return False
+    es = t.element_size()
+    nb = t.numel() * es
+    if nb == 0:
+        return True
+    ptr = t.data_ptr()
+    k = limit * es
+    if nb <= k * 2:
+        ct = _C_BYTES.get(nb) or (ctypes.c_char * nb)
+        h.update(ct.from_address(ptr))
+    else:
+        ct = _C_BYTES.get(k) or (ctypes.c_char * k)
+        h.update(ct.from_address(ptr))
+        h.update(ct.from_address(ptr + nb - k))
+    return True
 
 
-def _head_bytes(t: torch.Tensor, limit: int, *, to_cpu: bool = True) -> torch.Tensor:
+def _append_sample_bytes(t: torch.Tensor, limit: int, out: list):
+    if t.is_cpu and t.is_contiguous():
+        es = t.element_size()
+        nb = t.numel() * es
+        if nb == 0:
+            return
+        ptr = t.data_ptr()
+        if nb <= limit * 2 * es:
+            out.append(ctypes.string_at(ptr, nb))
+        else:
+            k = limit * es
+            out.append(ctypes.string_at(ptr, k))
+            out.append(ctypes.string_at(ptr + nb - k, k))
+        return
     raw = t.detach()
     if raw.element_size() == 1:
         raw = raw.view(torch.uint8)
-    out = raw.reshape(-1)[:limit].contiguous().view(torch.uint8)
-    return out.cpu() if to_cpu else out
+    flat = raw.reshape(-1)
+    if flat.numel() <= limit * 2:
+        out.append(flat.contiguous().view(torch.uint8))
+    else:
+        out.append(flat[:limit].contiguous().view(torch.uint8))
+        out.append(flat[-limit:].contiguous().view(torch.uint8))
 
 
-def _fingerprint_head(t, *, to_cpu: bool = True) -> torch.Tensor:
+def _fingerprint_parts(t):
     if t is None:
-        return torch.zeros(1, dtype=torch.uint8)
+        return ()
+    if type(t) in _PLAIN_TENSORS:
+        return ((t, 16),)
     qdata = getattr(t, "_qdata", None)
     if isinstance(qdata, torch.Tensor):
-        parts = [_head_bytes(qdata, 16, to_cpu=to_cpu)]
+        parts = [(qdata, 16)]
         params = getattr(t, "_params", None)
         if params is not None:
             p_tensors = staging.param_tensor_attrs(params)
             if p_tensors is not None:
-                for _, val in p_tensors:
-                    parts.append(_head_bytes(val, 4, to_cpu=to_cpu))
+                parts.extend((val, 4) for _, val in p_tensors)
             else:
                 for attr in ("scale", "block_scale", "s_channel", "codebook", "correction"):
                     val = getattr(params, attr, None)
                     if isinstance(val, torch.Tensor):
-                        parts.append(_head_bytes(val, 4, to_cpu=to_cpu))
-        if len(parts) == 1:
-            return parts[0]
-        if not to_cpu and len({p.device for p in parts}) > 1:
-            parts = [p.cpu() for p in parts]
-        return torch.cat(parts)
+                        parts.append((val, 4))
+        return parts
     raw = t.data if isinstance(t, torch.nn.Parameter) else t
-    return _head_bytes(raw, 16, to_cpu=to_cpu) if isinstance(raw, torch.Tensor) else torch.zeros(1, dtype=torch.uint8)
+    return ((raw, 16),) if isinstance(raw, torch.Tensor) else ()
+
+
+def fingerprint_tensors(tensors, *, extra_meta: bytes = b"") -> str:
+    h = hashlib.sha256()
+    if extra_meta:
+        h.update(extra_meta)
+    any_seen = bool(extra_meta)
+    raw_heads = None
+    for t in tensors:
+        any_seen = True
+        parts = _fingerprint_parts(t)
+        if not parts:
+            if raw_heads is None:
+                h.update(b"\x00")
+            else:
+                raw_heads.append(b"\x00")
+            continue
+        for sub, limit in parts:
+            if raw_heads is None:
+                if _feed_cpu_contiguous(sub, limit, h):
+                    continue
+                raw_heads = []
+            _append_sample_bytes(sub, limit, raw_heads)
+    if not any_seen:
+        return ""
+    if raw_heads:
+        by_dev = {}
+        for idx, item in enumerate(raw_heads):
+            if isinstance(item, torch.Tensor) and item.device.type != "cpu":
+                by_dev.setdefault(item.device, []).append((idx, item))
+        if by_dev:
+            for items in by_dev.values():
+                joined = torch.cat([item for _, item in items]).cpu().numpy().tobytes()
+                off = 0
+                for idx, item in items:
+                    n = item.numel()
+                    raw_heads[idx] = joined[off : off + n]
+                    off += n
+        for item in raw_heads:
+            h.update(item if isinstance(item, bytes) else item.numpy().tobytes())
+    return h.hexdigest()
 
 
 class EffectiveWeights:
@@ -98,26 +160,96 @@ class EffectiveWeights:
         # Layers that store weights in another form than they compute with (scaled-FP8 / MixedPrecisionOps Linear).
         self.converters = {}
         self.weight_modules = {}
-        for n, m in self.module.named_modules():
-            for p, _ in m.named_parameters(recurse=False):
-                full = f"{n}.{p}" if n else p
-                self.weight_modules[full] = m
-                if n and callable(getattr(m, f"convert_{p}", None)):
-                    self.converters[full] = getattr(m, f"convert_{p}")
+        init_params = None
+        if isinstance(self.module, torch.nn.Module):
+            init_params = {}
+            seen, stack, conv_cls = set(), [("", self.module)], {}
+            while stack:
+                prefix, m = stack.pop()
+                mid = id(m)
+                if mid in seen:
+                    continue
+                seen.add(mid)
+                md = m.__dict__
+                bufs = md.get("_buffers")
+                if bufs:
+                    for b_name, b_val in bufs.items():
+                        if b_val is not None:
+                            init_params[prefix + b_name] = b_val
+                ps = md.get("_parameters")
+                if ps:
+                    cls = type(m)
+                    has_c = conv_cls.get(cls)
+                    if has_c is None:
+                        has_c = any(a.startswith("convert_") for c in cls.__mro__ for a in c.__dict__)
+                        conv_cls[cls] = has_c
+                    for p_name, p_val in ps.items():
+                        if p_val is not None:
+                            full = prefix + p_name
+                            init_params[full] = p_val
+                            if p_name == "weight":
+                                self.weight_modules[full] = m
+                            if prefix and (has_c or ("convert_" + p_name) in md):
+                                fn = getattr(m, "convert_" + p_name, None)
+                                if callable(fn):
+                                    self.converters[full] = fn
+                mods = md.get("_modules")
+                if mods:
+                    for child_name, child in reversed(mods.items()):
+                        if child is not None:
+                            stack.append((prefix + child_name + ".", child))
+        else:
+            for n, m in self.module.named_modules():
+                for p, _ in m.named_parameters(recurse=False):
+                    full = f"{n}.{p}" if n else p
+                    if p == "weight":
+                        self.weight_modules[full] = m
+                    if n and callable(getattr(m, f"convert_{p}", None)):
+                        self.converters[full] = getattr(m, f"convert_{p}")
         self.passthrough_count = 0
-        self.refresh()
+        self.refresh(_params=init_params)
         self.base_version = (_Same(self.module), self._fingerprint())
         self._base_sig = (self.base_version, None)
         self._base_act_sig = (self.base_version, "act_scale", ())
         self._last_act_scale_sig = None
         self._act_scale_frozen_sig = None
 
-    def refresh(self, *, keep_act_scales: bool = False):  # reForge/Neo replaces the module's parameters when it loads or unloads it
-        self.params = compat.module_params(self.module)
+    @staticmethod
+    def _entry_stamp(entries) -> tuple:
+        return tuple((id(e), e[0] if isinstance(e, (list, tuple)) and e else None) for e in entries)
+
+    def _online_for_key(self, full: str) -> list:
+        ws = self.wrappers.get(full)
+        if not ws:
+            return []
+        wkey = (id(ws), id(ws[0])) if len(ws) == 1 else (id(ws), *(id(w) for w in ws))
+        hit = self._online_by_key.get(full)
+        if hit is not None and hit[0] == wkey:
+            return hit[1]
+        online = [entry for w in ws if compat.is_online_lora_patch(w) for entry in w.patch]
+        self._online_by_key[full] = (wkey, online)
+        return online
+
+    def _all_online_entries(self) -> list:
+        plen = len(PREFIX)
+        entries = []
+        for k, ws in self.wrappers.items():
+            if k.startswith(PREFIX) and ws and k[plen:] in self.params:
+                entries.extend(self._online_for_key(k))
+        return entries
+
+    # reForge/Neo replaces the module's parameters when it loads or unloads it.
+    def refresh(self, *, keep_act_scales: bool = False, _params: dict = None, refresh_params: bool = True):
+        if _params is not None:
+            self.params = _params
+        elif refresh_params or not hasattr(self, "params"):
+            self.params = compat.module_params(self.module)
         self.backup = getattr(self.patcher, "backup", {}) or {}
         self.patches = getattr(self.patcher, "patches", {}) or {}
         self.wrappers = getattr(self.patcher, "weight_wrapper_patches", {}) or {}
+        self._online_by_key = {}
         self._all_patches_sig = None
+        self._any_patch = None
         self._sig_cache = {}
         if keep_act_scales:
             if getattr(self, "_act_scale_frozen_sig", None) is None and hasattr(self, "base_version"):
@@ -132,19 +264,31 @@ class EffectiveWeights:
         base_name = quant.base_weight_name(name)
         full = PREFIX + base_name
         baked = self.patches.get(full)
-        wrappers = self.wrappers.get(full)
-        if not wrappers:
-            return baked
-        online = [entry for w in wrappers if compat.is_online_lora_patch(w) for entry in w.patch]
+        online = self._online_for_key(full) if self.wrappers else ()
         if not online:
             return baked
         return (list(baked) if baked else []) + online
 
+    def _has_any_patch(self) -> bool:
+        if self._any_patch is not None:
+            return self._any_patch
+        plen = len(PREFIX)
+        found = any(v and k.startswith(PREFIX) and k[plen:] in self.params for k, v in self.patches.items())
+        if not found and self.wrappers:
+            found = any(
+                k.startswith(PREFIX) and ws and k[plen:] in self.params and self._online_for_key(k)
+                for k, ws in self.wrappers.items()
+            )
+        self._any_patch = found
+        return found
+
     def all_patches_signature(self):
         if not self.patches and not self.wrappers:
             return ()
-        if not self.wrappers and self._all_patches_sig is not None:
-            return self._all_patches_sig
+        stamp = (len(self.wrappers), self._entry_stamp(self._all_online_entries())) if self.wrappers else None
+        cached = self._all_patches_sig
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
         candidates = set()
         plen = len(PREFIX)
         for src in (self.patches, self.wrappers):
@@ -159,8 +303,7 @@ class EffectiveWeights:
             if patches:
                 items.append((base_name, _identity(patches)))
         sig = tuple(items)
-        if not self.wrappers:
-            self._all_patches_sig = sig
+        self._all_patches_sig = (stamp, sig)
         return sig
 
     def has(self, name: str) -> bool:
@@ -175,36 +318,23 @@ class EffectiveWeights:
         if parts is not None:
             return staging.FusedBase(self.base(p) for p in parts)
         base_name = quant.base_weight_name(name)
-        backup = self.backup.get(PREFIX + base_name)
-        if backup is None and base_name not in self.params:
-            raise RuntimeError(f"The engine has a weight this model doesn't ({base_name}); rebuild the engine")
         # reForge/Neo keeps the original of a weight it patched in place in `backup`. Keep QuantizedTensor/ParameterGGUF
         # wrappers intact so dequantization sees their metadata; use `.data` on plain Parameters for inference-mode safety.
-        src = getattr(backup, "weight", backup) if backup is not None else self.params[base_name]
+        src = compat.backup_weight(self.backup, PREFIX + base_name, self.params.get(base_name))
+        if src is None:
+            raise RuntimeError(f"The engine has a weight this model doesn't ({base_name}); rebuild the engine")
         if staging.is_quantized_weight(src):
             return src
         return src.data
 
-    def _fingerprint(self) -> str:  # samples every weight: two checkpoints can differ in only a few layers (a merged LoRA)
+    # Samples every weight because two checkpoints can differ in only a few layers (e.g. a merged LoRA).
+    def _fingerprint(self) -> str:
         if not self.params:
             return ""
-        raw_heads = [_fingerprint_head(self.base(n), to_cpu=False) for n in sorted(self.params)]
-        # Batch GPU slices into one D2H copy per device while preserving exact sorted-name byte order.
-        by_dev = {}
-        for idx, h in enumerate(raw_heads):
-            if h.device.type != "cpu":
-                by_dev.setdefault(h.device, []).append((idx, h))
-        if by_dev:
-            cpu_heads = list(raw_heads)
-            for dev, items in by_dev.items():
-                joined = torch.cat([h for _, h in items]).cpu()
-                off = 0
-                for idx, h in items:
-                    n = h.numel()
-                    cpu_heads[idx] = joined[off : off + n]
-                    off += n
-            raw_heads = cpu_heads
-        return hashlib.sha256(torch.cat(raw_heads).numpy().tobytes()).hexdigest()
+        backup = self.backup
+        if not backup:
+            return fingerprint_tensors(p for _, p in sorted(self.params.items()))
+        return fingerprint_tensors(compat.backup_weight(backup, PREFIX + n, p) for n, p in sorted(self.params.items()))
 
     def is_patched(self, name: str) -> bool:
         if quant.is_any_scale_weight(name):
@@ -214,13 +344,29 @@ class EffectiveWeights:
             return any(self.is_patched(p) for p in parts)
         return bool(self._patches_for(name))
 
+    def _act_scale_signature(self):
+        if self._act_scale_frozen_sig is not None:
+            return self._act_scale_frozen_sig
+        sig = self._base_act_sig if (not self.patches and not self.wrappers) else (self.base_version, "act_scale", self.all_patches_signature())
+        self._last_act_scale_sig = sig
+        return sig
+
+    def signature_fn(self):
+        act_sig = None
+
+        def _sig(name: str):
+            nonlocal act_sig
+            if quant.is_act_scale_weight(name):
+                if act_sig is None:
+                    act_sig = self._act_scale_signature()
+                return act_sig
+            return self.signature(name)
+
+        return _sig
+
     def signature(self, name: str):
         if quant.is_act_scale_weight(name):
-            if self._act_scale_frozen_sig is not None:
-                return self._act_scale_frozen_sig
-            sig = self._base_act_sig if (not self.patches and not self.wrappers) else (self.base_version, "act_scale", self.all_patches_signature())
-            self._last_act_scale_sig = sig
-            return sig
+            return self._act_scale_signature()
         if not self.patches and not self.wrappers:
             return self._base_sig
         parts = quant.split_fused_weight_name(name)
@@ -233,21 +379,18 @@ class EffectiveWeights:
         full = PREFIX + base_name
         if full not in self.patches and full not in self.wrappers:
             return self._base_sig
-        if full not in self.wrappers:
-            cached = self._sig_cache.get(base_name)
-            if cached is not None:
-                return cached
+        kstamp = self._entry_stamp(self._online_for_key(full)) if full in self.wrappers else None
+        cached = self._sig_cache.get(base_name)
+        if cached is not None and cached[0] == kstamp:
+            return cached[1]
         patches = self._patches_for(base_name)
         sig = (self.base_version, _identity(patches) if patches else None)
-        if full not in self.wrappers:
-            self._sig_cache[base_name] = sig
+        self._sig_cache[base_name] = (kstamp, sig)
         return sig
 
     _LORA_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
     def _has_module_scale(self, base_name: str) -> bool:
-        if not base_name.endswith(".weight"):
-            return False
         mod = self.weight_modules.get(base_name)
         return mod is not None and isinstance(getattr(mod, "scale_weight", None), torch.Tensor)
 
@@ -277,29 +420,30 @@ class EffectiveWeights:
         cached = self._native_act_cache.get(kind)
         if cached is not None:
             return cached
-        raw_by_fmt = {}
-        entries = {}  # base_name -> (layer_fmt, raw_v, trt_v)
+        entries, cuda_by_dev = {}, {}
         for base_name, mod in self.weight_modules.items():
-            if not base_name.endswith(".weight") or not self.has(base_name):
+            if not self.has(base_name):
                 continue
             found = staging.native_input_scale(mod, self.base(base_name), kind)
-            if found is not None:
-                layer_fmt, raw_v, trt_v = found
-                raw_by_fmt.setdefault(layer_fmt, []).append(raw_v)
-                entries[base_name] = (layer_fmt, raw_v, trt_v)
-        # Reject uncalibrated formats that store 1.0 as a placeholder input_scale on every layer of that format,
-        # and drop individual 1.0 placeholder entries on partially calibrated checkpoints (e.g. .comfy_quant).
-        bad_fmts = {fmt for fmt, vals in raw_by_fmt.items() if vals and all(abs(v - 1.0) <= 1e-6 for v in vals)}
-        per_layer = {k: (raw_v, trt_v) for k, (fmt, raw_v, trt_v) in entries.items() if fmt not in bad_fmts}
+            if found is None:
+                continue
+            raw, ratio = found
+            if isinstance(raw, torch.Tensor):
+                cuda_by_dev.setdefault(raw.device, []).append((base_name, raw, ratio))
+            else:
+                entries[base_name] = (raw, raw * ratio)
+        for items in cuda_by_dev.values():
+            vals = torch.stack([t for _, t, _ in items]).cpu().tolist()
+            for (base_name, _, ratio), raw_v in zip(items, vals):
+                if math.isfinite(raw_v) and raw_v > 0.0:
+                    entries[base_name] = (raw_v, raw_v * ratio)
         scales = {}
-        if per_layer:
+        if entries:
             # Share max(sibling_scales) across projections guaranteed to consume the same input activation
-            # (e.g. self_attn.{q,k,v}, cross_attn.{k,v}, ffn_up/ffn_gate) so hybrid checkpoints keeping one
-            # sibling in BF16 inherit calibrated scales and shared QDQ sites never clip any sibling.
+            # (e.g. self_attn.{q,k,v}, cross_attn.{k,v}, ffn_up/ffn_gate) while rejecting 1.0 placeholders.
             groups = {}
-            for base_name, pair in per_layer.items():
-                sibs = quant.shared_input_siblings(base_name)
-                groups.setdefault(sibs, []).append(pair)
+            for base_name, pair in entries.items():
+                groups.setdefault(quant.shared_input_siblings(base_name), []).append(pair)
             for sibs, pairs in groups.items():
                 calibrated = [trt_v for raw_v, trt_v in pairs if abs(raw_v - 1.0) > 1e-6]
                 if not calibrated:
@@ -311,33 +455,54 @@ class EffectiveWeights:
         self._native_act_cache[kind] = scales
         return scales
 
-    def act_scale(self, name: str, dtype: torch.dtype, kind: str = quant.INT8) -> torch.Tensor:
-        parts = quant.split_fused_weight_name(name)
-        if parts is not None:
-            min_scale = staging.min_scale_for(dtype)
-            val = max(float(self.act_scale(p, torch.float32, kind=kind).item()) for p in parts)
-            return torch.tensor(max(min_scale, val), dtype=dtype)
-        base_name = quant.base_weight_name(name)
+    def act_scale(self, name: str, dtype: torch.dtype, kind: str = quant.FP8) -> torch.Tensor:
         min_scale = staging.min_scale_for(dtype)
-        if not self.all_patches_signature():
-            native_val = self._native_act_scales(kind).get(base_name)
-            if native_val is not None and native_val > 0.0:
-                return torch.tensor(max(min_scale, float(native_val)), dtype=dtype)
+        if quant.is_fmha_scale_weight(name):
+            kind, key = quant.FP8, name
+        else:
+            parts = quant.split_fused_weight_name(name)
+            if parts is not None:
+                val = max(float(self.act_scale(p, torch.float32, kind=kind).item()) for p in parts)
+                return torch.tensor(max(min_scale, val), dtype=dtype)
+            key = quant.base_weight_name(name)
+            if not self._has_any_patch():
+                native_val = self._native_act_scales(kind).get(key)
+                if native_val is not None and native_val > 0.0:
+                    return torch.tensor(max(min_scale, float(native_val)), dtype=dtype)
         scales = self._act_scales.get(kind)
         if scales is None:
             from .. import arch as arch_mod
 
-            arch = arch_mod.detect(self.patcher)
-            scales = self._act_scales[kind] = quant.calibrate_act_scales(arch, self, kind=kind)
-        val = scales.get(base_name)
+            scales = self._act_scales[kind] = quant.calibrate_act_scales(arch_mod.detect(self.patcher), self, kind=kind)
+        val = scales.get(key)
         if val is None or not (val > 0.0):
-            val = quant.fallback_act_scale(base_name, kind=kind)
+            val = quant.fallback_act_scale(key, kind=kind)
         return torch.tensor(max(min_scale, float(val)), dtype=dtype)
 
     def fast_lora(self, name: str):
         # Standard LoRA (up @ down) can stage alongside base in pinned memory for in-place FP32 addmm_; unusual patches return None.
-        if quant.split_fused_weight_name(name) is not None:
+        # Fused Linear weights encode the constituent part index in meta as (part_idx, scale) so WeightStager stays agnostic.
+        if not self.patches and not self.wrappers:
             return None
+        parts = quant.split_fused_weight_name(name)
+        if parts is not None:
+            fused_items, tail = [], None
+            for pi, p in enumerate(parts):
+                if self.converters.get(p) is not None or self._has_module_scale(p):
+                    return None
+                b = self.base(p)
+                if type(b) is not torch.Tensor or b.ndim < 2 or b.shape[0] <= 0:
+                    return None
+                if tail is None:
+                    tail = b.shape[1:]
+                elif b.shape[1:] != tail:
+                    return None
+                if self._patches_for(p):
+                    p_items = self.fast_lora(p)
+                    if p_items is None:
+                        return None
+                    fused_items.extend((u, d, (pi, sc)) for u, d, sc in p_items)
+            return fused_items or None
         base_name = quant.base_weight_name(name)
         if self.converters.get(base_name) is not None or self._has_module_scale(base_name):
             return None
@@ -377,18 +542,39 @@ class EffectiveWeights:
         return items
 
     @staticmethod
-    def apply_fast_lora(gpu_base: torch.Tensor, gpu_items: list, dtype=torch.float16, out: torch.Tensor = None) -> torch.Tensor:
-        weight = gpu_base.to(torch.float32, copy=True, memory_format=torch.contiguous_format)
-        flat = weight.reshape(weight.shape[0], -1)
-        for up, down, scale in gpu_items:
-            if scale != 0.0:
-                flat.addmm_(up.to(torch.float32).flatten(start_dim=1), down.to(torch.float32).flatten(start_dim=1), alpha=scale)
+    def _cat_fused(gparts, dtype: torch.dtype) -> tuple:
+        rows = [p.shape[0] for p in gparts]
+        weight = torch.empty((sum(rows), *gparts[0].shape[1:]), dtype=dtype, device=gparts[0].device)
+        off, slices = 0, []
+        for p, r in zip(gparts, rows):
+            sl = weight[off : off + r]
+            sl.copy_(p)
+            slices.append(sl)
+            off += r
+        return weight, slices
+
+    @staticmethod
+    def apply_fast_lora(gpu_base, gpu_items: list, dtype=torch.float16, out: torch.Tensor = None) -> torch.Tensor:
+        if isinstance(gpu_base, staging.FusedBase):
+            weight, slices = EffectiveWeights._cat_fused(gpu_base.parts, torch.float32)
+            for up, down, (pi, scale) in gpu_items:
+                if scale != 0.0:
+                    sl = slices[pi]
+                    sl.reshape(sl.shape[0], -1).addmm_(
+                        up.to(torch.float32).flatten(start_dim=1), down.to(torch.float32).flatten(start_dim=1), alpha=scale
+                    )
+        else:
+            weight = gpu_base.to(torch.float32, copy=True, memory_format=torch.contiguous_format)
+            flat = weight.reshape(weight.shape[0], -1)
+            for up, down, scale in gpu_items:
+                if scale != 0.0:
+                    flat.addmm_(up.to(torch.float32).flatten(start_dim=1), down.to(torch.float32).flatten(start_dim=1), alpha=scale)
         if out is not None:
             out.copy_(weight)
             return out
         return weight if dtype == torch.float32 else weight.to(dtype)
 
-    def apply_on_gpu(self, name: str, gpu_base: torch.Tensor, dtype=torch.float16, gpu_lora: list = None, *, device=None) -> torch.Tensor:
+    def apply_on_gpu(self, name: str, gpu_base, dtype=torch.float16, gpu_lora: list = None, *, device=None) -> torch.Tensor:
         parts = quant.split_fused_weight_name(name)
         if parts is not None:
             gparts = (
@@ -396,16 +582,22 @@ class EffectiveWeights:
                 if isinstance(gpu_base, staging.FusedBase)
                 else tuple(staging.move_weight(self.base(p), device if device is not None else common.device()) for p in parts)
             )
+            fused = staging.FusedBase(gparts)
+            if gpu_lora is not None:
+                return self.apply_fast_lora(fused, gpu_lora, dtype)
+            items = self.fast_lora(name)
+            if items is not None:
+                dev = gparts[0].device if device is None else device
+                return self.apply_fast_lora(fused, [(u.to(dev), d.to(dev), sc) for u, d, sc in items], dtype)
             if all(
                 type(gb) is torch.Tensor
                 and self.converters.get(p) is None
                 and not self._has_module_scale(p)
                 and not self._patches_for(p)
-                and gb.dtype == dtype
                 for p, gb in zip(parts, gparts)
             ):
-                return torch.cat(gparts, dim=0).contiguous()
-            return torch.cat([self.apply_on_gpu(p, gb, dtype, device=device) for p, gb in zip(parts, gparts)], dim=0).contiguous()
+                return torch.cat(gparts, dim=0) if all(gb.dtype == dtype for gb in gparts) else self._cat_fused(gparts, dtype)[0]
+            return torch.cat([self.apply_on_gpu(p, gb, dtype, device=device) for p, gb in zip(parts, gparts)], dim=0)
         base_name = quant.base_weight_name(name)
         if gpu_lora is not None:
             return self.apply_fast_lora(gpu_base, gpu_lora, dtype)
@@ -419,7 +611,7 @@ class EffectiveWeights:
         if conv is None and not self._has_module_scale(base_name) and not patches and type(gpu_base) is torch.Tensor:
             # Direct cast avoids an FP32 intermediate; copy=True prevents aliasing reusable staging buffers.
             return gpu_base.to(dtype, copy=True, memory_format=torch.contiguous_format)
-        weight = staging.dequantize_weight(gpu_base, conv, module=mod, device=device)
+        weight = staging.dequantize_weight(gpu_base, conv, module=mod, device=device, out_dtype=torch.float32 if patches else dtype)
         if patches:
             full = PREFIX + base_name
             has_mal = any(
@@ -432,10 +624,46 @@ class EffectiveWeights:
                 weight = compat.merge_weight(patches, weight, full)
         return weight if weight.dtype == dtype else weight.to(dtype)
 
+    @staticmethod
+    def _fused_fp4_compatible(orig_bases, gscale_dtype) -> bool:
+        if all(
+            getattr(ob, "gguf_cls", None) is not None and staging._gguf_name(ob, ob.gguf_cls) == "NVFP4"
+            for ob in orig_bases
+        ):
+            return True
+        scales = []
+        for ob in orig_bases:
+            qp = staging.qtensor_parts(ob)
+            if qp is None or staging._layout_name(qp[1]) != "TensorCoreNVFP4Layout":
+                return False
+            s = getattr(qp[2], "scale", None)
+            if not isinstance(s, torch.Tensor) or s.device.type == "meta" or s.numel() != 1:
+                return False
+            scales.append(s.detach().float().reshape(()))
+        if not scales:
+            return False
+        vals = (
+            torch.stack(scales).cpu().tolist()
+            if any(s.is_cuda for s in scales) and len({s.device for s in scales}) == 1
+            else [float(s.item()) for s in scales]
+        )
+        gs_dt = gscale_dtype or torch.bfloat16
+        min_s = staging.min_scale_for(gs_dt)
+        ref = None
+        for v in vals:
+            if not math.isfinite(v) or v <= 0.0:
+                return False
+            q = float(torch.tensor(max(v, min_s), dtype=gs_dt).item())
+            if ref is None:
+                ref = q
+            elif q != ref:
+                return False
+        return ref is not None
+
     def quantize_on_gpu(
         self,
         name: str,
-        gpu_base: torch.Tensor,
+        gpu_base,
         quant_kind: str,
         scale_dtype: torch.dtype,
         gpu_lora: list = None,
@@ -448,31 +676,37 @@ class EffectiveWeights:
             dev = device if device is not None else common.device()
             gparts = gpu_base.parts if isinstance(gpu_base, staging.FusedBase) else tuple(staging.move_weight(self.base(p), dev) for p in parts)
             if (
-                quant_kind in (quant.FP8, quant.INT8, quant.MXFP8)
+                gpu_lora is None
+                and quant_kind in (quant.FP8, quant.INT8, quant.MXFP8, quant.FP4)
                 and not quant.is_transposed_weight(name)
                 and not any(self._patches_for(p) for p in parts)
             ):
-                passed = [
-                    staging.passthrough_quant(gb, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, module=self.weight_modules.get(p))
-                    for p, gb in zip(parts, gparts)
-                ]
-                if all(r is not None for r in passed):
+                orig_bases = tuple(self.base(p) for p in parts)
+                passed = [] if (quant_kind != quant.FP4 or self._fused_fp4_compatible(orig_bases, gscale_dtype)) else None
+                if passed is not None:
+                    for p, gb, ob in zip(parts, gparts, orig_bases):
+                        r = staging.passthrough_quant(
+                            gb, quant_kind, scale_dtype, gscale_dtype=gscale_dtype,
+                            module=self.weight_modules.get(p), orig_base=ob,
+                        )
+                        if r is None:
+                            passed = None
+                            break
+                        passed.append(r)
+                if passed is not None:
                     self.passthrough_count += 1
-                    q_dt = passed[0][0].dtype
-                    q_cat = (
-                        torch.cat([r[0].contiguous().view(torch.uint8) for r in passed], dim=0).view(q_dt)
-                        if q_dt.itemsize == 1 and q_dt != torch.uint8
-                        else torch.cat([r[0] for r in passed], dim=0)
-                    )
-                    return q_cat.contiguous(), torch.cat([r[1] for r in passed], dim=0).contiguous()
-            w_fp32 = self.apply_on_gpu(name, staging.FusedBase(gparts), torch.float32, device=device)
+                    cat_q = staging.cat_raw([r[0] for r in passed], dim=0)
+                    cat_s = staging.cat_raw([r[1] for r in passed], dim=0)
+                    return (cat_q, cat_s, passed[0][2]) if quant_kind == quant.FP4 else (cat_q, cat_s)
+            w_fp32 = self.apply_on_gpu(name, staging.FusedBase(gparts), torch.float32, gpu_lora=gpu_lora, device=device)
             return quant.quantize_for_refit(
                 w_fp32, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, transposed=quant.is_transposed_weight(name), in_place=True,
             )
         base_name = quant.base_weight_name(name)
         if gpu_lora is None and not self._patches_for(base_name) and not quant.is_transposed_weight(name):
             native = staging.passthrough_quant(
-                gpu_base, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, module=self.weight_modules.get(base_name),
+                gpu_base, quant_kind, scale_dtype, gscale_dtype=gscale_dtype,
+                module=self.weight_modules.get(base_name), orig_base=self.base(base_name),
             )
             if native is not None:
                 self.passthrough_count += 1
@@ -483,9 +717,9 @@ class EffectiveWeights:
             w_fp32, quant_kind, scale_dtype, gscale_dtype=gscale_dtype, transposed=quant.is_transposed_weight(name), in_place=can_inplace,
         )
 
-    def tensor(self, name: str, device="cpu", dtype=torch.float16) -> torch.Tensor:
+    def tensor(self, name: str, device="cpu", dtype=torch.float16, *, kind: str = quant.FP8) -> torch.Tensor:
         if quant.is_act_scale_weight(name):
-            t = self.act_scale(name, dtype)
+            t = self.act_scale(name, dtype, kind=kind)
             return t if device is None else t.to(device)
         parts = quant.split_fused_weight_name(name)
         if parts is not None:
@@ -493,7 +727,7 @@ class EffectiveWeights:
             if device is None and len({t.device for t in tensors}) > 1:
                 dev = common.device()
                 tensors = [t if t.device == dev else t.to(dev) for t in tensors]
-            return torch.cat(tensors, dim=0).contiguous()
+            return torch.cat(tensors, dim=0)
         base = self.base(name)
         if not self.needs_gpu(name, dtype):
             if dtype is not None and base.dtype != dtype:
