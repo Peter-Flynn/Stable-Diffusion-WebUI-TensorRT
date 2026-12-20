@@ -16,9 +16,16 @@ SUPPORTED_SAMPLERS = (
 )
 SSSI_DEFAULT_STRENGTH = 0.85
 SSSI_G_MAX = 1.15
+SSSI_DIT_EULER_STRENGTH = 1.10
+SSSI_DIT_EULER_G_MAX = 1.22
 SSSI_RINGS = 16
 # Low-frequency rings k < 3 stay untouched so composition and contrast never shift.
 SSSI_MIN_RING = 3
+SHSLG_WEIGHT = 0.45
+SHSLG_BLUR_ALPHA = 0.75
+SHSLG_CUTOFF = 0.20
+HYBRID_REGIME_SPLIT = 0.62
+RHO_MIN, RHO_MAX = 0.50, 0.75
 MIN_BCV_STEPS = 8
 # Above this bin count (e.g. PixelDiT pixel-space grids), scatter_add_ avoids allocating a dense projection matrix.
 _PROJ_MAX_BINS = 65536
@@ -59,6 +66,26 @@ def lam_coord(sigma: float, *, is_flow: bool) -> float:
         s = max(1e-5, min(1.0 - 1e-5, float(sigma)))
         return math.log((1.0 - s) / s)
     return -math.log(max(float(sigma), 1e-5))
+
+
+def _sigma_mid(sc: float, s_end: float, *, is_flow: bool) -> float:
+    if is_flow:
+        lm = 0.5 * (lam_coord(sc, is_flow=True) + lam_coord(s_end, is_flow=True))
+        return 1.0 / (1.0 + math.exp(max(-40.0, min(40.0, lm))))
+    return math.sqrt(max(sc * s_end, 0.0))
+
+
+def _local_randn(x: torch.Tensor, step: int, base_seed: int) -> torch.Tensor:
+    # Step-indexed local generator preserves the host sampler's outer RNG stream across q in [1.0, 1.2].
+    seed = ((int(base_seed) & 0xFFFFFFFF) * 2654435761 + (int(step) + 1) * 1013904223) & 0x7FFFFFFF
+    try:
+        gen = torch.Generator(device=x.device)
+        gen.manual_seed(seed)
+        return torch.randn(x.shape, dtype=x.dtype, device=x.device, generator=gen)
+    except (RuntimeError, TypeError):
+        gen = torch.Generator()
+        gen.manual_seed(seed)
+        return torch.randn(x.shape, dtype=x.dtype, generator=gen).to(x.device)
 
 
 def bcv_causal(lams: list, vals: list, lam_t: float) -> torch.Tensor:
@@ -127,18 +154,21 @@ def sssi_stein_midhf(
     n_rings: int = SSSI_RINGS,
     g_max: float = SSSI_G_MAX,
     strength: float = SSSI_DEFAULT_STRENGTH,
+    min_step: float = None,
+    ref_chord: torch.Tensor = None,
 ) -> torch.Tensor:
-    # Restores mid/HF (k >= 3) MMSE shell variance strictly on the conditional chord y_chord_c = r*x + (1-r)*x0_c,
-    # keeping delta_cfg and low frequencies untouched so CFG amplification and color/contrast shifts cannot occur.
+    # Restores mid/HF (k >= 3) MMSE shell variance strictly on the conditional reference chord (or 2M conditional
+    # trajectory step when ref_chord is provided), keeping delta_cfg and low frequencies untouched.
     alpha_cur = (1.0 - sigma_cur) if is_flow else 1.0
     alpha_down = (1.0 - sigma_down) if is_flow else 1.0
-    min_step = 0.03 if is_flow else 0.05
+    step_floor = (0.03 if is_flow else 0.05) if min_step is None else float(min_step)
     if (
         strength <= 0.0
         or sigma_down <= 1e-5
         or sigma_cur <= 1e-6
+        or sigma_down >= sigma_cur
         or alpha_cur <= 0.05
-        or 1.0 - (sigma_down / sigma_cur) < min_step
+        or (step_floor > 0.0 and 1.0 - (sigma_down / sigma_cur) < step_floor)
     ):
         return y_chord
     orig_dtype = y_chord.dtype
@@ -150,11 +180,20 @@ def sssi_stein_midhf(
     b, c, h, w = y4.shape
     if h < 8 or w < 8:
         return y_chord
-    r_ratio = sigma_down / sigma_cur
+    ref4 = None
+    if ref_chord is not None:
+        r4, _ = _squeeze_5d(ref_chord.float())
+        if r4.shape == y4.shape:
+            ref4 = r4
     idx, idx_flat, pw_2d, proj_t, dof = _sssi_rings(h, w, n_rings, y4.device)
-    fall = torch.fft.rfft2(torch.cat((x4, dc4, y4), dim=0), norm="ortho")
-    fx, fdc, fy = fall[:b], fall[b : 2 * b], fall[2 * b :]
-    fref = r_ratio * fx + (1.0 - r_ratio) * fdc
+    if ref4 is not None:
+        fall = torch.fft.rfft2(torch.cat((x4, dc4, y4, ref4), dim=0), norm="ortho")
+        fx, fdc, fy, fref = fall[:b], fall[b : 2 * b], fall[2 * b : 3 * b], fall[3 * b :]
+    else:
+        fall = torch.fft.rfft2(torch.cat((x4, dc4, y4), dim=0), norm="ortho")
+        fx, fdc, fy = fall[:b], fall[b : 2 * b], fall[2 * b :]
+        r_ratio = sigma_down / sigma_cur
+        fref = r_ratio * fx + (1.0 - r_ratio) * fdc
     cross = (fx.real * fdc.real + fx.imag * fdc.imag).sum(dim=1).reshape(b, -1)
     y_pow = (fy.real.square() + fy.imag.square()).sum(dim=1).reshape(b, -1)
     ref_pow = (fref.real.square() + fref.imag.square()).sum(dim=1).reshape(b, -1)
@@ -183,9 +222,59 @@ def sssi_strength_for(quality: float) -> float:
     return SSSI_DEFAULT_STRENGTH * min(1.0, (q - 1.0) / 0.20)
 
 
-def wants_bcv_rts(is_dit: bool, quality: float) -> bool:
+def wants_bcv_rts(is_dit: bool, quality: float, kind: str = "") -> bool:
     q = float(quality)
+    if not is_dit and kind == "dpmpp_2m":
+        return False
     return q > 1.0 + 1e-6 or (is_dit and q >= 1.0 - 1e-6)
+
+
+def _hi_strategy(is_dit: bool, kind: str) -> str:
+    if is_dit:
+        return "hybrid_b2" if kind in ("euler_ancestral", "euler_ancestral_RF") else "mid_b1"
+    return "" if kind == "dpmpp_2m" else "shslg"
+
+
+def _pick_even(cands: list, count: int) -> set:
+    m = len(cands)
+    if count <= 0 or m == 0:
+        return set()
+    if count >= m:
+        return set(cands)
+    if count == 1:
+        return {cands[m // 2]}
+    return {cands[round(k * (m - 1) / float(count - 1))] for k in range(count)}
+
+
+def select_extra_steps(
+    strategy: str,
+    cands: list,
+    n_steps: int,
+    saved_uncond: int,
+    t_hi: float,
+    rho: float = RHO_MIN,
+    *,
+    used: int = 0,
+) -> set:
+    if not strategy or not cands or t_hi <= 0.0:
+        return set()
+    n = int(n_steps)
+    s = max(0, int(saved_uncond))
+    r = max(RHO_MIN, min(RHO_MAX, float(rho)))
+    if strategy == "mid_b1":
+        target = round(round(0.55 * s) * t_hi)
+        cap = max(0, math.floor(((1.0 - r) * s - 0.05 * n) / r))
+        total = min(target, cap)
+    elif strategy == "hybrid_b2":
+        target = round(int(0.45 * s) * t_hi)
+        # 2.5% floor preserves K=4/9 on L4 (rho~0.50 -> 1.03-1.05x) while trimming K on higher-rho GPUs.
+        cap = max(0, math.floor((1.0 - r) * s - 0.025 * n))
+        total = min(target, cap)
+    elif strategy == "shslg":
+        total = round(0.48 * n * t_hi)
+    else:
+        return set()
+    return _pick_even(cands, max(0, total - int(used)))
 
 
 def plan_bcv_schedule(
@@ -195,8 +284,9 @@ def plan_bcv_schedule(
     quality: float,
     *,
     is_dit: bool,
-    allow_corrector: bool = False,
+    kind: str = "euler",
     allow_tail_drop: bool = True,
+    rho: float = RHO_MIN,
 ) -> dict:
     n = int(n_steps)
     q = float(quality)
@@ -238,24 +328,42 @@ def plan_bcv_schedule(
         anchors.add(mid_end - 1)
     anchors.update(tail_anchors)
 
-    corr_steps = set()
-    if allow_corrector and t_hi > 0.0:
-        saved_uncond = n - len(anchors)
-        max_corr = max(0, (saved_uncond + 1) // 2)
-        cands = sorted(i for i in anchors if (head_end - 1) <= i < (mid_end - 1))
-        n_corr = min(len(cands), round(t_hi * min(len(cands), max_corr)))
-        if n_corr > 0:
-            if n_corr >= len(cands):
-                corr_steps = set(cands)
-            else:
-                step = len(cands) / float(n_corr)
-                corr_steps = {cands[min(len(cands) - 1, int(k * step))] for k in range(n_corr)}
+    strategy = _hi_strategy(is_dit, kind) if t_hi > 0.0 else ""
+    saved_uncond = max(0, n - len(anchors))
+    if strategy in ("mid_b1", "hybrid_b2"):
+        extra_cands = sorted(
+            i for i in anchors
+            if i >= head_end and i < n - 1 and (tail_from is None or i < tail_from) and 0.30 - 1e-9 <= (i / float(n)) <= 0.86 + 1e-9
+        )
+    elif strategy == "shslg":
+        extra_cands = [
+            i for i in range(n - 1)
+            if (tail_from is None or i < tail_from) and 0.15 - 1e-9 <= (i / float(n)) <= 0.88 + 1e-9
+        ]
+    else:
+        extra_cands = []
+
+    extra_steps = select_extra_steps(strategy, extra_cands, n, saved_uncond, t_hi, rho)
+    if dit_identity or t_hi <= 0.0:
+        sssi_str, sssi_g_max = (0.0 if dit_identity else sssi_strength_for(q)), SSSI_G_MAX
+    elif is_dit and kind == "euler":
+        sssi_str, sssi_g_max = SSSI_DIT_EULER_STRENGTH * t_hi, SSSI_DIT_EULER_G_MAX
+    elif strategy:
+        sssi_str, sssi_g_max = SSSI_DEFAULT_STRENGTH * t_hi, SSSI_G_MAX
+    else:
+        sssi_str, sssi_g_max = 0.0, SSSI_G_MAX
 
     return {
         "u_anchors": anchors,
+        "head_end": head_end,
         "tail_from": tail_from,
-        "corr_steps": corr_steps,
-        "sssi_strength": 0.0 if dit_identity else sssi_strength_for(q),
+        "strategy": strategy,
+        "t_hi": t_hi,
+        "extra_cands": extra_cands,
+        "extra_steps": extra_steps,
+        "sssi_strength": sssi_str,
+        "sssi_g_max": sssi_g_max,
+        "shslg_weight": SHSLG_WEIGHT * t_hi if strategy == "shslg" else 0.0,
     }
 
 
@@ -292,17 +400,6 @@ def _dpm2m_step(xv: torch.Tensor, dv: torch.Tensor, od, sc: float, sn: float, sp
         return (sn / sc) * xv - math.expm1(-h) * dv
     den_d = (1.0 + 1.0 / (2.0 * r)) * dv - (1.0 / (2.0 * r)) * od
     return (sn / sc) * xv - math.expm1(-h) * den_d
-
-
-def _etd2rk_step(xv: torch.Tensor, d1: torch.Tensor, d2: torch.Tensor, sc: float, sn: float) -> torch.Tensor:
-    if sn <= 0.0 or sc <= 0.0:
-        return d1
-    h = -math.log(sn) - (-math.log(sc))
-    phi1 = -math.expm1(-h)
-    if abs(h) < 1e-6:
-        return (sn / sc) * xv + phi1 * d1
-    phi2 = 1.0 - phi1 / h
-    return (sn / sc) * xv + (phi1 - phi2) * d1 + phi2 * d2
 
 
 def _default_noise_sampler(x: torch.Tensor, original=None, seed=None):
@@ -405,12 +502,67 @@ def _has_active_refiner(model) -> bool:
     return getattr(model, "refiner_checkpoint_info", None) is not None
 
 
+class _RhoTimer:
+    # Samples up to 3 warm B=2 and 3 B=1 calls with async CUDA events; min() discards the 2nd-call graph-capture spike.
+    __slots__ = ("_pending", "_q_b2", "_q_b1", "t_b2", "t_b1")
+
+    def __init__(self):
+        self._pending = []
+        self._q_b2 = self._q_b1 = 0
+        self.t_b2 = self.t_b1 = None
+
+    def _record(self, is_b2: bool, dt: float):
+        if dt <= 0.0:
+            return
+        if is_b2:
+            self.t_b2 = dt if self.t_b2 is None else min(self.t_b2, dt)
+        else:
+            self.t_b1 = dt if self.t_b1 is None else min(self.t_b1, dt)
+
+    def call(self, is_b2: bool, skip: bool, fn):
+        if skip or (self._q_b2 >= 3 if is_b2 else self._q_b1 >= 3):
+            return fn()
+        if is_b2:
+            self._q_b2 += 1
+        else:
+            self._q_b1 += 1
+        s = torch.cuda.Event(enable_timing=True)
+        e = torch.cuda.Event(enable_timing=True)
+        s.record()
+        out = fn()
+        e.record()
+        self._pending.append((is_b2, s, e))
+        return out
+
+    def rho(self, *, sync_first: bool = False):
+        if self._pending:
+            rest = []
+            for is_b2, s, e in self._pending:
+                if e.query():
+                    self._record(is_b2, float(s.elapsed_time(e)))
+                else:
+                    rest.append((is_b2, s, e))
+            self._pending = rest
+            if sync_first and (self.t_b2 is None or self.t_b1 is None) and self._pending:
+                still = []
+                for is_b2, s, e in self._pending:
+                    if (is_b2 and self.t_b2 is None) or (not is_b2 and self.t_b1 is None):
+                        e.synchronize()
+                        self._record(is_b2, float(s.elapsed_time(e)))
+                    else:
+                        still.append((is_b2, s, e))
+                self._pending = still
+        if self.t_b2 is None or self.t_b1 is None or self.t_b2 <= 0.0:
+            return None
+        return max(RHO_MIN, min(RHO_MAX, self.t_b1 / self.t_b2))
+
+
 class BcvController:
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.mode = "off"  # "off" | "passive_sssi" | "anchor" | "cond_only" | "corrector"
+        self.mode = "off"  # "off" | "passive_sssi" | "anchor" | "cond_only" | "corrector" | "corrector_b2"
         self._in_call = False
         self.dd = None
         self.last_dc = None
@@ -423,7 +575,7 @@ class BcvController:
         self.sssi_calls = 0
 
     def abort_if_active(self, model):
-        if self.mode in ("anchor", "cond_only", "corrector") and not self._in_call and (self.expected_model is None or model is self.expected_model):
+        if self.mode in ("anchor", "cond_only", "corrector", "corrector_b2") and not self._in_call and (self.expected_model is None or model is self.expected_model):
             self.aborted = True
             self.last_dc = self.last_du = None
 
@@ -467,7 +619,10 @@ class BcvController:
             oc, ou = res[0], res[1]
             self.last_dc = oc.float().detach()
             self.last_du = ou.float().detach() if isinstance(ou, torch.Tensor) else None
-            self.b2_calls += 1
+            if mode == "corrector_b2":
+                self.corr_calls += 1
+            else:
+                self.b2_calls += 1
             return res
         finally:
             self._in_call = False
@@ -487,7 +642,6 @@ class BcvController:
         warmup: float,
         tail: float,
         quality: float,
-        allow_corrector: bool,
         get_prompt_sig,
         is_pass_live,
         extra_args=None,
@@ -513,8 +667,9 @@ class BcvController:
             return original(*orig_args, **orig_kwargs)
 
         eff_kind = "euler_ancestral_RF" if (kind == "euler_ancestral" and is_flow) else kind
-        use_bcv = wants_bcv_rts(is_dit, quality)
-        sssi_str = sssi_strength_for(quality) if eff_kind != "dpmpp_2m" else 0.0
+        is_hi = float(quality) > 1.0 + 1e-6
+        use_bcv = wants_bcv_rts(is_dit, quality, eff_kind)
+        sssi_str = sssi_strength_for(quality) if (not is_hi and eff_kind != "dpmpp_2m") else 0.0
         c_scale = _read_effective_cfg(model, extra_args)
         extra_args = {} if extra_args is None else extra_args
 
@@ -545,7 +700,8 @@ class BcvController:
                 except Exception:
                     pass
 
-        if not use_bcv and sssi_str <= 0.0:
+        # At q > 1.0, never fall into passive_sssi when BCV stands down (e.g. CFG=1.0 DiTs or UNet DPM++ 2M).
+        if not use_bcv and (is_hi or sssi_str <= 0.0):
             return original(*orig_args, **orig_kwargs)
 
         # Single D2H read avoids 2 GPU syncs per step inside the sampler loop.
@@ -553,8 +709,18 @@ class BcvController:
         s_in = x.new_ones([x.shape[0]])
         eff_s_noise = s_noise * rf_noise_scale if eff_kind == "euler_ancestral_RF" else s_noise
         is_anc = eff_kind in ("euler_ancestral", "euler_ancestral_RF")
+        raw_seed = extra_args.get("seed")
+        if raw_seed is None:
+            raw_seed = getattr(getattr(model, "p", None), "seed", None)
+        base_seed = int(raw_seed) if isinstance(raw_seed, (int, float)) else 0
         ns = _default_noise_sampler(x, original, seed=extra_args.get("seed")) if (noise_sampler is None and is_anc) else noise_sampler
         trange_fn = _resolve_trange(original)
+        set_shslg = getattr(pass_obj, "set_bcv_shslg", None)
+        if not callable(set_shslg):
+            set_shslg = None
+
+        sssi_g_max = SSSI_G_MAX
+        sssi_min_step = 0.0 if is_hi else None
 
         def _emit_cb(i: int, den: torch.Tensor):
             if callback is not None:
@@ -568,29 +734,34 @@ class BcvController:
             s_down, s_up = _ancestral_step(sc, sn, eta)
             return ns(sigmas[i], sigmas[i + 1]) if (s_down > 0.0 and s_up > 0.0) else None
 
-        def _integrate(xv, den, dc, dc2, den2, sc, sn, z, od, sp, *, sssi_active: bool, sssi_w: float, count_sssi: bool = False):
+        def _apply_sssi(yc, xv, x0_c, sc_s: float, sd_s: float, *, sssi_flow: bool, sssi_w: float, ref_chord=None, count_sssi: bool = False):
+            if x0_c is None or sd_s <= 0.0 or sssi_w <= 0.0:
+                return yc
+            yc_out = sssi_stein_midhf(
+                yc, xv, x0_c, sc_s, sd_s,
+                is_flow=sssi_flow, g_max=sssi_g_max, strength=sssi_w, min_step=sssi_min_step, ref_chord=ref_chord,
+            )
+            if count_sssi and yc_out is not yc:
+                self.sssi_calls += 1
+            return yc_out
+
+        def _integrate(xv, den, dc, sc: float, sn: float, z, od, odc, sp, *, sssi_active: bool, sssi_w: float, eta_override=None, count_sssi: bool = False):
             if sn <= 0.0 or sc <= 0.0:
                 return den
             if eff_kind == "dpmpp_2m":
-                return _etd2rk_step(xv, den, den2, sc, sn) if (dc2 is not None and den2 is not None) else _dpm2m_step(xv, den, od, sc, sn, sp)
-            s_down, s_up, scale_rf, sssi_flow = _euler_step_params(eff_kind, sc, sn, eta, is_flow)
+                yc = _dpm2m_step(xv, den, od, sc, sn, sp)
+                if sssi_active and dc is not None:
+                    ref_c = _dpm2m_step(xv, dc, odc, sc, sn, sp)
+                    yc = _apply_sssi(yc, xv, dc, sc, sn, sssi_flow=is_flow, sssi_w=sssi_w, ref_chord=ref_c, count_sssi=count_sssi)
+                return yc
+            cur_eta = eta if eta_override is None else eta_override
+            s_down, s_up, scale_rf, sssi_flow = _euler_step_params(eff_kind, sc, sn, cur_eta, is_flow)
             if eff_kind == "euler_ancestral" and s_down <= 0.0:
                 return den
-            if dc2 is not None and den2 is not None and s_down > 0.0:
-                d1 = (xv - den) / sc
-                x_pred = xv + d1 * (s_down - sc)
-                d2 = (x_pred - den2) / s_down
-                yc = xv + 0.5 * (d1 + d2) * (s_down - sc)
-                dc_eff = 0.5 * (dc + dc2) if dc is not None else dc2
-            else:
-                r = s_down / sc
-                yc = r * xv + (1.0 - r) * den
-                dc_eff = dc
-            if sssi_active and dc_eff is not None and s_down > 0.0:
-                yc_out = sssi_stein_midhf(yc, xv, dc_eff, sc, s_down, is_flow=sssi_flow, strength=sssi_w)
-                if count_sssi and yc_out is not yc:
-                    self.sssi_calls += 1
-                yc = yc_out
+            r = s_down / sc
+            yc = r * xv + (1.0 - r) * den
+            if sssi_active and dc is not None and s_down > 0.0:
+                yc = _apply_sssi(yc, xv, dc, sc, s_down, sssi_flow=sssi_flow, sssi_w=sssi_w, count_sssi=count_sssi)
             if scale_rf != 1.0:
                 yc = scale_rf * yc
             if s_up > 0.0 and z is not None:
@@ -615,27 +786,40 @@ class BcvController:
                         dc = den.float()
                     z_i = _draw_noise(i, sc, sn)
                     x = _integrate(
-                        x, den, dc, None, None, sc, sn, z_i, None, None,
+                        x, den, dc, sc, sn, z_i, None, None, None,
                         sssi_active=live and is_pass_live(), sssi_w=sssi_str, count_sssi=True,
                     )
                 return x
 
             allow_tail_drop = sig_vals[-1] <= 1e-4
             plan = plan_bcv_schedule(
-                n, warmup, tail, quality, is_dit=is_dit, allow_corrector=allow_corrector, allow_tail_drop=allow_tail_drop,
+                n, warmup, tail, quality, is_dit=is_dit, kind=eff_kind, allow_tail_drop=allow_tail_drop,
             )
             u_set = plan["u_anchors"]
+            head_end = plan["head_end"]
             tail_from = plan["tail_from"]
-            corr_set = plan["corr_steps"]
+            strategy = plan["strategy"]
+            t_hi = plan["t_hi"]
+            extra_cands = plan["extra_cands"]
+            extra_steps = plan["extra_steps"]
+            shslg_w = plan["shslg_weight"]
+            saved_uncond = max(0, n - len(u_set))
             last_anchor = max((k for k in u_set if tail_from is None or k < tail_from), default=-1)
-            use_sssi = eff_kind != "dpmpp_2m" and plan["sssi_strength"] > 0.0
             sssi_str = plan["sssi_strength"]
+            sssi_g_max = plan["sssi_g_max"]
+            use_sssi = sssi_str > 0.0
             has_refiner = _has_active_refiner(model)
+
+            rho_timer = _RhoTimer() if (x.is_cuda and strategy in ("mid_b1", "hybrid_b2") and extra_cands) else None
+            first_cand = extra_cands[0] if extra_cands else n
+            rho_synced = False
+            last_rho = RHO_MIN
+            extra_used = 0
 
             dd_l, dd_v = [], []
             b_state, bridge, bridge_prompt = None, [], None
             last_prompt, prompt_changes = None, 0
-            old_den = s_prev = None
+            old_den = old_dc = s_prev = None
 
             def _clear_bridge(*, drop_history: bool = False):
                 nonlocal b_state
@@ -644,6 +828,15 @@ class BcvController:
                 if drop_history:
                     dd_l.clear()
                     dd_v.clear()
+
+            def _push_dd(lam_v: float, dd_t: torch.Tensor):
+                if dd_l and lam_v <= dd_l[-1] + 1e-6:
+                    return
+                dd_l.append(lam_v)
+                dd_v.append(dd_t)
+                if len(dd_l) > 2:
+                    dd_l.pop(0)
+                    dd_v.pop(0)
 
             def _note_prompt():
                 nonlocal last_prompt, prompt_changes
@@ -658,39 +851,38 @@ class BcvController:
                     last_prompt = cur
                 return cur
 
-            def _corrector_call(xv, den, sc, sn, od, sp):
-                if sc <= 0.0 or sn <= 0.0:
-                    return None, None
-                if eff_kind == "dpmpp_2m":
-                    s2 = sn
-                    x_pred = _dpm2m_step(xv, den, od, sc, sn, sp)
-                else:
-                    s2, _, _, _ = _euler_step_params(eff_kind, sc, sn, eta, is_flow)
-                    if s2 <= 0.0:
-                        return None, None
-                    x_pred = xv + ((xv - den) / sc) * (s2 - sc)
-                self.mode = "corrector"
-                self.dd = None if not dd_l else bcv_causal(dd_l, dd_v, lam_coord(s2, is_flow=is_flow))
-                self.last_dc = None
+            def _call_model(is_b2: bool, skip_timing: bool, x_in, s_tensor):
+                if rho_timer is None:
+                    return model(x_in, s_tensor, **extra_args)
+                return rho_timer.call(is_b2, skip_timing, lambda: model(x_in, s_tensor, **extra_args))
+
+            def _midpoint_call(x_mid, s_mid: float, *, b2: bool):
+                self.mode = "corrector_b2" if b2 else "corrector"
+                self.dd = None if (b2 or not dd_l) else bcv_causal(dd_l, dd_v, lam_coord(s_mid, is_flow=is_flow))
+                self.last_dc = self.last_du = None
                 saved_step = getattr(model, "step", None)
                 if saved_step is not None:
                     model.step = max(0, saved_step - 1)
                 try:
-                    den2 = model(x_pred, sigmas.new_tensor(s2) * s_in, **extra_args)
+                    den_m = model(x_mid, sigmas.new_tensor(s_mid) * s_in, **extra_args)
                 finally:
                     if saved_step is not None:
                         model.step = saved_step
-                dc2, self.last_dc = self.last_dc, None
-                return dc2, den2
+                dc_m, du_m = self.last_dc, self.last_du
+                self.last_dc = self.last_du = None
+                return dc_m, du_m, den_m
 
             for i in trange_fn(n, disable=disable):
                 sc, sn = sig_vals[i], sig_vals[i + 1]
-                dc = dc2 = den2 = None
+                dc = None
+                step_done = False
                 if not (is_pass_live() and not self.aborted):
                     self.aborted = True
                     _clear_bridge(drop_history=True)
                     self.mode = "off"
                     pass_obj.bcv_owns = False
+                    if set_shslg is not None:
+                        set_shslg(0.0)
                     den = model(x, sigmas[i] * s_in, **extra_args)
                     _emit_cb(i, den)
                     z_i = _draw_noise(i, sc, sn)
@@ -699,10 +891,12 @@ class BcvController:
                     li = lam_coord(sc, is_flow=is_flow)
                     is_tail = tail_from is not None and i >= tail_from
                     is_u = ((i in u_set) and not is_tail) or (not dd_l and not is_tail)
+                    if set_shslg is not None:
+                        set_shslg(shslg_w if (strategy == "shslg" and i in extra_steps) else 0.0)
                     if is_u:
                         self.mode = "anchor"
                         self.dd = self.last_dc = self.last_du = None
-                        den = model(x, sigmas[i] * s_in, **extra_args)
+                        den = _call_model(True, i == 0 and head_end > 2, x, sigmas[i] * s_in)
                         _emit_cb(i, den)
                         dc, du = self.last_dc, self.last_du
                         self.last_dc = self.last_du = None
@@ -714,37 +908,120 @@ class BcvController:
                             cur_prompt = _note_prompt()
                             if not self.aborted and bridge and dd_l and cur_prompt == bridge_prompt:
                                 if eff_kind == "dpmpp_2m":
-                                    xr, od_r, sp_r = b_state
+                                    xr, od_r, odc_r, sp_r = b_state
                                 else:
-                                    xr, od_r, sp_r = b_state, None, None
+                                    xr, od_r, odc_r, sp_r = b_state, None, None, None
                                 for (bs, bsn, bdc, bz, bc_scale) in bridge:
                                     dd_r = bcv_rts(dd_l, dd_v, li, dd, lam_coord(bs, is_flow=is_flow))
                                     den_r = (bdc + (bc_scale - 1.0) * dd_r).to(x.dtype)
-                                    xr = _integrate(xr, den_r, bdc, None, None, bs, bsn, bz, od_r, sp_r, sssi_active=use_sssi, sssi_w=sssi_str)
-                                    od_r, sp_r = den_r, bs
+                                    xr = _integrate(xr, den_r, bdc, bs, bsn, bz, od_r, odc_r, sp_r, sssi_active=use_sssi, sssi_w=sssi_str)
+                                    od_r, odc_r, sp_r = den_r, bdc, bs
                                 x = xr
                                 if eff_kind == "dpmpp_2m":
-                                    old_den, s_prev = od_r, sp_r
+                                    old_den, old_dc, s_prev = od_r, odc_r, sp_r
                             _clear_bridge()
                             bridge_prompt = cur_prompt
                             if not self.aborted:
-                                dd_l.append(li)
-                                dd_v.append(dd)
-                                if len(dd_l) > 2:
-                                    dd_l.pop(0)
-                                    dd_v.pop(0)
-                            if i in corr_set and sn > 0.0 and not has_refiner and is_pass_live() and not self.aborted:
-                                dc2, den2 = _corrector_call(x, den, sc, sn, old_den, s_prev)
+                                _push_dd(li, dd)
+
+                            if rho_timer is not None and i >= first_cand:
+                                cur_rho = rho_timer.rho(sync_first=(not rho_synced))
+                                if cur_rho is not None:
+                                    rho_synced = True
+                                    if abs(cur_rho - last_rho) > 1e-4:
+                                        last_rho = cur_rho
+                                        rem_cands = [c for c in extra_cands if c >= i]
+                                        extra_steps = select_extra_steps(
+                                            strategy, rem_cands, n, saved_uncond, t_hi, cur_rho, used=extra_used,
+                                        )
+
+                            if (
+                                strategy in ("mid_b1", "hybrid_b2")
+                                and i in extra_steps
+                                and sn > 1e-5
+                                and not has_refiner
+                                and is_pass_live()
+                                and not self.aborted
+                            ):
+                                if strategy == "mid_b1":
+                                    s_mid = _sigma_mid(sc, sn, is_flow=is_flow)
+                                    if sn < s_mid < sc:
+                                        x_mid = _integrate(
+                                            x, den, dc, sc, s_mid, None, old_den, old_dc, s_prev,
+                                            sssi_active=use_sssi, sssi_w=sssi_str, count_sssi=True,
+                                        )
+                                        dc_mid, _, den_mid = _midpoint_call(x_mid, s_mid, b2=False)
+                                        if not self.aborted and den_mid is not None:
+                                            extra_used += 1
+                                            r = sn / sc
+                                            yc = r * x + (1.0 - r) * den_mid
+                                            if use_sssi and is_pass_live():
+                                                yc = _apply_sssi(
+                                                    yc, x, dc_mid if dc_mid is not None else dc, sc, sn,
+                                                    sssi_flow=is_flow, sssi_w=sssi_str, count_sssi=True,
+                                                )
+                                            x, step_done = yc, True
+                                else:
+                                    p_prog = i / float(n)
+                                    if p_prog < HYBRID_REGIME_SPLIT and eta > 0.0:
+                                        s_mid = _sigma_mid(sc, sn, is_flow=is_flow)
+                                        if sn < s_mid < sc:
+                                            eta_sub = eta * math.sqrt(0.5 * (1.0 + sn / sc))
+                                            z1 = _local_randn(x, i, base_seed)
+                                            x_mid = _integrate(
+                                                x, den, dc, sc, s_mid, z1, None, None, None,
+                                                sssi_active=use_sssi, sssi_w=sssi_str, eta_override=eta_sub, count_sssi=True,
+                                            )
+                                            dc_mid, du_mid, den_mid = _midpoint_call(x_mid, s_mid, b2=True)
+                                            if not self.aborted and den_mid is not None:
+                                                extra_used += 1
+                                                if dc_mid is not None and du_mid is not None and is_pass_live():
+                                                    _push_dd(lam_coord(s_mid, is_flow=is_flow), dc_mid - du_mid)
+                                                x = _integrate(
+                                                    x_mid, den_mid, dc_mid if dc_mid is not None else dc, s_mid, sn, z_i,
+                                                    None, None, None,
+                                                    sssi_active=use_sssi and is_pass_live() and not self.aborted,
+                                                    sssi_w=sssi_str, eta_override=eta_sub, count_sssi=True,
+                                                )
+                                                step_done = True
+                                    else:
+                                        s_down, s_up, scale_rf, sssi_flow = _euler_step_params(eff_kind, sc, sn, eta, is_flow)
+                                        if s_down > 1e-5 and s_down < sc:
+                                            s_mid = _sigma_mid(sc, s_down, is_flow=is_flow)
+                                            if s_down < s_mid < sc:
+                                                r_mid = s_mid / sc
+                                                x_mid = r_mid * x + (1.0 - r_mid) * den
+                                                if use_sssi:
+                                                    x_mid = _apply_sssi(
+                                                        x_mid, x, dc, sc, s_mid,
+                                                        sssi_flow=sssi_flow, sssi_w=sssi_str, count_sssi=True,
+                                                    )
+                                                dc_mid, du_mid, den_mid = _midpoint_call(x_mid, s_mid, b2=True)
+                                                if not self.aborted and den_mid is not None:
+                                                    extra_used += 1
+                                                    if dc_mid is not None and du_mid is not None and is_pass_live():
+                                                        _push_dd(lam_coord(s_mid, is_flow=is_flow), dc_mid - du_mid)
+                                                    r = s_down / sc
+                                                    yc = r * x + (1.0 - r) * den_mid
+                                                    if use_sssi and is_pass_live():
+                                                        yc = _apply_sssi(
+                                                            yc, x, dc_mid if dc_mid is not None else dc, sc, s_down,
+                                                            sssi_flow=sssi_flow, sssi_w=sssi_str, count_sssi=True,
+                                                        )
+                                                    if scale_rf != 1.0:
+                                                        yc = scale_rf * yc
+                                                    x = (yc + z_i * eff_s_noise * s_up) if (s_up > 0.0 and z_i is not None) else yc
+                                                    step_done = True
                     else:
                         can_bridge = not is_tail and i < last_anchor
                         if not bridge and can_bridge:
-                            b_state = (x, old_den, s_prev) if eff_kind == "dpmpp_2m" else x
+                            b_state = (x, old_den, old_dc, s_prev) if eff_kind == "dpmpp_2m" else x
                             if bridge_prompt is None:
                                 bridge_prompt = get_prompt_sig()
                         self.mode = "cond_only"
                         self.dd = None if (is_tail or not dd_l) else bcv_causal(dd_l, dd_v, li)
                         self.last_dc = None
-                        den = model(x, sigmas[i] * s_in, **extra_args)
+                        den = _call_model(False, False, x, sigmas[i] * s_in)
                         _emit_cb(i, den)
                         dc, self.last_dc = self.last_dc, None
                         z_i = _draw_noise(i, sc, sn)
@@ -755,13 +1032,16 @@ class BcvController:
                             cfg_step = _read_effective_cfg(model, extra_args)
                             bridge.append((sc, sn, dc, z_i, c_scale if cfg_step is None else cfg_step))
                     sssi_on = use_sssi and is_pass_live() and not self.aborted
-                x = _integrate(
-                    x, den, dc, dc2, den2, sc, sn, z_i, old_den, s_prev,
-                    sssi_active=sssi_on, sssi_w=sssi_str, count_sssi=True,
-                )
-                old_den, s_prev = den, sc
+                if not step_done:
+                    x = _integrate(
+                        x, den, dc, sc, sn, z_i, old_den, old_dc, s_prev,
+                        sssi_active=sssi_on, sssi_w=sssi_str, count_sssi=True,
+                    )
+                old_den, old_dc, s_prev = den, dc, sc
             return x
         finally:
+            if set_shslg is not None:
+                set_shslg(0.0)
             pass_obj.bcv_owns = False
             if self.expected_model is pass_obj.patcher.model:
                 pass_obj.note_bcv_stats(self.b2_calls, self.b1_calls, self.corr_calls, self.sssi_calls)

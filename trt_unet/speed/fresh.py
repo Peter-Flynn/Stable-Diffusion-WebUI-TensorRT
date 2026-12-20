@@ -228,6 +228,29 @@ def input_shapes(unet_shapes: dict, channels: int) -> dict:
     return shapes
 
 
+def untracked_inputs(tables_t: torch.Tensor, channels: int, sample: torch.Tensor, cache: dict = None) -> dict:
+    # One image of zeros, which every UNet row is a block of: the rows fail the gate, so shallow() returns the plain
+    # shallow UNet's output, after fitting that one image rather than one per row.
+    _, _, h, w = sample.shape
+    dev = tables_t.device
+    if cache is not None:
+        def _const(shape, val: float = 0.0):
+            key = (shape, val)
+            t = cache.get(key)
+            if t is None:
+                t = cache[key] = torch.full(shape, val, dtype=torch.float32, device=dev)
+            return t
+    else:
+        def _const(shape, val: float = 0.0):
+            return torch.full(shape, val, dtype=torch.float32, device=dev)
+    image = _const((1, channels, h, w), 0.0)
+    one = _const((1,), 1.0)
+    values = {"x": image, "sigma": one, "tables": tables_t}
+    values.update({name: image for name in IMAGES})
+    values.update({name: one for name in VECTORS})
+    return values
+
+
 class Entry:
     __slots__ = ("index", "shape", "x", "sigma", "denoised", "uncond", "uncond_rows", "removed", "reason", "origin")
 
@@ -366,14 +389,7 @@ class Tracker:
         return values
 
     def _untracked(self, sample) -> dict:
-        # One image of zeros, which every UNet row is a block of: the rows fail the gate, so shallow() returns the plain
-        # shallow UNet's output, after fitting that one image rather than one per row
-        _, _, h, w = sample.shape
-        image = self._constant((1, self.channels, h, w))
-        values = {"x": image, "sigma": self._constant((1,), 1.0), "tables": self.tables}
-        values.update({name: image for name in IMAGES})
-        values.update({name: self._constant((1,), 1.0) for name in VECTORS})
-        return values
+        return untracked_inputs(self.tables, self.channels, sample, self._constants)
 
     def after_call(self, entry, out, cond_or_uncond):
         # Captures an uncond slice view for CFG++ samplers (reForge's apply_model copies to float without mutating it).

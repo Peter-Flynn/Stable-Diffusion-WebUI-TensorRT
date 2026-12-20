@@ -38,7 +38,6 @@ class DitSpec:
     edit_mode: str = ""  # "", "flat_tokens", "prefix_gather", "ref_kv"
     allow_replicate_conv: bool = False
     max_tokens: int = 0
-    bcv_corrector: bool = False
     core_blocks: tuple = ()  # (attr, k1) for single-stream or (double_attr, single_attr) for dual-stream Split-Depth
     core_tokens: Callable = None
     detect: Callable = None
@@ -768,7 +767,6 @@ SPECS = {
             latent_ndim=5,
             patch_spatial=2,
             allow_context_repeat=True,
-            bcv_corrector=True,
             preset_name="Anima",
             preset_tokens=(1, 512, 1024),
             batched_cfg=True,  # Forge Neo pads Anima text to >=512 tokens

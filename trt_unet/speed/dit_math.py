@@ -181,6 +181,15 @@ def spectral_combine(lf_part: torch.Tensor, hf_part: torch.Tensor, cutoff: float
     return hf + torch.fft.irfft2(m_lf * torch.fft.rfft2(lf - hf), s=(h, w_dim))
 
 
+def highpass_fft(u: torch.Tensor, cutoff: float = FREQCA_CUTOFF) -> torch.Tensor:
+    uf = u.float()
+    h, w_dim = uf.shape[-2], uf.shape[-1]
+    if h < 4 or w_dim < 4:
+        return uf
+    m_lf = _lf_mask(h, w_dim, cutoff, uf.device)
+    return uf - torch.fft.irfft2(m_lf * torch.fft.rfft2(uf), s=(h, w_dim))
+
+
 def freqca_forecast(us: list, ys: list, target_u: float, *, order: int = 2, cutoff: float = FREQCA_CUTOFF) -> torch.Tensor:
     y_last = ys[-1].float()
     if len(ys) < 2:

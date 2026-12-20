@@ -418,11 +418,32 @@ class Pass(torch_fallback.TorchFallbackMixin):
         self._no_shallow = set()
         self.bcv_owns = False
         self._bcv_stats = [0, 0, 0, 0]
+        self._bcv_shslg_w = 0.0
+        self._bcv_shslg_calls = 0
+        self._bcv_shslg_disabled = False
+        self._shslg_tables = None
+        self._shslg_consts = {}
+        self._shslg_stash = None
+        self._shslg_skip_eval = -1
         if not options.get("tiled_diffusion"):
             self._hint_batching()
         self.started = self.dit_speed if arch.is_dit else self.schedule  # for end()'s report once Speed Hacks turn off mid-pass
         if self.tracker is not None or self.dit_speed is not None:
             self._watch_apply_model(model)
+
+    def _ensure_tracker(self):
+        if self.tracker is not None or self.schedule is None or self.arch.is_dit or self.bcv_owns:
+            return
+        if all(r.speed_hacks is None or r.key in self._no_shallow for r, _ in self.slots):
+            return
+        model = self.patcher.model
+        self.tracker = fresh.Tracker(compat.model_sampling(model), common.device(), model.diffusion_model.out_channels)
+        self._watch_apply_model(model)
+
+    def set_bcv_shslg(self, weight: float):
+        self._bcv_shslg_w = max(0.0, float(weight))
+        if self._bcv_shslg_w <= 0.0:
+            self._shslg_stash = None
 
     def note_bcv_stats(self, b2: int, b1: int, corr: int, sssi: int):
         self._bcv_stats[0] += int(b2)
@@ -555,7 +576,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             and model.hacks is not None
             and not model.shallow_failed
             and model.record.key not in self._no_shallow
-            and not bcv.wants_bcv_rts(self.arch.is_dit, self._sched.quality)
+            and not (self.arch.is_dit and self._sched.quality >= 1.0 - 1e-6)
         )
 
     def _sync_model(self, model: TrtModel, *, run_sync: bool = True):
@@ -723,6 +744,9 @@ class Pass(torch_fallback.TorchFallbackMixin):
             if obj is not None:
                 obj.release()
         self.schedule = self.tracker = self.dit_speed = None
+        self._bcv_shslg_w = 0.0
+        self._shslg_tables = self._shslg_stash = None
+        self._shslg_consts.clear()
 
     @contextlib.contextmanager
     def _speed_hacks(self, rethrow_oom: bool = False):
@@ -839,12 +863,14 @@ class Pass(torch_fallback.TorchFallbackMixin):
             hacks_used = True
             logger.info(f"Speed Hacks ran {hacks.shallow_calls} of {hacks.shallow_calls + hacks.full_calls} UNet calls on the shallow engine.")
         b2, b1, corr, sssi = self._bcv_stats
-        if b1 or corr or sssi:
+        shslg = self._bcv_shslg_calls
+        if b1 or corr or sssi or shslg:
             hacks_used = True
             b_parts = [
                 msg for flag, msg in (
                     (b1, f"{b2} full-CFG + {b1} cond-only BCV"),
-                    (corr, f"{corr} B=1 correctors"),
+                    (corr, f"{corr} 2nd-stage"),
+                    (shslg, f"{shslg} UNet ShSLG HF"),
                     (sssi, f"{sssi} SSSI steps"),
                 ) if flag
             ]
@@ -1254,6 +1280,105 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 )
             self.dit_speed.note_counts("full")
 
+    def _apply_bcv_shslg(
+        self, out, deep, feed, x, timesteps, context, y, b: int, h: int, w: int, ctx_len: int,
+        record, profile: int, padded: int, cond_or_uncond, stream, engine_key,
+    ):
+        # Split-anchor uncond second call: add stashed cond delta so anchor dd stays unpolluted and CFG stays 1x.
+        if cond_or_uncond == [1]:
+            stash = self._shslg_stash
+            self._shslg_stash = None
+            if stash is not None and stash[0] == tuple(x.shape) and stash[1] == self._eval_id:
+                return (out[:b].float() + stash[2]).to(out.dtype)
+            self._shslg_skip_eval = self._eval_id
+            return out
+
+        batched_pair = (
+            isinstance(cond_or_uncond, (list, tuple))
+            and len(cond_or_uncond) == 2
+            and set(cond_or_uncond) == {0, 1}
+            and b % 2 == 0
+        )
+        if not batched_pair and cond_or_uncond != [0]:
+            return out
+        if cond_or_uncond == [0] and self._shslg_skip_eval == self._eval_id:
+            return out
+
+        weight = self._bcv_shslg_w
+        if weight <= 0.0 or deep is None or not self.model.shallow_loaded or self._bcv_shslg_disabled:
+            return out
+
+        def _blur(d: torch.Tensor) -> torch.Tensor:
+            df = d.float()
+            bl = torch.nn.functional.avg_pool2d(df, kernel_size=3, stride=1, padding=1, count_include_pad=False)
+            return ((1.0 - bcv.SHSLG_BLUR_ALPHA) * df + bcv.SHSLG_BLUR_ALPHA * bl).to(d.dtype)
+
+        try:
+            if self._shslg_tables is None or self._shslg_tables.device != self.model.load_device:
+                self._shslg_tables = fresh.tables(compat.model_sampling(self.patcher.model), self.model.load_device)
+                self._shslg_consts.clear()
+            sh_feed, sh_profile, out_c_slc = feed, profile, slice(0, b)
+            sh_c_slc, deep_in = slice(0, b), deep
+            if batched_pair:
+                n_img = b // 2
+                c_idx, u_idx = cond_or_uncond.index(0), cond_or_uncond.index(1)
+                slc_c = slice(c_idx * n_img, (c_idx + 1) * n_img)
+                slc_u = slice(u_idx * n_img, (u_idx + 1) * n_img)
+                out_c_slc = slc_c
+                sub_choice = profiles.select(
+                    record.profile_shapes, n_img, h, w, ctx_len, allow_context_repeat=self.arch.allow_context_repeat,
+                )
+                if sub_choice is not None and sub_choice[1] < padded:
+                    sub_profile, sub_padded, sub_repeats = sub_choice
+                    t_flat = timesteps.reshape(-1)
+                    t_sub = (t_flat if t_flat.shape[0] == b else t_flat.expand(b))[slc_c]
+                    ctx_sub = (context if context.shape[0] == b else context.expand(b, *context.shape[1:]))[slc_c]
+                    y_sub = None if y is None else (y if y.shape[0] == b else y.expand(b, *y.shape[1:]))[slc_c]
+                    sh_feed = self._feeds.build(self.model, x[slc_c], t_sub, ctx_sub, y_sub, n_img, h, w, sub_padded, sub_repeats, None, profile=sub_profile)
+                    d_sub = deep[slc_c]
+                    if sub_padded > n_img:
+                        d_sub = torch.cat([d_sub, d_sub[-1:].expand(sub_padded - n_img, *d_sub.shape[1:])], dim=0)
+                    deep_in, sh_profile, sh_c_slc = d_sub, sub_profile, slice(0, n_img)
+                else:
+                    sh_c_slc = slc_c
+            sh_in = {
+                **sh_feed,
+                "deep": _blur(deep_in),
+                **fresh.untracked_inputs(self._shslg_tables, self.module.out_channels, sh_feed["sample"], self._shslg_consts),
+            }
+            failures = gpu.failures()
+            try:
+                out_sh = self.model.shallow.infer(sh_in, sh_profile, stream)["latent"]
+            except Exception as e:
+                if isinstance(e, torch.cuda.OutOfMemoryError) or trt_model.is_oom(e, failures):
+                    common.clear_traceback(e)
+                    _drop_shallow_for_vram(self.model, self)
+                    self._bcv_shslg_disabled = True
+                    logger.info("Disabled UNet ShSLG HF for the rest of this pass due to VRAM pressure.")
+                    return out
+                raise
+            sh_key = (engine_key, "bcv_shslg")
+            if sh_key not in self.shallow_checked:
+                self.shallow_checked.add(sh_key)
+                if not torch.isfinite(out_sh).all():
+                    self._bcv_shslg_disabled = True
+                    logger.warning("Disabled UNet ShSLG HF for this pass (shallow engine produced NaN/Inf).")
+                    return out
+            delta = weight * dit_math.highpass_fft(out[out_c_slc].float() - out_sh[sh_c_slc].float(), cutoff=bcv.SHSLG_CUTOFF)
+            self._bcv_shslg_calls += 1
+            if batched_pair:
+                # Add identical cond delta to both cond and uncond rows: keeps dd = D_c - D_u unpolluted and CFG at exact 1x w.
+                out_mod = out[:b].float().clone()
+                out_mod[slc_c] += delta
+                out_mod[slc_u] += delta
+                return out_mod.to(out.dtype)
+            self._shslg_stash = (tuple(x.shape), self._eval_id, delta)
+            return (out[:b].float() + delta).to(out.dtype)
+        except Exception as e:
+            self._bcv_shslg_disabled = True
+            notify(f"UNet ShSLG HF failed ({e}), so the rest of this pass runs without it.", unexpected(e))
+            return out
+
     def run(self, x, timesteps, context, y, cond_or_uncond=None, extra_conds=None, skip_blocks: tuple = (), prompt_ids: tuple = ()):
         self._sync_scheduled_loras()
         if not isinstance(context, torch.Tensor):
@@ -1320,8 +1445,17 @@ class Pass(torch_fallback.TorchFallbackMixin):
         feed = self._build_feed(x, timesteps, context, y, b, h, w, padded, repeats, extra_conds, skip_blocks=skip_blocks, profile=profile)
         hack = self._plan_unet_shallow(feed, b, cond_or_uncond, prompt_ids, control)
         capture_core = [] if (dit_plan is not None and self.dit_speed is not None and self.dit_speed.core_max_consec > 0) else None
+        want_shslg = (
+            self.bcv_owns
+            and not self.arch.is_dit
+            and self._bcv_shslg_w > 0.0
+            and control is None
+            and not self._bcv_shslg_disabled
+            and (self.model.shallow_loaded or (cond_or_uncond == [1] and self._shslg_stash is not None))
+        )
+        capture_deep = [] if (want_shslg and self.model.shallow_loaded and cond_or_uncond != [1]) else None
 
-        out = self._unpack(self._infer_with_room(feed, profile, stream, hack, vol=vol, capture_core=capture_core), h, w, b)
+        out = self._unpack(self._infer_with_room(feed, profile, stream, hack, vol=vol, capture_core=capture_core, capture_deep=capture_deep), h, w, b)
         shallow = bool(hack) and hack[2] is not None and self.schedule is not None
         if not shallow:
             self._check_finite(engine_key, out)
@@ -1333,6 +1467,11 @@ class Pass(torch_fallback.TorchFallbackMixin):
                 self.drop_speed_hacks("Speed Hacks produced NaN/Inf values")
                 out = self._unpack(self._infer_with_room(feed, profile, stream, vol=vol), h, w, b)
                 self._check_finite(engine_key, out)
+        if want_shslg:
+            out = self._apply_bcv_shslg(
+                out, capture_deep[0] if capture_deep else None, feed, x, timesteps, context, y,
+                b, h, w, ctx_len, record, profile, padded, cond_or_uncond, stream, engine_key,
+            )
         self._record_dit_full(dit_plan, x, dit_sigma, out, dit_ctx, skip_blocks, core_delta=capture_core[0] if capture_core else None)
         self._touch_anchor(engine_key, b, h, w, ctx_len)
         self._note_trt_call()
@@ -1354,9 +1493,9 @@ class Pass(torch_fallback.TorchFallbackMixin):
             # Start as Automatic; Pass.end() upgrades infotext to Speed Hacks via note_speed_hacks() only when hacks actually fire.
             diagnostics.write_infotext_pass(mode=diagnostics.AUTOMATIC, precision=prec)
 
-    def _infer_with_room(self, feed, profile, stream, hack=None, vol: int = 0, *, capture_core: list = None, dit_shallow: bool = False):
+    def _infer_with_room(self, feed, profile, stream, hack=None, vol: int = 0, *, capture_core: list = None, capture_deep: list = None, dit_shallow: bool = False):
         try:
-            return self._infer(feed, profile, stream, hack, capture_core=capture_core, dit_shallow=dit_shallow)
+            return self._infer(feed, profile, stream, hack, capture_core=capture_core, capture_deep=capture_deep, dit_shallow=dit_shallow)
         except torch.cuda.OutOfMemoryError as e:
             common.clear_traceback(e)
             dev = self.model.load_device
@@ -1369,7 +1508,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                     freed = common.free_all(dev, trt_model.loaded_entries(self.model, self.patcher, *self._cnet_models, *active_other), soft=True)
                 if unloaded_torch or freed or common.free(dev) > before_free:
                     try:
-                        return self._infer(feed, profile, stream, hack, retry=False, capture_core=capture_core, dit_shallow=dit_shallow)
+                        return self._infer(feed, profile, stream, hack, retry=False, capture_core=capture_core, capture_deep=capture_deep, dit_shallow=dit_shallow)
                     except torch.cuda.OutOfMemoryError as e1:
                         common.clear_traceback(e1)
                         self.model.engine.release_activations()
@@ -1380,7 +1519,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
             if evicted and self._anchor is not None and (self._eval_id - self._last_anchor_eval) <= 2:
                 self._note_evictions(evicted, self.model.record, vol)
             try:
-                return self._infer(feed, profile, stream, hack, retry=True, capture_core=capture_core, dit_shallow=dit_shallow)
+                return self._infer(feed, profile, stream, hack, retry=True, capture_core=capture_core, capture_deep=capture_deep, dit_shallow=dit_shallow)
             except torch.cuda.OutOfMemoryError as e:
                 common.clear_traceback(e)
                 if dit_shallow:
@@ -1401,7 +1540,7 @@ class Pass(torch_fallback.TorchFallbackMixin):
                         common.clear_traceback(e2)
                 self.fall_back("The engine ran out of VRAM")
 
-    def _infer(self, feed, profile, stream, hack=None, retry: bool = False, *, capture_core: list = None, dit_shallow: bool = False):
+    def _infer(self, feed, profile, stream, hack=None, retry: bool = False, *, capture_core: list = None, capture_deep: list = None, dit_shallow: bool = False):
         from ..engine import runner as engine_mod
 
         if dit_shallow:
@@ -1438,6 +1577,9 @@ class Pass(torch_fallback.TorchFallbackMixin):
             if capture_core is not None and "core_delta" in outputs:
                 capture_core.clear()
                 capture_core.append(outputs["core_delta"])
+            if capture_deep is not None and "deep" in outputs:
+                capture_deep.clear()
+                capture_deep.append(outputs["deep"])
             if slot is not None and "deep" in outputs and self.schedule is not None:
                 with self._speed_hacks():
                     self.schedule.keep(slot, key, outputs["deep"], feeds.deep_prompt(self.arch, feed))

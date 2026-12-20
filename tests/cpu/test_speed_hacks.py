@@ -270,27 +270,28 @@ class TestSpeedHacks(unittest.TestCase):
     def test_bcv_math_schedule_and_sssi_parity(self):
         self.assertTrue(bcv.wants_bcv_rts(True, 1.0))
         self.assertFalse(bcv.wants_bcv_rts(False, 1.0))
-        self.assertTrue(bcv.wants_bcv_rts(False, 1.2))
+        self.assertTrue(bcv.wants_bcv_rts(False, 1.2, "euler_ancestral"))
+        self.assertFalse(bcv.wants_bcv_rts(False, 1.2, "dpmpp_2m"))
         self.assertFalse(bcv.wants_bcv_rts(True, 0.8))
         self.assertEqual(bcv.sssi_strength_for(1.0), 0.0)
         self.assertGreater(bcv.sssi_strength_for(0.8), 0.0)
         self.assertGreater(bcv.sssi_strength_for(1.2), bcv.sssi_strength_for(1.1))
 
-        p_dit10 = bcv.plan_bcv_schedule(20, 0.15, 0.05, 1.0, is_dit=True, allow_corrector=True)
+        p_dit10 = bcv.plan_bcv_schedule(20, 0.15, 0.05, 1.0, is_dit=True, kind="euler")
         self.assertIsNone(p_dit10["tail_from"])
         self.assertEqual(p_dit10["sssi_strength"], 0.0)
-        self.assertEqual(p_dit10["corr_steps"], set())
+        self.assertEqual(p_dit10["extra_steps"], set())
         self.assertTrue({0, 1, 2, 3, 4}.issubset(p_dit10["u_anchors"]))
 
-        p_w0 = bcv.plan_bcv_schedule(20, 0.0, 0.05, 1.2, is_dit=False, allow_corrector=True)
+        p_w0 = bcv.plan_bcv_schedule(20, 0.0, 0.05, 1.2, is_dit=True, kind="euler")
         self.assertIn(0, p_w0["u_anchors"])
         self.assertIn(1, p_w0["u_anchors"])
         self.assertNotIn(2, p_w0["u_anchors"])
-        self.assertTrue(p_w0["corr_steps"] and p_w0["corr_steps"].issubset(p_w0["u_anchors"]))
+        self.assertTrue(p_w0["extra_steps"] and p_w0["extra_steps"].issubset(p_w0["u_anchors"]))
 
-        p_partial = bcv.plan_bcv_schedule(12, 0.15, 0.05, 1.2, is_dit=True, allow_tail_drop=False)
+        p_partial = bcv.plan_bcv_schedule(12, 0.15, 0.05, 1.2, is_dit=True, kind="dpmpp_2m", allow_tail_drop=False)
         self.assertIsNone(p_partial["tail_from"])
-        p_short = bcv.plan_bcv_schedule(8, 0.5, 0.05, 1.2, is_dit=True)
+        p_short = bcv.plan_bcv_schedule(8, 0.5, 0.05, 1.2, is_dit=True, kind="euler")
         self.assertTrue(p_short["tail_from"] is None or p_short["tail_from"] < 8)
 
         # bcv_rts exact endpoints & 5D handling.
@@ -347,11 +348,13 @@ class TestSpeedHacks(unittest.TestCase):
         sigmas = torch.linspace(0.9, 0.0, 9)
         patcher_model = types.SimpleNamespace()
 
-        def _run_one(kind: str, *, q: float, is_dit: bool, is_flow: bool, list_return: bool, sigs=sigmas, mask=None, allow_corr: bool = True):
+        def _run_one(kind: str, *, q: float, is_dit: bool, is_flow: bool, list_return: bool, sigs=sigmas, mask=None, cfg_val: float = 5.0):
             stats = []
+            shslg_weights = []
             pass_obj = types.SimpleNamespace(
                 patcher=types.SimpleNamespace(model=patcher_model, model_options={}),
                 bcv_owns=False,
+                set_bcv_shslg=lambda w: shslg_weights.append(float(w)),
                 note_bcv_stats=lambda *a: stats.append(a),
             )
             orig_calls = []
@@ -370,7 +373,7 @@ class TestSpeedHacks(unittest.TestCase):
                 return [oc, ou]
 
             class _Model:
-                cfg = 5.0
+                cfg = cfg_val
                 step = 0
 
                 def __init__(self):
@@ -390,50 +393,58 @@ class TestSpeedHacks(unittest.TestCase):
             out = ctrl.run_sampler(
                 kind, _orig, mdl, x0.clone(), sigs,
                 pass_obj=pass_obj, is_dit=is_dit, is_flow=is_flow,
-                warmup=0.15, tail=0.05, quality=q, allow_corrector=allow_corr,
+                warmup=0.15, tail=0.05, quality=q,
                 get_prompt_sig=lambda: (0,), is_pass_live=lambda: True,
                 callback=lambda d: cb_steps.append(d["i"]), disable=True,
                 orig_args=(mdl, x0, sigs),
             )
-            return out, stats, cb_steps, orig_calls, mdl.step, pass_obj.bcv_owns
+            return out, stats, cb_steps, orig_calls, mdl.step, pass_obj.bcv_owns, shslg_weights
 
-        # BCV-RTS across all 4 supported samplers (DiT/UNet, flow/non-flow, Forge Neo tuple & reForge list).
+        # BCV-RTS across active q=1.2 regimes (DiT deterministic Euler/2M, DiT ancestral Hybrid, UNet 1st-order ShSLG).
         cases = (
             ("euler", True, True, False),
-            ("euler_ancestral", False, False, False),
+            ("dpmpp_2m", True, True, False),
             ("euler_ancestral_RF", True, True, True),
-            ("dpmpp_2m", False, False, False),
+            ("euler_ancestral", False, False, False),
         )
         for kind, is_dit, is_flow, list_ret in cases:
-            out, stats, cb, orig_c, final_step, owns = _run_one(kind, q=1.2, is_dit=is_dit, is_flow=is_flow, list_return=list_ret)
+            out, stats, cb, orig_c, final_step, owns, sh_w = _run_one(kind, q=1.2, is_dit=is_dit, is_flow=is_flow, list_return=list_ret)
             self.assertEqual(orig_c, [])
             self.assertEqual(len(cb), 8)
-            self.assertEqual(final_step, 8)  # corrector must restore model.step
+            self.assertEqual(final_step, 8)  # midpoint/substep must restore model.step
             self.assertFalse(owns)
             self.assertTrue(torch.isfinite(out).all())
             b2, b1, corr, sssi = stats[-1]
             self.assertGreater(b2, 0)
             self.assertGreater(b1, 0)
-            self.assertGreater(corr, 0)
-            if kind == "dpmpp_2m":
-                self.assertEqual(sssi, 0)
+            self.assertGreater(sssi, 0)
+            if is_dit:
+                self.assertGreater(corr, 0)
             else:
-                self.assertGreater(sssi, 0)
+                self.assertEqual(corr, 0)
+                self.assertTrue(any(w > 0.0 for w in sh_w))
+                self.assertEqual(sh_w[-1], 0.0)
 
-        # Passive SSSI on Euler vs direct pass-through on DPM++ 2M, plus mask bypass and partial schedule.
+        # Confirmed negative boundaries at q=1.2: UNet DPM++ 2M and CFG=1.0 DiTs pass straight through.
+        _, _, _, orig_u2m, _, _, _ = _run_one("dpmpp_2m", q=1.2, is_dit=False, is_flow=False, list_return=False)
+        self.assertEqual(len(orig_u2m), 1)
+        _, _, _, orig_cfg1, _, _, _ = _run_one("euler", q=1.2, is_dit=True, is_flow=True, list_return=False, cfg_val=1.0)
+        self.assertEqual(len(orig_cfg1), 1)
+
+        # Passive SSSI on Euler vs direct pass-through on DPM++ 2M at q<1.0, plus mask bypass and partial schedule.
         sig2 = torch.tensor([0.9, 0.5, 0.0])
-        _, st_pass, _, orig_e, _, _ = _run_one("euler", q=0.8, is_dit=True, is_flow=True, list_return=False, sigs=sig2, allow_corr=False)
+        _, st_pass, _, orig_e, _, _, _ = _run_one("euler", q=0.8, is_dit=True, is_flow=True, list_return=False, sigs=sig2)
         self.assertEqual(orig_e, [])
         self.assertEqual(st_pass[-1][:2], (0, 0))
         self.assertGreater(st_pass[-1][3], 0)
 
-        _, _, _, orig_d, _, _ = _run_one("dpmpp_2m", q=0.8, is_dit=False, is_flow=False, list_return=False, sigs=sig2, allow_corr=False)
+        _, _, _, orig_d, _, _, _ = _run_one("dpmpp_2m", q=0.8, is_dit=False, is_flow=False, list_return=False, sigs=sig2)
         self.assertEqual(len(orig_d), 1)
 
-        _, _, _, orig_m, _, _ = _run_one("euler", q=1.2, is_dit=True, is_flow=True, list_return=False, sigs=sig2, mask=torch.ones_like(x0))
+        _, _, _, orig_m, _, _, _ = _run_one("euler", q=1.2, is_dit=True, is_flow=True, list_return=False, sigs=sig2, mask=torch.ones_like(x0))
         self.assertEqual(len(orig_m), 1)
 
-        _, st_part, _, _, _, _ = _run_one("dpmpp_2m", q=1.2, is_dit=True, is_flow=False, list_return=False, sigs=torch.linspace(0.9, 0.2, 9), allow_corr=False)
+        _, st_part, _, _, _, _, _ = _run_one("dpmpp_2m", q=1.2, is_dit=True, is_flow=False, list_return=False, sigs=torch.linspace(0.9, 0.2, 9))
         self.assertGreater(st_part[-1][0], 4)
 
 

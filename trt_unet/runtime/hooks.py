@@ -176,6 +176,8 @@ def _begin_step(p: Pass, index: int, total, steps, step, x, sigma, cond_scale=No
         if p.schedule is not None:
             p.schedule.begin(index, total, steps, step, sigma)
             _prompts.clear()
+            if not p.schedule.done and not p.schedule.idle:
+                p._ensure_tracker()
             if p.tracker is not None:
                 if p.schedule.done:
                     p.tracker.release()
@@ -488,7 +490,7 @@ def _wrap_calc_cond_uncond_batch(original, *, allow_slg: bool = False):
     # Only reorder when Forge Neo would split into two calls anyway. Layer 2 BCV/SSSI relies on BcvController._in_call
     # (not allow_slg) so Forge Neo works regardless of whether tensorrt_extension.py or slg.py loads first.
     def calc_cond_uncond_batch(model, cond, uncond, x_in, timestep, model_options):
-        if _bcv.mode in ("anchor", "cond_only", "corrector"):
+        if _bcv.mode in ("anchor", "cond_only", "corrector", "corrector_b2"):
             return _bcv.handle_calc_cond(original, model, cond, uncond, x_in, timestep, model_options, list_return=False)
         p = _pass
         split_cond_first = False
@@ -585,7 +587,6 @@ def _wrap_k_sampler(kind: str):
             sched = p._sched
             pred = compat.model_sampling(p.patcher.model)
             is_flow = bcv.is_flow_predictor(pred)
-            allow_corr = bool(p._dit_spec.bcv_corrector) if p._dit_spec is not None else False
             return _bcv.run_sampler(
                 kind, original, model, x, sigmas,
                 pass_obj=p,
@@ -594,7 +595,6 @@ def _wrap_k_sampler(kind: str):
                 warmup=sched.warmup,
                 tail=sched.tail,
                 quality=sched.quality,
-                allow_corrector=allow_corr,
                 get_prompt_sig=lambda: (tuple(_prompts), p._sched_lora_strengths),
                 is_pass_live=lambda: _pass is p and p.fallback is None and not p._torch_mode and p._sched is not None,
                 extra_args=ba.get("extra_args"),
