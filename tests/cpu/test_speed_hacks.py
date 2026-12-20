@@ -322,6 +322,37 @@ class TestSpeedHacks(unittest.TestCase):
         y_hot = y_chord * 20.0
         self.assertTrue(torch.allclose(bcv.sssi_stein_midhf(y_hot, x, x0_c, 0.8, 0.4, is_flow=True), y_hot, atol=1e-5))
 
+        # GPU-adaptive rho budget scaling, smooth q ramp, _RhoTimer full drain, and highpass_fft zero-DC invariance.
+        cands = [6, 8, 10, 12, 14, 16]
+        k50 = len(bcv.select_extra_steps("mid_b1", cands, 20, 9, 1.0, rho=0.50))
+        k75 = len(bcv.select_extra_steps("mid_b1", cands, 20, 9, 1.0, rho=0.75))
+        k95 = len(bcv.select_extra_steps("mid_b1", cands, 20, 9, 1.0, rho=0.95))
+        k_half = len(bcv.select_extra_steps("mid_b1", cands, 20, 9, 0.5, rho=0.50))
+        self.assertEqual(k50, 5)
+        self.assertGreaterEqual(k50, k75)
+        self.assertGreaterEqual(k75, k95)
+        self.assertEqual(k95, 0)
+        self.assertLess(k_half, k50)
+        self.assertEqual(len(bcv.select_extra_steps("hybrid_b2", cands, 20, 9, 1.0, rho=0.50)), 4)
+
+        class _Ev:
+            def __init__(self, t):
+                self.t = t
+            def synchronize(self):
+                pass
+            def query(self):
+                return False
+            def elapsed_time(self, e):
+                return e.t - self.t
+
+        rt = bcv._RhoTimer(torch.device("cpu"))
+        rt._pending = [(True, _Ev(0.0), _Ev(100.0)), (True, _Ev(0.0), _Ev(50.0)), (False, _Ev(0.0), _Ev(30.0))]
+        self.assertAlmostEqual(rt.rho(sync_first=True, min_b1=1), 0.6, places=6)
+        self.assertEqual(rt._pending, [])
+
+        hp = dit_math.highpass_fft(torch.full((1, 2, 8, 8), 3.0) + torch.randn(1, 2, 8, 8) * 0.2, cutoff=bcv.SHSLG_CUTOFF)
+        self.assertTrue(torch.allclose(hp.mean(dim=(-2, -1)), torch.zeros(1, 2), atol=1e-5))
+
     def test_bcv_controller_samplers_and_host_compat(self):
         def edit_strength_pre_cfg(args):
             return args
@@ -424,6 +455,14 @@ class TestSpeedHacks(unittest.TestCase):
                 self.assertEqual(corr, 0)
                 self.assertTrue(any(w > 0.0 for w in sh_w))
                 self.assertEqual(sh_w[-1], 0.0)
+
+        # Internal ancestral sub-steps must use a local RNG so the outer PyTorch RNG state matches q=1.0 identically.
+        torch.manual_seed(77)
+        _run_one("euler_ancestral_RF", q=1.0, is_dit=True, is_flow=True, list_return=False)
+        rng_10 = torch.get_rng_state()
+        torch.manual_seed(77)
+        _run_one("euler_ancestral_RF", q=1.2, is_dit=True, is_flow=True, list_return=False)
+        self.assertTrue(torch.equal(rng_10, torch.get_rng_state()))
 
         # Confirmed negative boundaries at q=1.2: UNet DPM++ 2M and CFG=1.0 DiTs pass straight through.
         _, _, _, orig_u2m, _, _, _ = _run_one("dpmpp_2m", q=1.2, is_dit=False, is_flow=False, list_return=False)

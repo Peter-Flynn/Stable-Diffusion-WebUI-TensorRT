@@ -188,6 +188,16 @@ class TestDiTAndControlNet(unittest.TestCase):
         self.assertEqual(dit_specs.edit_dims(dit_specs.spec_for("qwen21"), 8, 8, [r4]), {"ref_tokens": 64})
         self.assertEqual(dit_specs.edit_dims(dit_specs.spec_for("lumina2"), 8, 8, [r4]), {})
 
+        # Qwen21 Edit must reorder reference latents alongside out-of-order image_slots.
+        qmod = types.SimpleNamespace(
+            pe_embedder=lambda ids: torch.zeros((ids.shape[0], ids.shape[1], 1, 2, 2, 2)),
+            patch_size=2,
+        )
+        res = dit.qwen21_edit_inputs(
+            qmod, 2, 2, 4, [torch.full((1, 4, 2, 2), 10.0), torch.full((1, 4, 2, 2), 20.0)], [3, 1], 4, torch.float32, torch.device("cpu"),
+        )
+        self.assertEqual((float(res["ref_tokens"][0, 0, 0]), float(res["ref_tokens"][0, 4, 0])), (20.0, 10.0))
+
     def test_anima_traceable_forward_std_and_edit_t2(self):
         # 2x4 spatial (patch_spatial=2) -> 2 tokens std, 4 tokens Edit T=2
         x_flat = torch.randn(1, 2, 8)

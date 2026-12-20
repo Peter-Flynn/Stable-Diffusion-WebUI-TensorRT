@@ -8,25 +8,14 @@ import torch
 class TestSdxlVaeGPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        H.require_gpu(min_sm=75, need_host=True)
-        cls._store_ctx = H.isolated_store("sdxl-vae")
-        cls._store_ctx.__enter__()
-        try:
-            from trt_unet.profiles import Profile
-
-            path = H.fetch_checkpoint("madebyollin/sdxl-vae-fp16-fix", "sdxl_vae.safetensors", host_subdirs=("VAE",))
-            cls.vae = H.load_vae(path)
-            cls.profile = Profile(width=(256, 384, 384), height=(256, 384, 384), batch=(1, 1, 1), tokens=(75, 75, 75))
-            cls.arch, cls.record = H.load_or_build_vae(cls.vae, "gpu-test-sdxl-vae", cls.profile)
-        except BaseException:
-            cls._store_ctx.__exit__(None, None, None)
-            H.cleanup_gpu()
-            raise
+        H.setup_vae_case(
+            cls, "sdxl-vae", "madebyollin/sdxl-vae-fp16-fix", "sdxl_vae.safetensors", "gpu-test-sdxl-vae",
+            dict(width=(256, 384, 384), height=(256, 384, 384), batch=(1, 1, 1), tokens=(75, 75, 75)),
+        )
 
     @classmethod
     def tearDownClass(cls):
-        H.cleanup_gpu()
-        cls._store_ctx.__exit__(None, None, None)
+        H.teardown_case(cls)
 
     def test_whole_decode_and_encode_parity(self):
         from trt_unet import arch as arch_mod
@@ -126,25 +115,14 @@ class TestSdxlVaeGPU(unittest.TestCase):
 class TestWanVaeGPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        H.require_gpu(min_sm=75, need_host=True)
-        cls._store_ctx = H.isolated_store("wan-vae")
-        cls._store_ctx.__enter__()
-        try:
-            from trt_unet.profiles import Profile
-
-            path = H.fetch_checkpoint("circlestone-labs/Anima", "split_files/vae/qwen_image_vae.safetensors", host_subdirs=("VAE",))
-            cls.vae = H.load_vae(path)
-            cls.profile = Profile(width=(256, 384, 384), height=(256, 384, 384), batch=(1, 1, 1), tokens=(75, 75, 75))
-            cls.arch, cls.record = H.load_or_build_vae(cls.vae, "gpu-test-wan-vae", cls.profile)
-        except BaseException:
-            cls._store_ctx.__exit__(None, None, None)
-            H.cleanup_gpu()
-            raise
+        H.setup_vae_case(
+            cls, "wan-vae", "circlestone-labs/Anima", "split_files/vae/qwen_image_vae.safetensors", "gpu-test-wan-vae",
+            dict(width=(256, 384, 384), height=(256, 384, 384), batch=(1, 1, 1), tokens=(75, 75, 75)),
+        )
 
     @classmethod
     def tearDownClass(cls):
-        H.cleanup_gpu()
-        cls._store_ctx.__exit__(None, None, None)
+        H.teardown_case(cls)
 
     def test_whole_and_halo_strip_decode_encode_parity(self):
         from trt_unet import arch as arch_mod
@@ -193,25 +171,15 @@ class TestWanVaeGPU(unittest.TestCase):
 class TestFlux2VaeGPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        H.require_gpu(min_sm=75, need_host=True)
-        cls._store_ctx = H.isolated_store("flux2-vae")
-        cls._store_ctx.__enter__()
-        try:
-            from trt_unet.profiles import Profile
-
-            path = H.fetch_checkpoint("Comfy-Org/MOSS-Image", "vae/flux2-vae.safetensors", host_subdirs=("VAE",))
-            cls.vae = H.load_vae(path)
-            cls.profile = Profile(width=(256, 256, 256), height=(256, 256, 256), batch=(1, 1, 1), tokens=(75, 75, 75))
-            cls.arch, cls.record = H.load_or_build_vae(cls.vae, "gpu-test-flux2-vae", cls.profile, build_strips=False)
-        except BaseException:
-            cls._store_ctx.__exit__(None, None, None)
-            H.cleanup_gpu()
-            raise
+        H.setup_vae_case(
+            cls, "flux2-vae", "Comfy-Org/MOSS-Image", "vae/flux2-vae.safetensors", "gpu-test-flux2-vae",
+            dict(width=(256, 256, 256), height=(256, 256, 256), batch=(1, 1, 1), tokens=(75, 75, 75)),
+            build_strips=False,
+        )
 
     @classmethod
     def tearDownClass(cls):
-        H.cleanup_gpu()
-        cls._store_ctx.__exit__(None, None, None)
+        H.teardown_case(cls)
 
     def test_whole_decode_and_encode_parity(self):
         from trt_unet import arch as arch_mod

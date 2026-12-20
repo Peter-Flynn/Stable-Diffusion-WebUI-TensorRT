@@ -29,39 +29,18 @@ def _run_pt_unet(patcher, x, t, ctx, y, *, control=None, shallow_deep=None):
 class TestSdxlUnetGPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        H.require_gpu(min_sm=75, need_host=True)
-        cls._store_ctx = H.isolated_store("sdxl-unet-fp16")
-        cls._store_ctx.__enter__()
-        try:
-            from trt_unet import common
-            from trt_unet.build import quant
-            from trt_unet.engine.weights import EffectiveWeights
-            from trt_unet.profiles import Profile
-            from trt_unet.runtime import feeds, trt_model
-
-            ckpt = H.fetch_checkpoint(
-                "stabilityai/stable-diffusion-xl-base-1.0",
-                "sd_xl_base_1.0.safetensors",
-                host_subdirs=("Stable-diffusion",),
-            )
-            cls.sd_model, cls.patcher, cls.arch = H.load_diffusion_patcher(ckpt, unet_prefix="model.diffusion_model.")
-            # Dynamic 384..512 (48x48..64x64 latents) exercises TRT 11 dynamic GroupNorm and B=1/B=2 alternation fast.
-            cls.profile = Profile(width=(384, 512, 512), height=(384, 512, 512), batch=(1, 1, 1), tokens=(75, 75, 75))
-            cls.record = H.load_or_build_engine(cls.arch, cls.patcher, cls.profile, quant.FP16, need_shallow=True)
-            cls.trt_model = trt_model.model_for(cls.record)
-            cls.trt_model.weights = EffectiveWeights(cls.patcher)
-            cls.trt_model.want_shallow = True
-            common.register(cls.trt_model)
-            cls.feed_builder = feeds.FeedBuilder(cls.arch, cls.patcher.model.diffusion_model, None, cls.record)
-        except BaseException:
-            cls._store_ctx.__exit__(None, None, None)
-            H.cleanup_gpu()
-            raise
+        # Dynamic 384..512 (48x48..64x64 latents) exercises TRT 11 dynamic GroupNorm and B=1/B=2 alternation fast.
+        H.setup_engine_case(
+            cls, "sdxl-unet-fp16",
+            "stabilityai/stable-diffusion-xl-base-1.0", "sd_xl_base_1.0.safetensors",
+            dict(width=(384, 512, 512), height=(384, 512, 512), batch=(1, 1, 1), tokens=(75, 75, 75)),
+            "fp16", min_sm=75, host_subdirs=("Stable-diffusion",), unet_prefix="model.diffusion_model.",
+            need_shallow=True, want_shallow=True,
+        )
 
     @classmethod
     def tearDownClass(cls):
-        H.cleanup_gpu()
-        cls._store_ctx.__exit__(None, None, None)
+        H.teardown_case(cls)
 
     def _make_inputs(self, b: int, hw: int, seed: int):
         dev = self.trt_model.load_device
@@ -178,38 +157,17 @@ class TestSdxlUnetGPU(unittest.TestCase):
 class TestSdxlUnetFp8GPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        H.require_gpu(min_sm=89, need_host=True)
-        cls._store_ctx = H.isolated_store("sdxl-unet-fp8")
-        cls._store_ctx.__enter__()
-        try:
-            from trt_unet import common
-            from trt_unet.build import quant
-            from trt_unet.engine.weights import EffectiveWeights
-            from trt_unet.profiles import Profile
-            from trt_unet.runtime import feeds, trt_model
-
-            ckpt = H.fetch_checkpoint(
-                "stabilityai/stable-diffusion-xl-base-1.0",
-                "sd_xl_base_1.0.safetensors",
-                host_subdirs=("Stable-diffusion",),
-            )
-            cls.sd_model, cls.patcher, cls.arch = H.load_diffusion_patcher(ckpt, unet_prefix="model.diffusion_model.")
-            cls.profile = Profile(width=(256, 256, 256), height=(256, 256, 256), batch=(1, 1, 1), tokens=(75, 75, 75))
-            cls.record = H.load_or_build_engine(cls.arch, cls.patcher, cls.profile, quant.FP8, need_shallow=False)
-            cls.trt_model = trt_model.model_for(cls.record)
-            cls.trt_model.weights = EffectiveWeights(cls.patcher)
-            cls.trt_model.want_shallow = False
-            common.register(cls.trt_model)
-            cls.feed_builder = feeds.FeedBuilder(cls.arch, cls.patcher.model.diffusion_model, None, cls.record)
-        except BaseException:
-            cls._store_ctx.__exit__(None, None, None)
-            H.cleanup_gpu()
-            raise
+        H.setup_engine_case(
+            cls, "sdxl-unet-fp8",
+            "stabilityai/stable-diffusion-xl-base-1.0", "sd_xl_base_1.0.safetensors",
+            dict(width=(256, 256, 256), height=(256, 256, 256), batch=(1, 1, 1), tokens=(75, 75, 75)),
+            "fp8", min_sm=89, host_subdirs=("Stable-diffusion",), unet_prefix="model.diffusion_model.",
+            need_shallow=False, want_shallow=False,
+        )
 
     @classmethod
     def tearDownClass(cls):
-        H.cleanup_gpu()
-        cls._store_ctx.__exit__(None, None, None)
+        H.teardown_case(cls)
 
     def test_fp8_quantized_refit_and_parity(self):
         dev = self.trt_model.load_device

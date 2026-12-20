@@ -19,40 +19,17 @@ def _run_pt_dit(patcher, fn):
 class TestAnimaDitGPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        H.require_gpu(min_sm=80, need_host=True)
-        cls._store_ctx = H.isolated_store("anima-bf16")
-        cls._store_ctx.__enter__()
-        try:
-            from trt_unet import common
-            from trt_unet.build import quant
-            from trt_unet.dit import specs as dit_specs
-            from trt_unet.engine.weights import EffectiveWeights
-            from trt_unet.profiles import Profile
-            from trt_unet.runtime import feeds, trt_model
-
-            ckpt = H.fetch_checkpoint(
-                "circlestone-labs/Anima",
-                "split_files/diffusion_models/anima-base-v1.0.safetensors",
-                host_subdirs=("Stable-diffusion", "diffusion_models"),
-            )
-            cls.sd_model, cls.patcher, cls.arch = H.load_diffusion_patcher(ckpt)
-            cls.spec = dit_specs.spec_for(cls.arch.kind)
-            # 256x256 (32x32 latent -> 256 patch tokens; Edit Mode T=2 -> 512 tokens) compiles 2-3x faster with full coverage.
-            cls.profile = Profile(width=(256, 256, 256), height=(256, 256, 256), batch=(1, 1, 1), tokens=(16, 16, 16))
-            cls.record = H.load_or_build_engine(cls.arch, cls.patcher, cls.profile, quant.BF16)
-            cls.trt_model = trt_model.model_for(cls.record)
-            cls.trt_model.weights = EffectiveWeights(cls.patcher)
-            common.register(cls.trt_model)
-            cls.feed_builder = feeds.FeedBuilder(cls.arch, cls.patcher.model.diffusion_model, cls.spec, cls.record)
-        except BaseException:
-            cls._store_ctx.__exit__(None, None, None)
-            H.cleanup_gpu()
-            raise
+        # 256x256 (32x32 latent -> 256 patch tokens; Edit Mode T=2 -> 512 tokens) compiles 2-3x faster with full coverage.
+        H.setup_engine_case(
+            cls, "anima-bf16",
+            "circlestone-labs/Anima", "split_files/diffusion_models/anima-base-v1.0.safetensors",
+            dict(width=(256, 256, 256), height=(256, 256, 256), batch=(1, 1, 1), tokens=(16, 16, 16)),
+            "bf16", min_sm=80, host_subdirs=("Stable-diffusion", "diffusion_models"),
+        )
 
     @classmethod
     def tearDownClass(cls):
-        H.cleanup_gpu()
-        cls._store_ctx.__exit__(None, None, None)
+        H.teardown_case(cls)
 
     def test_bf16_dma_refit_cuda_graph_and_edit_mode_parity(self):
         dev = self.trt_model.load_device
@@ -139,39 +116,16 @@ class TestAnimaDitGPU(unittest.TestCase):
 class TestAnimaDitFp8GPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        H.require_gpu(min_sm=89, need_host=True)
-        cls._store_ctx = H.isolated_store("anima-fp8")
-        cls._store_ctx.__enter__()
-        try:
-            from trt_unet import common
-            from trt_unet.build import quant
-            from trt_unet.dit import specs as dit_specs
-            from trt_unet.engine.weights import EffectiveWeights
-            from trt_unet.profiles import Profile
-            from trt_unet.runtime import feeds, trt_model
-
-            ckpt = H.fetch_checkpoint(
-                "circlestone-labs/Anima",
-                "split_files/diffusion_models/anima-base-v1.0.safetensors",
-                host_subdirs=("Stable-diffusion", "diffusion_models"),
-            )
-            cls.sd_model, cls.patcher, cls.arch = H.load_diffusion_patcher(ckpt)
-            cls.spec = dit_specs.spec_for(cls.arch.kind)
-            cls.profile = Profile(width=(256, 256, 256), height=(256, 256, 256), batch=(1, 1, 1), tokens=(16, 16, 16))
-            cls.record = H.load_or_build_engine(cls.arch, cls.patcher, cls.profile, quant.FP8)
-            cls.trt_model = trt_model.model_for(cls.record)
-            cls.trt_model.weights = EffectiveWeights(cls.patcher)
-            common.register(cls.trt_model)
-            cls.feed_builder = feeds.FeedBuilder(cls.arch, cls.patcher.model.diffusion_model, cls.spec, cls.record)
-        except BaseException:
-            cls._store_ctx.__exit__(None, None, None)
-            H.cleanup_gpu()
-            raise
+        H.setup_engine_case(
+            cls, "anima-fp8",
+            "circlestone-labs/Anima", "split_files/diffusion_models/anima-base-v1.0.safetensors",
+            dict(width=(256, 256, 256), height=(256, 256, 256), batch=(1, 1, 1), tokens=(16, 16, 16)),
+            "fp8", min_sm=89, host_subdirs=("Stable-diffusion", "diffusion_models"),
+        )
 
     @classmethod
     def tearDownClass(cls):
-        H.cleanup_gpu()
-        cls._store_ctx.__exit__(None, None, None)
+        H.teardown_case(cls)
 
     def test_fp8_quantized_refit_parity(self):
         dev = self.trt_model.load_device
@@ -191,42 +145,22 @@ class TestAnimaDitFp8GPU(unittest.TestCase):
 class TestMossDitGPU(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        H.require_gpu(min_sm=80, need_host=True)
-        cls._store_ctx = H.isolated_store("moss-int8-bf16")
-        cls._store_ctx.__enter__()
-        try:
-            from trt_unet import common
-            from trt_unet.build import quant
-            from trt_unet.dit import specs as dit_specs
-            from trt_unet.engine.weights import EffectiveWeights
-            from trt_unet.profiles import Profile
-            from trt_unet.runtime import feeds, trt_model
-
-            ckpt = H.fetch_checkpoint(
-                "Comfy-Org/MOSS-Image",
-                "diffusion_models/moss_image_sft_int8_convrot.safetensors",
-                host_subdirs=("Stable-diffusion", "diffusion_models"),
-            )
-            cls.sd_model, cls.patcher, cls.arch = H.load_diffusion_patcher(ckpt)
-            cls.spec = dit_specs.spec_for(cls.arch.kind)
-            cls.profile = Profile(width=(256, 256, 256), height=(256, 256, 256), batch=(1, 1, 1), tokens=(16, 16, 16))
-            cls.record = H.load_or_build_engine(cls.arch, cls.patcher, cls.profile, quant.BF16)
-            cls.trt_model = trt_model.model_for(cls.record)
-            cls.trt_model.weights = EffectiveWeights(cls.patcher)
-            common.register(cls.trt_model)
-            cls.feed_builder = feeds.FeedBuilder(cls.arch, cls.patcher.model.diffusion_model, cls.spec, cls.record)
-        except BaseException:
-            cls._store_ctx.__exit__(None, None, None)
-            H.cleanup_gpu()
-            raise
+        H.setup_engine_case(
+            cls, "moss-int8-bf16",
+            "Comfy-Org/MOSS-Image", "diffusion_models/moss_image_sft_int8_convrot.safetensors",
+            dict(width=(256, 256, 256), height=(256, 256, 256), batch=(1, 1, 1), tokens=(16, 16, 16)),
+            "bf16", min_sm=80, host_subdirs=("Stable-diffusion", "diffusion_models"),
+        )
 
     @classmethod
     def tearDownClass(cls):
-        H.cleanup_gpu()
-        cls._store_ctx.__exit__(None, None, None)
+        H.teardown_case(cls)
 
     def test_int8_convrot_refit_slg_and_ref_kv_edit_parity(self):
-        from backend.args import dynamic_args
+        try:
+            from backend.args import dynamic_args
+        except ImportError as e:
+            self.skipTest(f"MOSS-Image ref_kv Edit test requires Forge Neo host: {e}")
 
         dev = self.trt_model.load_device
         stream = torch.cuda.current_stream(dev).cuda_stream

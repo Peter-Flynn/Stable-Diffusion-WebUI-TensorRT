@@ -29,6 +29,7 @@ _BUILD_SRC_FILES = (
     "trt_unet/build/quant.py",
     "trt_unet/dit/models.py",
     "trt_unet/dit/specs.py",
+    "trt_unet/engine/staging.py",
     "trt_unet/speed/dit_math.py",
     "trt_unet/speed/fresh.py",
     "trt_unet/speed/unet.py",
@@ -92,7 +93,7 @@ def find_host_dir() -> str:
     for cand in candidates:
         if not cand or not os.path.isdir(cand):
             continue
-        if os.path.isdir(os.path.join(cand, "backend")) or os.path.isdir(os.path.join(cand, "ldm_patched")):
+        if any(os.path.isdir(os.path.join(cand, d)) for d in ("backend", "ldm_patched", "comfy")):
             _HOST_DIR = os.path.abspath(cand)
             return _HOST_DIR
     return ""
@@ -222,6 +223,8 @@ def boot_host() -> str:
             import backend.memory_management  # noqa: F401
         elif os.path.isdir(os.path.join(host, "ldm_patched")):
             import ldm_patched.modules.model_management  # noqa: F401
+        elif os.path.isdir(os.path.join(host, "comfy")):
+            import comfy.model_management  # noqa: F401
     finally:
         sys.argv = orig_argv
     _HOST_BOOTED = True
@@ -359,6 +362,15 @@ def _set_shared_model(*, unet=None, vae=None):
     return sd_model
 
 
+def _import_reforge(name: str):
+    import importlib
+
+    for pkg in ("ldm_patched.modules", "comfy"):
+        with contextlib.suppress(ImportError):
+            return importlib.import_module(f"{pkg}.{name}")
+    raise ImportError(f"Could not import {name} from ldm_patched.modules or comfy")
+
+
 def load_vae(path: str):
     boot_host()
     from trt_unet import compat
@@ -389,9 +401,8 @@ def load_vae(path: str):
             vae = VAE(model=mod)
     else:
         from safetensors.torch import load_file
-        from ldm_patched.modules.sd import VAE
 
-        vae = VAE(sd=load_file(path, device="cpu"))
+        vae = _import_reforge("sd").VAE(sd=load_file(path, device="cpu"))
     _set_shared_model(vae=vae)
     return vae
 
@@ -436,8 +447,8 @@ def load_diffusion_patcher(path: str, *, unet_prefix: str = None):
         )
     else:
         from safetensors import safe_open
-        from ldm_patched.modules import sd as ldm_sd
 
+        ldm_sd = _import_reforge("sd")
         sd = {}
         with safe_open(path, framework="pt", device="cpu") as f:
             for k in f.keys():
@@ -462,7 +473,7 @@ def load_lora_into_patcher(patcher, lora_path: str, strength: float = 1.0):
     if compat.is_neo():
         from backend.patcher import lora as lora_mod
     else:
-        from ldm_patched.modules import lora as lora_mod
+        lora_mod = _import_reforge("lora")
     key_map = lora_mod.model_lora_keys_unet(patcher.model, {})
     loaded = lora_mod.load_lora(lora_sd, key_map)
     if isinstance(loaded, tuple):
@@ -491,6 +502,79 @@ def cleanup_gpu():
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+
+
+def setup_engine_case(
+    cls,
+    cache_key: str,
+    repo_id: str,
+    filename: str,
+    profile_kw: dict,
+    precision: str,
+    *,
+    min_sm: int = 75,
+    host_subdirs=(),
+    unet_prefix: str = None,
+    need_shallow: bool = False,
+    want_shallow: bool = None,
+):
+    require_gpu(min_sm=min_sm, need_host=True)
+    cls._store_ctx = isolated_store(cache_key)
+    cls._store_ctx.__enter__()
+    try:
+        from trt_unet import common
+        from trt_unet.dit import specs as dit_specs
+        from trt_unet.engine.weights import EffectiveWeights
+        from trt_unet.profiles import Profile
+        from trt_unet.runtime import feeds, trt_model
+
+        ckpt = fetch_checkpoint(repo_id, filename, host_subdirs=host_subdirs)
+        cls.sd_model, cls.patcher, cls.arch = load_diffusion_patcher(ckpt, unet_prefix=unet_prefix)
+        cls.spec = dit_specs.spec_for(cls.arch.kind) if cls.arch.is_dit else None
+        cls.profile = Profile(**profile_kw)
+        cls.record = load_or_build_engine(cls.arch, cls.patcher, cls.profile, precision, need_shallow=need_shallow)
+        cls.trt_model = trt_model.model_for(cls.record)
+        cls.trt_model.weights = EffectiveWeights(cls.patcher)
+        if want_shallow is not None:
+            cls.trt_model.want_shallow = want_shallow
+        common.register(cls.trt_model)
+        cls.feed_builder = feeds.FeedBuilder(cls.arch, cls.patcher.model.diffusion_model, cls.spec, cls.record)
+    except BaseException:
+        cls._store_ctx.__exit__(None, None, None)
+        cleanup_gpu()
+        raise
+
+
+def setup_vae_case(
+    cls,
+    cache_key: str,
+    repo_id: str,
+    filename: str,
+    arch_id: str,
+    profile_kw: dict,
+    *,
+    min_sm: int = 75,
+    build_strips: bool = True,
+):
+    require_gpu(min_sm=min_sm, need_host=True)
+    cls._store_ctx = isolated_store(cache_key)
+    cls._store_ctx.__enter__()
+    try:
+        from trt_unet.profiles import Profile
+
+        path = fetch_checkpoint(repo_id, filename, host_subdirs=("VAE",))
+        cls.vae = load_vae(path)
+        cls.profile = Profile(**profile_kw)
+        cls.arch, cls.record = load_or_build_vae(cls.vae, arch_id, cls.profile, build_strips=build_strips)
+    except BaseException:
+        cls._store_ctx.__exit__(None, None, None)
+        cleanup_gpu()
+        raise
+
+
+def teardown_case(cls):
+    cleanup_gpu()
+    cls._store_ctx.__exit__(None, None, None)
 
 
 def assert_parity(tc: unittest.TestCase, ref: torch.Tensor, tst: torch.Tensor, *, cos_min: float = 0.995, mae_max: float = 0.05, label: str = ""):

@@ -52,6 +52,8 @@ class TestQuantAndWeights(unittest.TestCase):
             p100_no = quant.supported_precisions((10, 0))
             self.assertNotIn(quant.FP4, p100_no)
             self.assertNotIn(quant.MXFP8, p100_no)
+        self.assertFalse(quant.CheckpointQuantInfo(total=10, counts={quant.FP8: 10}, native_counts={quant.FP8: (0, 10)}).is_native_passthrough(quant.FP8))
+        self.assertTrue(quant.CheckpointQuantInfo(total=10, counts={quant.FP8: 10}, native_counts={quant.FP8: (9, 10)}).is_native_passthrough(quant.FP8))
 
     def test_pack_fp4_and_quantize_for_refit(self):
         vals = torch.tensor([[0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]])
@@ -114,7 +116,7 @@ class TestQuantAndWeights(unittest.TestCase):
         self.assertAlmostEqual(stats["0.weight"], float(x.abs().max().item()), places=5)
 
     def test_effective_weights_lora_and_keep_act_scales(self):
-        lin = torch.nn.Linear(8, 8, bias=False)
+        lin = torch.nn.Linear(8, 8, bias=True)
         dm = torch.nn.Module()
         dm.proj = lin
         u = torch.randn(8, 2) * 0.1
@@ -126,6 +128,8 @@ class TestQuantAndWeights(unittest.TestCase):
             weight_wrapper_patches={},
         )
         ew = weights.EffectiveWeights(patcher)
+        self.assertIn("proj.weight", ew.weight_modules)
+        self.assertNotIn("proj.bias", ew.weight_modules)
         self.assertTrue(ew.has("proj.weight"))
         self.assertTrue(ew.is_patched("proj.weight"))
         ref = lin.weight.data + 0.5 * (u @ dn)

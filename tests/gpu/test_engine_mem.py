@@ -10,7 +10,6 @@ class TestEngineMemoryGPU(unittest.TestCase):
         H.require_gpu(min_sm=75, need_host=False)
 
     def test_other_tensorrt_and_allocator_refit_pool(self):
-        from trt_unet import common
         from trt_unet.engine import gpu, runner
 
         self.assertEqual(runner.other_tensorrt(), "")

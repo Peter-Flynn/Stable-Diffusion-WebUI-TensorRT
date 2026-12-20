@@ -77,6 +77,7 @@ class TestRuntimeAndStack(unittest.TestCase):
             "runtime.trt_model", "runtime.torch_fallback", "runtime.sampling", "runtime.hooks",
         }))
         self.assertNotIn("runtime.hooks", _rel_imports("runtime", "sampling"))
+        self.assertFalse(any(imp.startswith("runtime") for imp in _rel_imports("speed", "bcv")))
 
         # Hard constraints: builder.py never imports torch, and all trt_unet/**/__init__.py stay empty.
         with open(os.path.join(TRT_DIR, "build", "builder.py"), encoding="utf-8") as f:
@@ -286,6 +287,63 @@ class TestRuntimeAndStack(unittest.TestCase):
         self.assertNotEqual(k_plain, k_ctrl)
         self.assertEqual(k_ctrl[-1], "ctrl")
 
+        # _dit_sigma_for must retain a strong ref (preventing ABA reuse across steps) and invalidate on in-place mutation.
+        ps = sampling.Pass.__new__(sampling.Pass)
+        ps._dit_sigma_cache = None
+        ps.dit_speed = types.SimpleNamespace(predictor="eps")
+        t_dev = torch.tensor([1.0], dtype=torch.bfloat16)
+        seen = []
+        for i in range(20):
+            s_step = torch.tensor([float(20 - i)], dtype=torch.bfloat16)
+            ps._apply_sigma = s_step
+            seen.append(float(ps._dit_sigma_for(t_dev, 1).item()))
+            del s_step
+        self.assertEqual(seen, [float(20 - i) for i in range(20)])
+        s_mut = torch.tensor([5.0], dtype=torch.bfloat16)
+        ps._apply_sigma = s_mut
+        self.assertEqual(float(ps._dit_sigma_for(t_dev, 1).item()), 5.0)
+        s_mut.fill_(2.5)
+        self.assertEqual(float(ps._dit_sigma_for(t_dev, 1).item()), 2.5)
+
+        # UNet ShSLG HF adds identical zero-DC cond delta to both cond and uncond rows (batched B=2 and split B=1).
+        torch.manual_seed(5)
+        out2 = torch.randn(2, 2, 8, 8)
+        deep2 = torch.randn(2, 2, 8, 8)
+        rec_b2 = types.SimpleNamespace(profile_shapes=[{"sample": [[2, 2, 8, 8]] * 3, "encoder_hidden_states": [[2, 1, 4]] * 3}])
+        ps.arch = sdxl
+        ps.module = types.SimpleNamespace(out_channels=2)
+        ps.model = types.SimpleNamespace(
+            load_device=torch.device("cpu"),
+            shallow_loaded=True,
+            shallow=types.SimpleNamespace(infer=lambda sh_in, prof, stream: {"latent": sh_in["deep"] * 0.5}),
+        )
+        ps.shallow_checked = set()
+        ps._eval_id = 1
+        ps._bcv_shslg_w = 0.45
+        ps._bcv_shslg_calls = 0
+        ps._bcv_shslg_disabled = False
+        ps.bcv_shslg_needed = True
+        ps._shslg_tables = torch.zeros(4)
+        ps._shslg_consts = {}
+        ps._shslg_stash = None
+        ps._shslg_skip_eval = -1
+        t2, ctx2 = torch.tensor([1.0, 1.0]), torch.zeros(2, 1, 4)
+        res_b2 = ps._apply_bcv_shslg(out2, deep2, {"sample": out2}, out2, t2, ctx2, None, 2, 8, 8, 1, rec_b2, 0, 2, [0, 1], 0, "k")
+        self.assertFalse(torch.allclose(res_b2[0], out2[0]))
+        self.assertTrue(torch.allclose(res_b2[0] - res_b2[1], out2[0] - out2[1], atol=1e-5))
+        self.assertTrue(torch.allclose(res_b2.mean(dim=(-2, -1)), out2.mean(dim=(-2, -1)), atol=1e-5))
+
+        res_c = ps._apply_bcv_shslg(out2[:1], deep2[:1], {"sample": out2[:1]}, out2[:1], t2[:1], ctx2[:1], None, 1, 8, 8, 1, rec_b2, 0, 1, [0], 0, "k")
+        res_u = ps._apply_bcv_shslg(out2[1:], deep2[1:], {"sample": out2[1:]}, out2[1:], t2[1:], ctx2[1:], None, 1, 8, 8, 1, rec_b2, 0, 1, [1], 0, "k")
+        self.assertTrue(torch.allclose(res_c, res_b2[:1], atol=1e-5))
+        self.assertTrue(torch.allclose(res_u, res_b2[1:], atol=1e-5))
+
+        ps._disable_bcv_shslg()
+        self.assertTrue(ps._bcv_shslg_disabled and not ps.bcv_shslg_needed and ps._bcv_shslg_w == 0.0)
+        self.assertIsNone(ps._shslg_tables)
+        self.assertIsNone(ps._shslg_stash)
+        self.assertEqual(ps._shslg_consts, {})
+
     def test_torch_fallback_async_offload_detection_and_wrapper(self):
         def bad_cbw(s, x):
             _ = mm.get_offload_stream()
@@ -341,6 +399,37 @@ class TestRuntimeAndStack(unittest.TestCase):
         self.assertIn("building", snap)
         qw = api.quant_warning_state(sm=(8, 9), total_vram=24 << 30)
         self.assertEqual(qw["visible"], False)
+
+        # Queued UI builds waiting behind queue_lock past _PENDING_TTL must still accept cancel_build().
+        import sys
+        import threading
+        import time
+        import trt_unet.build as build_pkg
+
+        lock = threading.Lock()
+        cq = types.ModuleType("modules.call_queue")
+        cq.queue_lock = lock
+        fake_export = types.ModuleType("trt_unet.build.export")
+        fake_export.CANCEL = threading.Event()
+        prev_pending = api._pending_until
+        prev_cancelling = api._build_state.get("cancelling", False)
+        had_attr = hasattr(build_pkg, "export")
+        prev_attr = getattr(build_pkg, "export", None)
+        try:
+            with mock.patch.dict(sys.modules, {"modules.call_queue": cq, "trt_unet.build.export": fake_export}):
+                build_pkg.export = fake_export
+                api._pending_until = time.monotonic() - 10.0
+                api._build_state["cancelling"] = False
+                with lock:
+                    api.cancel_build()
+                self.assertTrue(fake_export.CANCEL.is_set() and api._build_state["cancelling"])
+        finally:
+            api._pending_until = prev_pending
+            api._build_state["cancelling"] = prev_cancelling
+            if had_attr:
+                build_pkg.export = prev_attr
+            elif hasattr(build_pkg, "export"):
+                delattr(build_pkg, "export")
 
 
 if __name__ == "__main__":
