@@ -158,28 +158,40 @@ def make_fig2b_empirical_spectra(part1_dir: str, out_pdf: str, out_png: str):
         print("No empirical spectral traces found in", part1_dir)
         return
 
-    fig, axes = plt.subplots(1, len(panels), figsize=(6.2, 3.0), dpi=220, sharey=True)
+    # Native 1:1 display size matching 0.55\linewidth (~3.70 in) and Fig 2a rendered height
+    fig, axes = plt.subplots(1, len(panels), figsize=(3.75, 2.68), dpi=240, sharey=True)
     if len(panels) == 1:
         axes = [axes]
     rings = np.arange(16)
-    for ax, (title, rv, rs) in zip(axes, panels):
+    short_titles = ["Juggernaut-XL (UNet 14st)", "MOSS-Image (DiT 16st)"]
+    for p_i, (ax, (title, rv, rs)) in enumerate(zip(axes, panels)):
         ax.axvspan(-0.5, 2.5, color="#F1F5F9", zorder=0, label="LF Locked ($k<3$)")
-        ax.axhline(1.0, color="#64748B", lw=1.1, ls="--", zorder=1, label="Forward Marginal ($1.0$)")
-        ax.plot(rings, rv, color=RED, marker="o", ms=3.8, lw=1.8, label="Vanilla Reverse", zorder=3)
-        ax.plot(rings, rs, color=TEAL, marker="s", ms=3.8, lw=1.9, label="SSSI (Ours)", zorder=4)
-        ax.fill_between(rings[3:], rv[3:], rs[3:], color="#99F6E4", alpha=0.35, zorder=2)
-        ax.set_title(title, fontsize=8.4, fontweight="bold", color=SLATE, pad=5)
-        ax.set_xlabel("Radial Fourier Ring Index $k$", fontsize=8.2, color=SLATE)
+        ax.axhline(1.0, color="#64748B", lw=1.0, ls="--", zorder=1, label="Forward Marginal ($1.0$)")
+        ax.plot(rings, rv, color=RED, marker="o", ms=3.0, lw=1.45, label="Vanilla Reverse", zorder=3)
+        ax.plot(rings, rs, color=TEAL, marker="s", ms=3.0, lw=1.55, label="SSSI (Ours)", zorder=4)
+        ax.fill_between(rings[3:], rv[3:], rs[3:], color="#99F6E4", alpha=0.40, zorder=2)
+        ax.set_title(short_titles[p_i] if p_i < len(short_titles) else title, fontsize=7.6, fontweight="bold", color=SLATE, pad=4)
         ax.set_xticks([0, 3, 6, 9, 12, 15])
-        ax.grid(True, axis="y", color="#E2E8F0", lw=0.6)
+        ax.tick_params(labelsize=6.8)
+        ax.grid(True, axis="y", color="#E2E8F0", lw=0.55)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-    axes[0].set_ylabel(r"Power Ratio $E_{\mathrm{rev}}(k) / E_{\mathrm{fwd}}(k)$", fontsize=8.2, color=SLATE)
-    axes[-1].legend(fontsize=7.0, frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="lower left")
-    fig.tight_layout(pad=0.3)
+        if p_i == 0:
+            ax.annotate("~18% deficit", xy=(9.5, float(rv[9])), xytext=(4.5, 0.858),
+                        fontsize=6.6, color=RED, fontweight="bold",
+                        arrowprops=dict(arrowstyle="->", color=RED, lw=0.8))
+        elif p_i == 1:
+            ax.annotate("~3–4% deficit", xy=(9.0, float(rv[9])), xytext=(4.8, 0.905),
+                        fontsize=6.6, color=RED, fontweight="bold",
+                        arrowprops=dict(arrowstyle="->", color=RED, lw=0.8))
+    axes[0].set_ylabel(r"Power Ratio $E_{\mathrm{rev}}(k)/E_{\mathrm{fwd}}(k)$", fontsize=7.4, color=SLATE)
+    axes[-1].legend(fontsize=6.2, frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="lower left", handlelength=1.4, borderpad=0.35, labelspacing=0.25)
+    fig.supxlabel("Radial Fourier Ring Index $k$", fontsize=7.4, color=SLATE, y=0.02)
+    fig.subplots_adjust(left=0.14, right=0.99, top=0.91, bottom=0.17, wspace=0.08)
     os.makedirs(os.path.dirname(out_pdf), exist_ok=True)
-    fig.savefig(out_pdf, bbox_inches="tight")
-    fig.savefig(out_png, bbox_inches="tight", dpi=220)
+    fig.savefig(out_pdf, bbox_inches="tight", pad_inches=0.03)
+    if out_png:
+        fig.savefig(out_png, bbox_inches="tight", pad_inches=0.03, dpi=240)
     plt.close(fig)
     print("Wrote empirical spectral figure:", out_pdf)
 
@@ -261,10 +273,11 @@ def make_fig5_sampler_sweep(part1_dir: str, out_pdf: str, out_png: str):
 
     from matplotlib.gridspec import GridSpec
 
-    fig = plt.figure(figsize=(6.7, 5.15), dpi=240)
-    outer = GridSpec(2, 1, figure=fig, height_ratios=[1.30, 1.0], hspace=0.28)
+    fig = plt.figure(figsize=(6.7, 4.75), dpi=240)
 
-    # Top (a): 2x4 native-pixel 1:1 crops (360x235 framing full forehead, brows, and eyes)
+    # Top (a): 2x4 native-pixel 1:1 crops aligned cleanly across full textwidth
+    fig.text(0.51, 0.982, "(a) Visual Convergence Across Step Counts & Samplers (Juggernaut-XL-v9, 1:1 Crops)",
+             fontsize=8.2, fontweight="bold", color=SLATE, ha="center", va="top")
     crop_box = (240, 230, 600, 465)
     cols = [
         ("Euler a (12 st)", "juggernaut/sweep_euler_a_12st_vanilla.png", "juggernaut/sweep_euler_a_12st_sssi.png"),
@@ -272,7 +285,7 @@ def make_fig5_sampler_sweep(part1_dir: str, out_pdf: str, out_png: str):
         ("Euler a (50 st)", "juggernaut/sweep_euler_a_50st_vanilla.png", "juggernaut/sweep_euler_a_50st_sssi.png"),
         ("Euler ODE (12 st)", "juggernaut/sweep_euler_12st_vanilla.png", "juggernaut/sweep_euler_12st_sssi.png"),
     ]
-    gs_top = outer[0].subgridspec(2, 4, wspace=0.05, hspace=0.05)
+    gs_top = GridSpec(2, 4, figure=fig, left=0.055, right=0.99, top=0.922, bottom=0.558, wspace=0.035, hspace=0.045)
     for c_idx, (title, p_van, p_sssi) in enumerate(cols):
         for r_idx, (path, rlbl, rcol) in enumerate([(p_van, "Vanilla", RED), (p_sssi, "SSSI (Ours)", TEAL)]):
             ax = fig.add_subplot(gs_top[r_idx, c_idx])
@@ -282,44 +295,55 @@ def make_fig5_sampler_sweep(part1_dir: str, out_pdf: str, out_png: str):
             ax.set_yticks([])
             for sp in ax.spines.values():
                 sp.set_edgecolor(rcol if r_idx == 1 else "#CBD5E1")
-                sp.set_linewidth(1.15 if r_idx == 1 else 0.7)
+                sp.set_linewidth(1.25 if r_idx == 1 else 0.75)
             if r_idx == 0:
-                ax.set_title(title, fontsize=8.0, fontweight="bold", color=SLATE, pad=4.0)
+                ax.set_title(title, fontsize=7.8, fontweight="bold", color=SLATE, pad=3.5)
             if c_idx == 0:
-                ax.set_ylabel(rlbl, fontsize=8.0, fontweight="bold", color=rcol, labelpad=4)
+                ax.set_ylabel(rlbl, fontsize=7.8, fontweight="bold", color=rcol, labelpad=4)
 
-    # Bottom (b): Quantitative HF spectral error vs step count on UNet & Flow DiT
-    gs_bot = outer[1].subgridspec(1, 2, wspace=0.18)
+    # Bottom (b): Quantitative HF spectral error vs step count on UNet & Flow DiT with ONE shared legend
+    fig.text(0.51, 0.510, "(b) Quantitative High-Frequency Spectral Error Decay (Ancestral vs. Deterministic ODE)",
+             fontsize=8.2, fontweight="bold", color=SLATE, ha="center", va="top")
+    gs_bot = GridSpec(1, 2, figure=fig, left=0.085, right=0.99, top=0.352, bottom=0.095, wspace=0.15)
     steps_x = [12, 20, 50]
     specs = [
         ("juggernaut", "Juggernaut-XL-v9 (UNet, CFG 5.0)", "euler_a", "euler"),
         ("moss", "MOSS-Image (5B Flow DiT, CFG 4.0)", "euler_a_rf", "euler"),
     ]
+    legend_handles = None
     for p_idx, (mkey, title, anc_name, ode_name) in enumerate(specs):
         ax = fig.add_subplot(gs_bot[0, p_idx])
         def _vals(sampler, method):
             return [scored[f"sweep:{mkey}:{sampler}:{st}st:{method}"]["metrics"]["spec_err_hf"] for st in steps_x]
 
-        ax.plot(steps_x, _vals(anc_name, "vanilla"), color=RED, ls="--", marker="o", ms=4.5, lw=1.6, label="Ancestral Vanilla")
-        ax.plot(steps_x, _vals(anc_name, "sssi"), color=TEAL, ls="-", marker="s", ms=4.8, lw=1.9, label="Ancestral + SSSI")
-        ax.plot(steps_x, _vals(ode_name, "vanilla"), color=AMBER, ls=":", marker="^", ms=4.5, lw=1.4, label="Euler ODE Vanilla")
-        ax.plot(steps_x, _vals(ode_name, "sssi"), color=NAVY, ls="-.", marker="D", ms=4.0, lw=1.5, label="Euler ODE + SSSI")
+        h1, = ax.plot(steps_x, _vals(anc_name, "vanilla"), color=RED, ls="--", marker="o", ms=4.3, lw=1.6, label="Ancestral Vanilla")
+        h2, = ax.plot(steps_x, _vals(anc_name, "sssi"), color=TEAL, ls="-", marker="s", ms=4.5, lw=1.9, label="Ancestral + SSSI")
+        h3, = ax.plot(steps_x, _vals(ode_name, "vanilla"), color=AMBER, ls=":", marker="^", ms=4.3, lw=1.45, label="Euler ODE Vanilla")
+        h4, = ax.plot(steps_x, _vals(ode_name, "sssi"), color=NAVY, ls="-.", marker="D", ms=3.9, lw=1.55, label="Euler ODE + SSSI")
+        if p_idx == 0:
+            legend_handles = [h1, h2, h3, h4]
 
-        ax.set_title(title, fontsize=8.2, fontweight="bold", color=SLATE, pad=4)
-        ax.set_xlabel("Sampling Steps $N$", fontsize=8.0, color=SLATE)
+        ax.set_title(title, fontsize=7.9, fontweight="bold", color=SLATE, pad=4)
+        ax.set_xlabel("Sampling Steps $N$", fontsize=7.8, color=SLATE)
         ax.set_xticks(steps_x)
-        ax.set_ylim(0.0, 0.35 if p_idx == 0 else 0.24)
+        ax.set_ylim(0.0, 0.35 if p_idx == 0 else 0.23)
         ax.grid(True, axis="y", color="#E2E8F0", lw=0.6)
         ax.spines["top"].set_visible(False)
         ax.spines["right"].set_visible(False)
-        ax.tick_params(labelsize=7.5)
+        ax.tick_params(labelsize=7.3)
         if p_idx == 0:
-            ax.set_ylabel(r"HF Spectral Error $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$ ($\downarrow$)", fontsize=8.0, color=SLATE)
-        ax.legend(fontsize=6.6, frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="upper right")
+            ax.set_ylabel(r"HF Error $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$ ($\downarrow$)", fontsize=7.8, color=SLATE)
+
+    fig.legend(
+        handles=legend_handles, ncol=4, loc="upper center", bbox_to_anchor=(0.53, 0.474),
+        fontsize=7.0, frameon=True, facecolor="white", edgecolor="#CBD5E1",
+        columnspacing=1.2, handlelength=2.1, borderpad=0.35,
+    )
 
     os.makedirs(os.path.dirname(out_pdf), exist_ok=True)
-    fig.savefig(out_pdf, bbox_inches="tight")
-    fig.savefig(out_png, bbox_inches="tight", dpi=240)
+    fig.savefig(out_pdf, bbox_inches="tight", pad_inches=0.04)
+    if out_png:
+        fig.savefig(out_png, bbox_inches="tight", pad_inches=0.04, dpi=240)
     plt.close(fig)
     print("Wrote Figure 5:", out_pdf)
 
@@ -335,33 +359,41 @@ def make_fig6_ablations(part1_dir: str, out_pdf: str, out_png: str):
 
     from matplotlib.gridspec import GridSpec
 
-    fig = plt.figure(figsize=(6.7, 5.0), dpi=240)
-    outer = GridSpec(2, 1, figure=fig, height_ratios=[1.12, 1.0], hspace=0.45)
+    fig = plt.figure(figsize=(6.7, 4.45), dpi=240)
 
-    # Top (a): 5 1:1 crops (360x310) with clean two-line titles & badges (zero overlap)
+    # Top (a): 5 1:1 crops aligned cleanly across full width, with CFG 5 | CFG 9 visual separator
+    fig.text(0.50, 0.980, "(a) Visual Component Ablations — Stein Estimator (CFG 5) & CFG-Safe Guard (CFG 9)",
+             fontsize=8.2, fontweight="bold", color=SLATE, ha="center", va="top")
     crop_box = (240, 210, 600, 520)
     panels = [
         ("Vanilla\n(CFG 5)", "juggernaut/show_photo_fisherman_s42107_vanilla.png", "HF 0.284\nDISTS 0.263", "#94A3B8"),
-        ("Naive $\\|P_k D_c\\|^2$\n(CFG 5)", "juggernaut/abl_naive_est.png", "HF 0.285\nDISTS 0.263", RED),
+        (r"Naive $\Vert P_k D_c \Vert^2$" + "\n(CFG 5)", "juggernaut/abl_naive_est.png", "HF 0.285\nDISTS 0.263", RED),
         ("SSSI Default\n(CFG 5)", "juggernaut/show_photo_fisherman_s42107_sssi.png", "HF 0.119\nDISTS 0.157", TEAL),
         ("Unsafe Direct\n(CFG 9)", "juggernaut/abl_hicfg_unsafe_direct.png", "clip 1.77%\nsat 0.355", RED),
         ("SSSI CFG-Safe\n(CFG 9)", "juggernaut/abl_hicfg_sssi_safe.png", "clip 0.30%\nsat 0.331", NAVY),
     ]
-    gs_top = outer[0].subgridspec(1, 5, wspace=0.10)
-    for i, (title, rel_p, sub, ecol) in enumerate(panels):
-        ax = fig.add_subplot(gs_top[0, i])
+    gs_top = GridSpec(1, 6, figure=fig, width_ratios=[1, 1, 1, 0.16, 1, 1],
+                      left=0.01, right=0.99, top=0.885, bottom=0.585, wspace=0.08)
+    col_map = [0, 1, 2, 4, 5]
+    for idx_p, (title, rel_p, sub, ecol) in enumerate(panels):
+        ax = fig.add_subplot(gs_top[0, col_map[idx_p]])
         im = Image.open(os.path.join(part1_dir, rel_p)).convert("RGB").crop(crop_box)
         ax.imshow(im)
         ax.set_xticks([])
         ax.set_yticks([])
         for sp in ax.spines.values():
             sp.set_edgecolor(ecol)
-            sp.set_linewidth(1.25 if ecol in (TEAL, NAVY, RED) else 0.8)
-        ax.set_title(title, fontsize=7.2, fontweight="bold", color=SLATE, pad=4.0)
-        ax.set_xlabel(sub, fontsize=6.4, color=SLATE, labelpad=3.5)
+            sp.set_linewidth(1.35 if ecol in (TEAL, NAVY, RED) else 0.8)
+        ax.set_title(title, fontsize=7.4, fontweight="bold", color=SLATE, pad=4.0)
+        ax.set_xlabel(sub, fontsize=6.7, color=SLATE, labelpad=3.5)
 
-    # Bottom (b, c, d): 3 quantitative sensitivity panels (Juggernaut UNet + MOSS Flow DiT)
-    gs_bot = outer[1].subgridspec(1, 3, wspace=0.38)
+    # Subtle vertical dashed divider separating CFG 5 (left 3) from CFG 9 (right 2)
+    ax_sep = fig.add_subplot(gs_top[0, 3])
+    ax_sep.axis("off")
+    ax_sep.plot([0.5, 0.5], [0.02, 0.98], color="#CBD5E1", ls="--", lw=1.0, transform=ax_sep.transAxes)
+
+    # Bottom (b, c, d): 3 quantitative sensitivity panels (tight vertical rhythm, aligned right edge)
+    gs_bot = GridSpec(1, 3, figure=fig, left=0.085, right=0.99, top=0.425, bottom=0.105, wspace=0.32)
 
     def _m(key, metric):
         return scored[key]["metrics"][metric]
@@ -386,17 +418,17 @@ def make_fig6_ablations(part1_dir: str, out_pdf: str, out_png: str):
     ax_s.axvline(0.85, color="#94A3B8", ls=":", lw=1.0)
     ax_s.plot(s_vals, [_m(k, "spec_err_hf") for k in j_s_keys], color=NAVY, marker="o", ms=4.2, lw=1.7, label="Juggernaut")
     ax_s.plot(s_vals, [_m(k, "spec_err_hf") for k in m_s_keys], color=TEAL, marker="s", ms=4.0, lw=1.7, label="MOSS-Image")
-    ax_s.set_title("(b) Strength $s$", fontsize=7.8, fontweight="bold", color=SLATE, pad=4)
-    ax_s.set_xlabel("Strength $s$ (default $0.85$)", fontsize=7.2, color=SLATE)
-    ax_s.set_ylabel(r"HF Error $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$ ($\downarrow$)", fontsize=7.2, color=SLATE)
+    ax_s.set_title("(b) Strength $s$", fontsize=8.0, fontweight="bold", color=SLATE, pad=4)
+    ax_s.set_xlabel("Strength $s$ (default $0.85$)", fontsize=7.4, color=SLATE)
+    ax_s.set_ylabel(r"HF Error $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$ ($\downarrow$)", fontsize=7.4, color=SLATE)
     ax_s.set_xticks([0.0, 0.5, 0.85, 1.25])
     ax_s.grid(True, axis="y", color="#E2E8F0", lw=0.6)
     ax_s.spines["top"].set_visible(False)
     ax_s.spines["right"].set_visible(False)
-    ax_s.tick_params(labelsize=6.8)
-    ax_s.legend(fontsize=6.1, frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="upper right")
+    ax_s.tick_params(labelsize=7.0)
+    ax_s.legend(fontsize=6.4, frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="upper right")
 
-    # (c) Gain cap g_max (even categorical spacing so ticks never collide!)
+    # (c) Gain cap g_max (categorical spacing + explicit axis-break marker between 1.30 and 2.00)
     ax_g = fig.add_subplot(gs_bot[0, 1])
     gx = [0, 1, 2, 3]
     g_lbls = ["1.05", "1.15", "1.30", "2.00"]
@@ -405,41 +437,46 @@ def make_fig6_ablations(part1_dir: str, out_pdf: str, out_png: str):
     ax_g.axvline(1, color="#94A3B8", ls=":", lw=1.0)
     ax_g.plot(gx, [_m(k, "spec_err_hf") for k in j_g_keys], color=NAVY, marker="o", ms=4.2, lw=1.7)
     ax_g.plot(gx, [_m(k, "spec_err_hf") for k in m_g_keys], color=TEAL, marker="s", ms=4.0, lw=1.7)
-    ax_g.annotate("Self-bounded\nplateau", xy=(2.1, _m(j_g_keys[2], "spec_err_hf") + 0.005), xytext=(1.35, 0.165),
-                  fontsize=6.4, color=NAVY, fontweight="bold",
+    ax_g.annotate("Self-bounded\nplateau", xy=(2.1, _m(j_g_keys[2], "spec_err_hf") + 0.005), xytext=(1.32, 0.163),
+                  fontsize=6.6, color=NAVY, fontweight="bold",
                   arrowprops=dict(arrowstyle="->", color=NAVY, lw=0.9))
-    ax_g.set_title(r"(c) Gain Cap $g_{\max}$", fontsize=7.8, fontweight="bold", color=SLATE, pad=4)
-    ax_g.set_xlabel(r"Gain Cap $g_{\max}$ (default $1.15$)", fontsize=7.2, color=SLATE)
+    ax_g.text(2.5, 0.0, "//", fontsize=7.5, color="#64748B", ha="center", va="center",
+              bbox=dict(boxstyle="square,pad=0.05", facecolor="white", edgecolor="none"), clip_on=False)
+    ax_g.set_title(r"(c) Gain Cap $g_{\max}$", fontsize=8.0, fontweight="bold", color=SLATE, pad=4)
+    ax_g.set_xlabel(r"Gain Cap $g_{\max}$ (default $1.15$)", fontsize=7.4, color=SLATE)
     ax_g.set_ylim(0.0, 0.21)
     ax_g.set_xticks(gx)
     ax_g.set_xticklabels(g_lbls)
     ax_g.grid(True, axis="y", color="#E2E8F0", lw=0.6)
     ax_g.spines["top"].set_visible(False)
     ax_g.spines["right"].set_visible(False)
-    ax_g.tick_params(labelsize=6.8)
+    ax_g.tick_params(labelsize=7.0)
 
-    # (d) Low-frequency lock k_min (MOSS LF drift when k_min < 3)
+    # (d) Low-frequency lock k_min (clear shaded band label + non-overlapping legend)
     ax_k = fig.add_subplot(gs_bot[0, 2])
     k_vals = [0, 1, 3, 5]
     m_k_keys = ["abl:moss:no_lf_lock_k0", "abl:moss:kmin_1", "show:moss:photo_fisherman:s42107:sssi", "abl:moss:kmin_5"]
     j_k_keys = ["abl:juggernaut:no_lf_lock_k0", "abl:juggernaut:kmin_1", "show:juggernaut:photo_fisherman:s42107:sssi", "abl:juggernaut:kmin_5"]
     ax_k.axvspan(-0.35, 2.5, color="#FEF2F2", zorder=0)
     ax_k.axvline(3, color="#94A3B8", ls=":", lw=1.0)
+    ax_k.text(1.05, 0.137, "LF unlocked", fontsize=6.4, fontstyle="italic", color=RED, ha="center", va="top")
     ax_k.plot(k_vals, [_m(k, "spec_err_lf") for k in m_k_keys], color=TEAL, marker="s", ms=4.2, lw=1.7, label="MOSS LF Err.")
     ax_k.plot(k_vals, [_m(k, "spec_err_hf") for k in j_k_keys], color=AMBER, ls="--", marker="^", ms=4.0, lw=1.5, label="Jugg HF Err.")
-    ax_k.set_title(r"(d) LF Lock $k_{\min}$", fontsize=7.8, fontweight="bold", color=SLATE, pad=4)
-    ax_k.set_xlabel(r"Min Ring $k_{\min}$ (default $3$)", fontsize=7.2, color=SLATE)
-    ax_k.set_ylabel(r"Spectral Error ($\downarrow$)", fontsize=7.2, color=SLATE)
+    ax_k.set_title(r"(d) LF Lock $k_{\min}$", fontsize=8.0, fontweight="bold", color=SLATE, pad=4)
+    ax_k.set_xlabel(r"Min Ring $k_{\min}$ (default $3$)", fontsize=7.4, color=SLATE)
+    ax_k.set_ylabel(r"Spectral Error ($\downarrow$)", fontsize=7.4, color=SLATE)
     ax_k.set_xticks([0, 1, 3, 5])
+    ax_k.set_ylim(0.042, 0.145)
     ax_k.grid(True, axis="y", color="#E2E8F0", lw=0.6)
     ax_k.spines["top"].set_visible(False)
     ax_k.spines["right"].set_visible(False)
-    ax_k.tick_params(labelsize=6.8)
-    ax_k.legend(fontsize=6.0, frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="center right")
+    ax_k.tick_params(labelsize=7.0)
+    ax_k.legend(fontsize=6.2, frameon=True, facecolor="white", edgecolor="#CBD5E1", loc="center left", bbox_to_anchor=(0.02, 0.56))
 
     os.makedirs(os.path.dirname(out_pdf), exist_ok=True)
-    fig.savefig(out_pdf, bbox_inches="tight")
-    fig.savefig(out_png, bbox_inches="tight", dpi=240)
+    fig.savefig(out_pdf, bbox_inches="tight", pad_inches=0.04)
+    if out_png:
+        fig.savefig(out_png, bbox_inches="tight", pad_inches=0.04, dpi=240)
     plt.close(fig)
     print("Wrote Figure 6:", out_pdf)
 
@@ -460,9 +497,9 @@ def compose_teaser_figure(items: list, out_path: str, col_w: int = 760):
     n = len(items)
     pad_col = 22
     pad_inner = 10
-    title_h = 40
-    sub_h = 30
-    full_h = int(round(col_w * 0.92))
+    title_h = 54
+    sub_h = 42
+    full_h = int(round(col_w * 0.78))
     zoom_w = (col_w - pad_inner) // 2
     zoom_h = zoom_w  # square 1:1 zoom display
 
@@ -470,8 +507,8 @@ def compose_teaser_figure(items: list, out_path: str, col_w: int = 760):
     total_h = title_h + full_h + pad_inner + sub_h + zoom_h
     canvas = Image.new("RGB", (total_w, total_h), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
-    f_title = _load_font(24, bold=True)
-    f_sub = _load_font(20, bold=True)
+    f_title = _load_font(35, bold=True)
+    f_sub = _load_font(29, bold=True)
 
     for i, it in enumerate(items):
         x0 = i * (col_w + pad_col)
@@ -485,7 +522,6 @@ def compose_teaser_figure(items: list, out_path: str, col_w: int = 760):
         target_ar = col_w / full_h
         cur_ar = ow / oh
         if cur_ar > target_ar:
-            # wider than box -> crop horizontally centered around ROI center (or optional full_x0)
             nw = int(round(oh * target_ar))
             rcx = (cx0 + cx1) // 2
             fx0 = it["full_x0"] if "full_x0" in it else max(0, min(ow - nw, rcx - nw // 2))
@@ -502,13 +538,13 @@ def compose_teaser_figure(items: list, out_path: str, col_w: int = 760):
         d_full = ImageDraw.Draw(full_crop)
         rx0, ry0 = int(round((cx0 - fx0) * sx)), int(round((cy0 - fy0) * sy))
         rx1, ry1 = int(round((cx1 - fx0) * sx)), int(round((cy1 - fy0) * sy))
-        d_full.rectangle([rx0 - 2, ry0 - 2, rx1 + 2, ry1 + 2], outline=(255, 255, 255), width=2)
+        d_full.rectangle([rx0 - 3, ry0 - 3, rx1 + 3, ry1 + 3], outline=(255, 255, 255), width=3)
         d_full.rectangle([rx0, ry0, rx1, ry1], outline=accent, width=5)
         d_full.rectangle([0, 0, col_w - 1, full_h - 1], outline=(203, 213, 225), width=2)
 
         # Title
         tb = draw.textbbox((0, 0), it["title"], font=f_title)
-        draw.text((x0 + (col_w - (tb[2] - tb[0])) // 2, 6), it["title"], fill=(30, 41, 59), font=f_title)
+        draw.text((x0 + (col_w - (tb[2] - tb[0])) // 2, 7), it["title"], fill=(30, 41, 59), font=f_title)
         canvas.paste(full_crop, (x0, title_h))
 
         # Side-by-side Vanilla vs SSSI zoom crops
@@ -519,7 +555,7 @@ def compose_teaser_figure(items: list, out_path: str, col_w: int = 760):
         ]):
             zx = x0 + j * (zoom_w + pad_inner)
             sb = draw.textbbox((0, 0), lbl, font=f_sub)
-            draw.text((zx + (zoom_w - (sb[2] - sb[0])) // 2, zy + 2), lbl, fill=bcol, font=f_sub)
+            draw.text((zx + (zoom_w - (sb[2] - sb[0])) // 2, zy + 4), lbl, fill=bcol, font=f_sub)
             zc = im_src.crop((cx0, cy0, cx1, cy1)).resize((zoom_w, zoom_h), Image.Resampling.BICUBIC)
             dz = ImageDraw.Draw(zc)
             dz.rectangle([0, 0, zoom_w - 1, zoom_h - 1], outline=bcol, width=5 if j == 1 else 3)
@@ -536,9 +572,9 @@ def compose_4way_figure(rows: list, out_path: str, cell_w: int = 440):
     Columns: [Full Frame + ROI] | [Vanilla] | [eps-Scaling] | [W++] | [SSSI (Ours)].
     """
     pad_x = 12
-    pad_y = 26
-    hdr_h = 38
-    row_lbl_h = 30
+    pad_y = 32
+    hdr_h = 54
+    row_lbl_h = 40
     cell_h = cell_w
 
     cols = ["Full Frame (ROI)", "Vanilla", "ε-Scaling", "W++", "SSSI (Ours)"]
@@ -546,18 +582,20 @@ def compose_4way_figure(rows: list, out_path: str, cell_w: int = 440):
     total_h = hdr_h + len(rows) * (row_lbl_h + cell_h) + (len(rows) - 1) * pad_y
     canvas = Image.new("RGB", (total_w, total_h), (255, 255, 255))
     draw = ImageDraw.Draw(canvas)
-    f_hdr = _load_font(22, bold=True)
-    f_row = _load_font(20, bold=True)
+    f_hdr = _load_font(33, bold=True)
+    f_row = _load_font(27, bold=True)
 
     for c_i, col_lbl in enumerate(cols):
         cx = c_i * (cell_w + pad_x)
         col_fill = (15, 118, 110) if c_i == 4 else (30, 41, 59)
         tb = draw.textbbox((0, 0), col_lbl, font=f_hdr)
         draw.text((cx + (cell_w - (tb[2] - tb[0])) // 2, 6), col_lbl, fill=col_fill, font=f_hdr)
+    # Clean hairline divider separating global column headers from Row 1
+    draw.line([(0, hdr_h - 6), (total_w, hdr_h - 6)], fill=(203, 213, 225), width=2)
 
     for r_i, row in enumerate(rows):
         y_top = hdr_h + r_i * (row_lbl_h + cell_h + pad_y)
-        draw.text((2, y_top + 2), row["row_label"], fill=(31, 78, 121), font=f_row)
+        draw.text((2, y_top + 4), row["row_label"], fill=(31, 78, 121), font=f_row)
         y_img = y_top + row_lbl_h
         cx0, cy0, cx1, cy1 = row["crop_box"]
         accent = tuple(row.get("accent", (15, 118, 110)))
@@ -576,7 +614,7 @@ def compose_4way_figure(rows: list, out_path: str, cell_w: int = 440):
         df = ImageDraw.Draw(full_sq)
         rx0, ry0 = int((cx0 - fx0) * sc), int((cy0 - fy0) * sc)
         rx1, ry1 = int((cx1 - fx0) * sc), int((cy1 - fy0) * sc)
-        df.rectangle([rx0 - 2, ry0 - 2, rx1 + 2, ry1 + 2], outline=(255, 255, 255), width=2)
+        df.rectangle([rx0 - 3, ry0 - 3, rx1 + 3, ry1 + 3], outline=(255, 255, 255), width=3)
         df.rectangle([rx0, ry0, rx1, ry1], outline=accent, width=4)
         df.rectangle([0, 0, cell_w - 1, cell_h - 1], outline=(203, 213, 225), width=2)
         canvas.paste(full_sq, (0, y_img))

@@ -1,8 +1,8 @@
 \begin{thebibliography}{10}
 
 \bibitem{chung2023dps}
-Hyungjin Chung, Jeongsol Kim, Michael~T. Mccann, Marc~L. Klasky, and Jong~Chul
-  Ye.
+Hyungjin Chung, Jeongsol Kim, Michael~T. {McCann}, Marc~L. Klasky, and
+  Jong~Chul Ye.
 \newblock Diffusion posterior sampling for general noisy inverse problems.
 \newblock In {\em International Conference on Learning Representations (ICLR)},
   2023.
@@ -139,6 +139,12 @@ Xingchao Liu, Chengyue Gong, and Qiang Liu.
 \newblock In {\em International Conference on Learning Representations (ICLR)},
   2023.
 
+\bibitem{lu2022dpmpp}
+Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan Li, and Jun Zhu.
+\newblock {DPM-Solver++}: Fast solver for guided sampling of diffusion
+  probabilistic models.
+\newblock {\em arXiv preprint arXiv:2211.01095}, 2022.
+
 \bibitem{ning2024exposure}
 Mang Ning, Mingxiao Li, Jianlin Su, Albert~Ali Salah, and Itir~Onal Ertugrul.
 \newblock Elucidating the exposure bias in diffusion models.
@@ -180,6 +186,12 @@ Chenyang Si, Ziqi Huang, Yuming Jiang, and Ziwei Liu.
 \newblock {FreeU}: Free lunch in diffusion {U-Net}.
 \newblock In {\em IEEE/CVF Conference on Computer Vision and Pattern
   Recognition (CVPR)}, 2024.
+
+\bibitem{song2021ddim}
+Jiaming Song, Chenlin Meng, and Stefano Ermon.
+\newblock Denoising diffusion implicit models.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2021.
 
 \bibitem{song2021sde}
 Yang Song, Jascha Sohl-Dickstein, Diederik~P. Kingma, Abhishek Kumar, Stefano
