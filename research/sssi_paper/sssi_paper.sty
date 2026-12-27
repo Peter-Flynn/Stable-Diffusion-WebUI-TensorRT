@@ -1,0 +1,160 @@
+% sssi_paper.sty — Clean single-column modern research preprint style
+% Designed for high visual legibility (full-width image panels + tiny vector metadata strips)
+% and clean arXiv HTML5 (LaTeXML) compatibility using standard TeX Live packages only.
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{sssi_paper}[2026/12/16 Clean single-column arXiv preprint style]
+
+\RequirePackage[letterpaper, top=0.85in, bottom=0.85in, left=0.90in, right=0.90in, headheight=20pt]{geometry}
+\RequirePackage[T1]{fontenc}
+\RequirePackage[utf8]{inputenc}
+\RequirePackage{amsmath,amsthm,mathtools}
+\RequirePackage{newpxtext}
+\RequirePackage{newpxmath}
+\RequirePackage[scaled=0.90]{inconsolata}
+\RequirePackage{microtype}
+\RequirePackage{booktabs,array,multirow,tabularx}
+\RequirePackage{graphicx}
+\RequirePackage{subcaption}
+\RequirePackage{xcolor}
+\RequirePackage{colortbl}
+\RequirePackage{titlesec}
+\RequirePackage{fancyhdr}
+\RequirePackage{algorithm}
+\RequirePackage{algpseudocode}
+\RequirePackage{listings}
+\RequirePackage{enumitem}
+\RequirePackage[colorlinks=true, linkcolor=sssiAccent, citecolor=sssiAccent, urlcolor=sssiAccent]{hyperref}
+\RequirePackage[nameinlink,noabbrev]{cleveref}
+
+% Color palette (understated slate-blue academic aesthetic)
+\definecolor{sssiAccent}{HTML}{1F4E79}
+\definecolor{sssiAccentSoft}{HTML}{EDF3F8}
+\definecolor{sssiSlate}{HTML}{334155}
+\definecolor{sssiMuted}{HTML}{64748B}
+\definecolor{sssiRule}{HTML}{CBD5E1}
+\definecolor{sssiPanelBg}{HTML}{F6F8FA}
+\definecolor{sssiRowTint}{HTML}{F8FAFC}
+\definecolor{sssiCodeBg}{HTML}{F8FAFC}
+
+% Typography & spacing
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5.5pt}
+\renewcommand{\baselinestretch}{1.12}
+
+% Section headings (clean sans-serif accent)
+\titleformat{\section}
+  {\large\sffamily\bfseries\color{sssiAccent}}
+  {\thesection}{0.6em}{}
+  [\vspace{-0.35em}\color{sssiRule}\rule{\linewidth}{0.5pt}]
+\titlespacing*{\section}{0pt}{14pt}{6pt}
+
+\titleformat{\subsection}
+  {\normalsize\sffamily\bfseries\color{sssiSlate}}
+  {\thesubsection}{0.55em}{}
+\titlespacing*{\subsection}{0pt}{10pt}{4pt}
+
+\titleformat{\subsubsection}
+  {\small\sffamily\bfseries\color{sssiSlate}}
+  {\thesubsubsection}{0.5em}{}
+\titlespacing*{\subsubsection}{0pt}{7pt}{2pt}
+
+% Running header / footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{sssiMuted}Spectral Shell Stein Injection (SSSI)}
+\fancyhead[R]{\footnotesize\sffamily\color{sssiMuted}Preprint}
+\fancyfoot[C]{\footnotesize\sffamily\color{sssiMuted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{sssiRule}\leaders\hrule height \headrulewidth\hfill}}
+\fancypagestyle{plain}{\fancyhf{}\fancyfoot[C]{\footnotesize\sffamily\color{sssiMuted}\thepage}\renewcommand{\headrulewidth}{0pt}}
+
+% Theorem environments with subtle left accent rule (LaTeXML-safe tabular/minipage free)
+\newtheoremstyle{sssiThmStyle}
+  {8pt}{8pt}{\itshape}{}{\sffamily\bfseries\color{sssiAccent}}{.}{0.5em}{}
+\theoremstyle{sssiThmStyle}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\newtheorem{lemma}{Lemma}
+
+\theoremstyle{definition}
+\newtheorem{remark}{Remark}
+\newtheorem{definition}{Definition}
+
+% Callout box for key theorems / takeaways (clean LaTeXML-friendly framed box)
+\newenvironment{sssicallout}{%
+  \par\vspace{4pt}%
+  \noindent\begin{tabular}{!{\color{sssiAccent}\vrule width 2.2pt}>{\columncolor{sssiAccentSoft}\hspace{6pt}}p{\dimexpr\linewidth-18pt\relax}<{\hspace{6pt}}}
+  \vspace{2pt}
+}{%
+  \vspace{2pt}
+  \end{tabular}\par\vspace{5pt}%
+}
+
+% Tiny vector metadata subtext bar installed directly beneath visual examples
+\newcommand{\sssimeta}[1]{%
+  \par\vspace{2.5pt}%
+  \noindent\colorbox{sssiPanelBg}{%
+    \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+      \fontsize{6.6pt}{8.0pt}\selectfont\ttfamily\color{sssiSlate}#1%
+    }%
+  }\par\vspace{3pt}%
+}
+
+% Compact figure caption styling
+\captionsetup{
+  font={small,sf},
+  labelfont={bf,color=sssiAccent},
+  labelsep=period,
+  skip=6pt
+}
+\captionsetup[sub]{
+  font={footnotesize,sf},
+  labelfont={bf,color=sssiSlate},
+  skip=3pt
+}
+
+% Code listing styling for Appendix A standalone PyTorch reference
+\lstdefinestyle{sssicode}{
+  language=Python,
+  backgroundcolor=\color{sssiCodeBg},
+  frame=single,
+  rulecolor=\color{sssiRule},
+  framerule=0.5pt,
+  basicstyle=\fontsize{7.6pt}{9.1pt}\selectfont\ttfamily\color{sssiSlate},
+  keywordstyle=\bfseries\color{sssiAccent},
+  commentstyle=\itshape\color{sssiMuted},
+  stringstyle=\color{sssiAccent},
+  showstringspaces=false,
+  breaklines=true,
+  columns=flexible,
+  xleftmargin=4pt,
+  xrightmargin=4pt,
+  aboveskip=6pt,
+  belowskip=6pt
+}
+
+% Clean modern title block macro
+\newcommand{\sssimaketitle}[4]{%
+  \thispagestyle{plain}%
+  \suppressfloats[t]%
+  \begin{flushleft}
+    {\fontsize{18.5pt}{22.5pt}\selectfont\sffamily\bfseries\color{sssiAccent}#1\par}
+    \vspace{9pt}
+    {\normalsize\sffamily\color{sssiSlate}#2\par}
+    \vspace{4pt}
+    {\footnotesize\sffamily\color{sssiMuted}#3\par}
+    \vspace{8pt}
+    {\color{sssiRule}\rule{\linewidth}{0.7pt}}
+    \vspace{6pt}
+    \noindent\colorbox{sssiPanelBg}{%
+      \parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+        \vspace{3pt}
+        {\small\sffamily\bfseries\color{sssiAccent}Abstract}\\[3pt]
+        {\small #4}%
+        \vspace{3pt}
+      }%
+    }
+  \end{flushleft}
+  \vspace{6pt}
+}

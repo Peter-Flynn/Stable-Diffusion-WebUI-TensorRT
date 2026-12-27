@@ -1,0 +1,94 @@
+[
+  {
+    "id": "photo_fisherman",
+    "genre": "photorealism",
+    "title": "Nordic Fisherman Portrait",
+    "prompt_natural": "Candid editorial portrait of a weathered Nordic fisherman in his late sixties wearing a heavy hand-knit charcoal wool sweater, salt-and-pepper beard, visible skin pores, fine crow's feet and sun freckles, overcast harbor daylight coming from the left, shot on medium-format film with an 85mm f/2 lens, shallow depth of field, natural film grain, muted maritime color palette",
+    "neg_natural": "plastic skin, airbrushed, waxy, CGI, 3d render, oversaturated, cartoon, blurry",
+    "seeds": [
+      42107,
+      42108,
+      42109
+    ],
+    "width": 832,
+    "height": 1216,
+    "crop_hint": "upper_center"
+  },
+  {
+    "id": "photo_redfox",
+    "genre": "photorealism",
+    "title": "Misty Forest Red Fox",
+    "prompt_natural": "Close-up wildlife editorial photograph of a wild red fox resting on a moss-covered fallen cedar log in misty Pacific Northwest forest morning light, crisp individual orange and white guard hairs, delicate whiskers, damp black nose, dewdrops on surrounding emerald fern fronds, shot on 200mm f/2.8 telephoto prime lens, shallow depth of field, natural film grain, authentic fur micro-texture",
+    "neg_natural": "plastic, airbrushed, waxy, CGI, 3d render, oversaturated, cartoon, blurry, painting",
+    "seeds": [
+      53107,
+      53108,
+      53109
+    ],
+    "width": 1024,
+    "height": 1024,
+    "crop_hint": "upper_center"
+  },
+  {
+    "id": "anime_kimono",
+    "genre": "anime",
+    "title": "Autumn Shrine Kimono",
+    "prompt_danbooru": "masterpiece, best quality, newest, absurdres, highres, very awa, safe, 1girl, solo, upper body, looking at viewer, long black hair, hair ornament, floral hairpin, crimson eyes, gentle smile, kimono, floral print, gold trim, obi, holding paper lantern, autumn, maple leaves, shrine, torii, night, warm lighting, bokeh, depth of field, detailed background",
+    "prompt_hybrid": "masterpiece, best quality, newest, score_7, safe, 1girl, solo, upper body, looking at viewer, long flowing black hair, gold camellia hairpin, luminous crimson eyes, serene smile. She wears an intricately embroidered dark indigo and scarlet silk kimono with gold brocade trim, holding a warm glowing paper lantern beneath a traditional Japanese shrine gate at dusk. Crisp autumn maple leaves drift through the evening air, theatrical anime key visual with razor-sharp lineart, delicate cel shading, and warm lantern rim lighting.",
+    "neg_anime": "worst quality, old, early, low quality, lowres, signature, username, logo, bad hands, mutated hands, bad anatomy, blurry, jpeg artifacts, monochrome, greyscale, mammal, anthro, furry, 3d",
+    "seeds": [
+      64101,
+      64102,
+      64103
+    ],
+    "width": 832,
+    "height": 1216,
+    "crop_hint": "upper_center"
+  },
+  {
+    "id": "anime_rain",
+    "genre": "anime",
+    "title": "Golden-Hour Rain Rooftop",
+    "prompt_danbooru": "masterpiece, best quality, newest, absurdres, highres, very awa, safe, 1girl, solo, cowboy shot, looking at viewer, long silver hair, floating hair, wind, blue eyes, slight smile, serafuku, pleated skirt, cardigan, ribbon, holding umbrella, transparent umbrella, rain, raindrops, wet, rooftop, cityscape, sunset, golden hour, dramatic lighting, lens flare, detailed background",
+    "prompt_hybrid": "masterpiece, best quality, newest, score_7, safe, 1girl, solo, cowboy shot, looking at viewer, long windswept silver hair, luminous sapphire blue eyes, gentle expression. She stands on a rain-slicked rooftop overlooking a glowing golden-hour Tokyo cityscape after a summer storm, holding a clear vinyl umbrella speckled with crisp raindrops while wearing a navy sailor uniform and pleated cardigan. Theatrical anime key visual, sharp ink linework, sparkling water droplets, warm sunset rim light, and detailed cumulus clouds.",
+    "neg_anime": "worst quality, old, early, low quality, lowres, signature, username, logo, bad hands, mutated hands, bad anatomy, blurry, jpeg artifacts, monochrome, greyscale, mammal, anthro, furry, 3d",
+    "seeds": [
+      65201,
+      65202,
+      65203
+    ],
+    "width": 832,
+    "height": 1216,
+    "crop_hint": "upper_center"
+  },
+  {
+    "id": "arch_kyoto",
+    "genre": "architecture",
+    "title": "Kyoto Cedar Shrine After Rain",
+    "prompt_natural": "Documentary architectural photograph of a historic Kyoto wooden shrine pavilion after spring rain, dark weathered cedar joinery, intricate ceramic-tiled eaves dripping rainwater, wet granite stepping stones bordered by emerald moss and wet Japanese maple leaves, soft diffused overcast daylight, 28mm tilt-shift lens, natural film color rendition, sharp structural detail",
+    "neg_natural": "CGI, 3d render, oversaturated, painterly, blurry, lowres, HDR halo, watermark",
+    "seeds": [
+      74901,
+      74902,
+      74903
+    ],
+    "width": 1216,
+    "height": 832,
+    "crop_hint": "center"
+  },
+  {
+    "id": "arch_cloister",
+    "genre": "architecture",
+    "title": "Rain-Washed Limestone Cloister",
+    "prompt_natural": "Symmetric architectural photograph looking straight down a historic Romanesque limestone cloister arcade in southern France after rain, rhythmically repeating carved stone arches and weathered columns draped with creeping ivy, glistening wet granite flagstones reflecting soft overcast courtyard light, crisp masonry mortar joints, shot on 28mm tilt-shift lens at f/5.6, razor-sharp optical perspective, natural film colors",
+    "neg_natural": "CGI, 3d render, oversaturated, painterly, blurry, lowres, HDR halo, watermark, crooked lines",
+    "seeds": [
+      76101,
+      76102,
+      76103
+    ],
+    "width": 1216,
+    "height": 832,
+    "crop_hint": "center"
+  }
+]

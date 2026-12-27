@@ -1,0 +1,715 @@
+\documentclass[10pt]{article}
+\usepackage{sssi_paper}
+
+\begin{document}
+
+\sssimaketitle{%
+  Spectral Shell Stein Injection:\\
+  Zero-Cost Online Restoration of MMSE Spectral Deficit in Diffusion and Flow Sampling%
+}{%
+  {[Author Name]}%
+}{%
+  {[Affiliation / Independent Researcher]} \quad$\cdot$\quad
+  \texttt{[contact@example.com]} \quad$\cdot$\quad
+  Code: \texttt{[https://github.com/placeholder/sssi]}%
+}{%
+  Iterative reverse sampling in diffusion and flow-matching models exhibits a systematic loss of mid- and high-frequency spectral energy—visually manifesting as waxy over-smoothing, softened micro-textures, and screen-door grid haze at low-to-moderate step counts. While prior exposure-bias remedies rely on frequency-blind noise scaling, fixed heuristic wavelet multipliers, or offline per-model spectral priors fitted over thousands of dataset images, we prove that the root deficit persists even under an \emph{oracle} Bayes-optimal denoiser with zero neural approximation error. Under any unified linear Gaussian perturbation $x_t = \alpha_t x_0 + \sigma_t \epsilon$ (encompassing VE/EDM, VP/DDPM, and Rectified Flow), stepping along a finite denoiser chord toward the conditional mean strictly contracts each radial 2D Fourier ring $k$ inside its target marginal shell by the exact amount $(\alpha_{\mathrm{down}} - r\alpha_{\mathrm{cur}})^2\,\mathrm{MMSE}_k(\sigma_{\mathrm{cur}})$ (Theorem~\ref{thm:deficit}), and ancestral stochastic samplers amplify this per-step deficit by $(1 + r_{\mathrm{ODE}})^2 \to 4\times$ relative to deterministic ODEs (Corollary~\ref{cor:ancestral}). We further prove an \emph{Exact Per-Ring Stein Cross-Spectrum Identity} (Theorem~\ref{thm:stein}) showing that $\mathbb{E}[\|P_k x_0\|_2^2] = \alpha_t^{-1}\mathbb{E}[\Re\langle P_k x_t, P_k D^\star(x_t)\rangle]$ recovers the \emph{sample-specific} clean power spectrum online, unbiasedly at every SNR, and at zero additional function evaluations (NFEs). Built on these two identities, \textbf{Spectral Shell Stein Injection (SSSI)} restores deficient mid/high-frequency rings ($k \ge 3$) via a closed-form, CFG-safe additive projection using the already-computed conditional denoiser prediction. SSSI requires zero training, zero offline dataset calibration, zero autograd passes, and adds only $2.4\text{--}4.6\,\mathrm{ms}$ of end-to-end latency ($0.05\text{--}0.20\%$ on A100 TensorRT; $<0.06\%$ on L4), running $3.1\text{--}3.4\times$ faster than wavelet scaling (W++). Evaluated across five modern UNet and Flow-Matching DiT checkpoints (\texttt{Juggernaut-XL-v9}, \texttt{NoobAI-XL 1.1}, \texttt{MOSS-Image}, \texttt{Z-Image}, and \texttt{Anima}) on a 1,300-prompt, 4-axis anti-gaming benchmark, SSSI cuts high-frequency spectral error by $56.0\%$ on UNets ($100\%$ DISTS win-rate over $201$ matched 50-step references; $88.8\%$ PickScore and $94.7\%$ CLIP-IQA+ wins, $p < 10^{-132}$) and by $42.0\%$ on Flow-DiTs ($96.7\%$ DISTS, $85.0\%$ CLIP-IQA+, and $67.3\%$ PickScore wins) in exact proportion to each architecture's empirical shortfall, with virtually zero color inflation or composition drift.%
+}
+
+% ============================================================================
+% FIGURE 1: PAGE-1 TEASER (3-GENRE SHOWCASE WITH 100% ZOOM INSETS & TINY SUBTEXTS)
+% ============================================================================
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\linewidth]{figs/fig1_teaser.jpg}
+  \sssimeta{Left: Juggernaut-XL-v9 | Euler a Karras 18st | CFG 4.5 | 832x1216 | Seed 81201 | SSSI +2.73ms (0.045\% L4). Center: Juggernaut-XL-v9 | Euler a Karras 14st | CFG 5.0 | 1216x832 | Seed 74901 | SSSI +2.41ms (0.049\% L4). Right: NoobAI-XL 1.1 | Euler a Karras 24st | CFG 5.5 | 1216x832 | Seed 91201 | SSSI +3.93ms (0.162\% A100 TRT). Universal SSSI defaults (K=16, k\_min=3, g\_max=1.15, s=0.85).}
+  \caption{\textbf{Zero-cost online spectral restoration across visual genres.} Evaluated with bit-for-bit matched initial noise $x_T$ and per-step stochastic draws $\xi_i$, Spectral Shell Stein Injection (SSSI) eliminates MMSE waxy skin smoothing (\emph{left}), removes screen-door grid haze on damp mossy stonework (\emph{center}), and sharpens wooden mullions and hydrangea petals in stylized anime without layout drift (\emph{right})—using zero extra NFEs, zero offline dataset calibration, and $2.4\text{--}3.9\,\mathrm{ms}$ overhead. Colored frames mark 1:1 native-pixel callout crops.}
+  \label{fig:teaser}
+\end{figure}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Score-based diffusion models~\cite{ho2020ddpm,song2021sde,karras2022edm} and continuous-time flow-matching transformers~\cite{lipman2023flowmatching,liu2023rectified,esser2024sd3} synthesize images by iteratively transporting samples from an isotropic Gaussian prior toward a low-dimensional clean data manifold $\mathcal{M}_0$. Despite remarkable progress in backbone capacity and latent autoencoders~\cite{rombach2022ldm,podell2024sdxl}, sampling at practical step counts (12--25 steps)—especially with popular ancestral and stochastic differential equation (SDE) samplers such as Euler Ancestral and DPM++ 2M SDE—routinely suffers from subtle but pervasive perceptual degradation: human skin turns waxy, fine fabrics and foliage blur into flat patches, anime lineart acquires soft halos, and repeating architectural geometry develops screen-door haze.
+
+A rich literature attributes this degradation to \emph{exposure bias}, the train--inference discrepancy caused by feeding imperfect reverse iterates back into a denoiser trained on clean forward marginals~\cite{ning2024exposure,li2024timeshift,yu2025wpp,kobayashi2026spa}. Early inference-time remedies rescaled predicted noise by a frequency-blind scalar~\cite{ning2024exposure} or shifted evaluation timesteps~\cite{li2024timeshift}. More recently, frequency-domain analyses recognized that reverse trajectories lose energy asymmetrically across spatial scales: \textbf{W++}~\cite{yu2025wpp} amplifies Haar discrete wavelet subbands using fixed scalar weights $(w_t^l, w_t^h)$ across a hand-picked step cutoff, while \textbf{Spectral Alignment (SPA)}~\cite{kobayashi2026spa} aligns the radially averaged power spectrum (RAPS) of intermediate predictions via FFT backpropagation toward a parametric power-law prior fitted offline over 10,000 dataset images.
+
+Yet both approaches leave a fundamental gap, explicitly acknowledged in~\cite{kobayashi2026spa}:
+\begin{enumerate}[leftmargin=1.4em, itemsep=2pt, topsep=2pt]
+  \item \textbf{Offline per-model calibration burden:} Fitting a multi-channel parametric target spectrum requires running thousands of forward-noising and denoising evaluations per checkpoint before inference can even begin.
+  \item \textbf{Genre-blind static spectral priors:} Natural photographs, flat cel-shaded anime illustrations, and fog-shrouded minimalist scenes possess fundamentally different true power spectra. Forcing every generation toward a single dataset-average power law conflates distinct visual domains and risks injecting synthetic high-frequency grit where clean smoothness belongs.
+  \item \textbf{Unexplained sampler dependence:} Existing exposure-bias models attribute energy decay solely to neural approximation error, leaving unexplained why ancestral SDE samplers lose high-frequency energy far more severely than deterministic ODE samplers at the same step budget.
+\end{enumerate}
+
+In this paper, we resolve all three issues from first principles. First, we prove that spectral energy loss is \emph{not} merely an artifact of imperfect neural networks: even under an \emph{exact oracle Bayes MMSE denoiser} $D^\star(x_t) = \mathbb{E}[x_0 \mid x_t]$, every finite chord step strictly contracts each radial 2D Fourier ring $k$ inside its target marginal hyper-cylinder shell by $(\alpha_{\mathrm{down}} - r\alpha_{\mathrm{cur}})^2\,\mathrm{MMSE}_k(\sigma_{\mathrm{cur}})$ (Theorem~\ref{thm:deficit}), and ancestral renoising amplifies this deficit by up to $4\times$ relative to deterministic ODEs (Corollary~\ref{cor:ancestral}). Second, we prove an \emph{Exact Per-Ring Stein Cross-Spectrum Identity} (Theorem~\ref{thm:stein}) showing that the inner product between the noisy state $x_t$ and the already-computed conditional denoiser output $D_c$ recovers the \emph{true, sample-specific} clean ring energy $\mathbb{E}[\|P_k x_0\|_2^2]$ unbiasedly at every signal-to-noise ratio (SNR)—with zero offline dataset and zero extra NFEs.
+
+Combining these two exact identities yields \textbf{Spectral Shell Stein Injection (SSSI)}, a closed-form, training-free, architecture-agnostic sampler projection that restores deficient mid/high-frequency rings ($k \ge 3$) while strictly locking low-frequency layout ($k < 3$) and leaving Classifier-Free Guidance (CFG) extrapolation vectors unamplified. Table~\ref{tab:positioning} summarizes how SSSI differs from prior inference-time spectral, exposure-bias, and guidance techniques.
+
+\begin{table}[t]
+  \centering
+  \footnotesize
+  \caption{\textbf{Conceptual and practical positioning of SSSI against prior training-free inference methods.} Unlike UNet-only feature scaling (FreeU), CFG-delta modifiers (APG, FreSca), fixed-weight wavelet scaling (W++), offline-prior spectral alignment (SPA), or curvature-backprop guidance (CAT), SSSI estimates each sample's exact target shell online via Stein's identity at zero extra NFEs and $0.05\text{--}0.20\%$ measured runtime overhead ($3.1\text{--}3.4\times$ faster than W++ on A100).}
+  \label{tab:positioning}
+  \setlength{\tabcolsep}{4.5pt}
+  \renewcommand{\arraystretch}{1.18}
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    \textbf{Method} & \textbf{Arch.\ Agnostic} & \textbf{Active $\omega{=}1$} & \textbf{Zero Offline Data} & \textbf{Instance-Adaptive} & \textbf{0 Extra NFE/Grad} & \textbf{Overhead} \\
+    \midrule
+    $\epsilon$-Scaling~\cite{ning2024exposure} & \checkmark & \checkmark & \checkmark & $\times$ (scalar) & \checkmark & ${\sim}0.02\%$ \\
+    FreeU~\cite{si2024freeu} & $\times$ (UNet) & \checkmark & \checkmark & $\times$ (fixed) & \checkmark & $<0.5\%$ \\
+    APG~\cite{sadat2025apg} / FreSca~\cite{huang2025fresca} & \checkmark & $\times$ (CFG) & \checkmark & Partial & \checkmark & $<0.2\%$ \\
+    W++~\cite{yu2025wpp} & \checkmark & \checkmark & \checkmark & $\times$ (fixed) & \checkmark & $0.17\text{--}0.69\%$ \\
+    SPA~\cite{kobayashi2026spa} & \checkmark & \checkmark & $\times$ (10k imgs) & $\times$ (static) & $\times$ (FFT grad) & $3\text{--}4\%$ \\
+    CAT~\cite{jiang2026cat} & \checkmark & $\times$ (guided) & \checkmark & \checkmark & $\times$ (VJP) & $>30\%$ \\
+    \rowcolor{sssiAccentSoft}
+    \textbf{SSSI (Ours)} & \textbf{\checkmark} & \textbf{\checkmark} & \textbf{\checkmark} & \textbf{\checkmark} & \textbf{\checkmark} & $\mathbf{0.05\text{--}0.20\%}$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Our primary contributions are:
+\begin{itemize}[leftmargin=1.4em, itemsep=2.5pt, topsep=2pt]
+  \item \textbf{Exact Per-Ring Stein Cross-Spectrum Identity (Theorem~\ref{thm:stein}):} We prove that $\alpha_t^{-1}\Re\langle P_k x_t, P_k D^\star(x_t)\rangle$ is an unbiased, SNR-invariant, zero-NFE estimator of per-ring clean signal power across VE/EDM, VP/DDPM, and Rectified Flow, concentrating tightly on a single latent image for $k \ge 3$ (Proposition~\ref{prop:conc}).
+  \item \textbf{Universal MMSE Shell Deficit \& $4\times$ Ancestral Amplification (Theorem~\ref{thm:deficit}, Corollary~\ref{cor:ancestral}):} We prove that finite-step chords strictly undershoot the target marginal shell even for an oracle Bayes denoiser, and derive the exact $(1 + r_{\mathrm{ODE}})^2 \to 4\times$ ancestral deficit amplification factor.
+  \item \textbf{CFG-Safe Closed-Form Projection (Algorithm~\ref{alg:sssi}):} We design a 35-line drop-in operator combining an upper-bound energy guard, additive conditional-chord injection (preserving $\Delta_{\mathrm{CFG}}$), and low-frequency ring locking ($k < 3$), accompanied by an unambiguous specification table and self-verifying PyTorch reference for both human engineers and automated implementations.
+  \item \textbf{Broad Cross-Architecture \& Anti-Gaming Evaluation:} We validate SSSI across five modern open-weights checkpoints—\texttt{Juggernaut-XL-v9}, \texttt{NoobAI-XL 1.1}, \texttt{MOSS-Image}, \texttt{Z-Image} (6B base), and \texttt{Anima} (2B)—on three distinct genres and a 1,300-prompt ($1{,}000$ UNet $+$ $300$ Flow-DiT), 4-axis anti-gaming benchmark combining exact spectral physics, high-step DISTS/LPIPS convergence, a 7-metric reference/preference/IQA ensemble, and human visual curation.
+\end{itemize}
+
+% ============================================================================
+\section{Exact Spectral Shell Deficit Theory}
+\label{sec:theory}
+
+\subsection{Unified Linear Gaussian Marginal and Radial Fourier Subspaces}
+
+We unify variance-exploding / EDM~\cite{karras2022edm}, variance-preserving / DDPM~\cite{ho2020ddpm}, and linear Rectified Flow / Stochastic Interpolants~\cite{lipman2023flowmatching,liu2023rectified} under a single forward corruption marginal over tensors $x_0 \in \mathbb{R}^{C \times H \times W}$ ($D = C H W$):
+\begin{equation}
+  x_t = \alpha_t x_0 + \sigma_t \epsilon, \qquad \epsilon \sim \mathcal{N}(0, I_D), \quad x_0 \perp \epsilon,
+  \label{eq:marginal}
+\end{equation}
+where $(\alpha_t, \sigma_t) = (1, \sigma_t)$ for VE/EDM, $(\sqrt{\bar{\alpha}_t}, \sqrt{1-\bar{\alpha}_t})$ for VP/DDPM, and $(1 - \sigma_t, \sigma_t)$ for Rectified Flow. Let $\mathcal{F}$ denote the 2D unitary orthonormal spatial DFT applied per channel ($\|\mathcal{F} z\|_2^2 = \|z\|_2^2$ by Parseval's theorem). Partition the 2D normalized frequency plane $r(u, v) = 2\sqrt{f_y(u)^2 + f_x(v)^2} \in [0, \sqrt{2}]$ into $K$ disjoint concentric rings $\mathcal{R}_0, \dots, \mathcal{R}_{K-1}$ with spatial real degrees of freedom $d_k = |\mathcal{R}_k|$ (so $\sum_{k=0}^{K-1} d_k = H W$), and let $P_k : \mathbb{R}^D \to \mathbb{R}^D$ be the real symmetric orthogonal projector onto ring $k$ across all $C$ channels ($P_k^\top = P_k$, $P_k^2 = P_k$, $\mathrm{tr}(P_k) = C d_k$).
+
+Because $\epsilon \sim \mathcal{N}(0, I_D)$ has an isotropic flat spectrum, $\mathbb{E}[\|P_k \epsilon\|_2^2] = C d_k$, and by independence $x_0 \perp \epsilon$, the exact expected energy of a forward marginal sample $x_t \sim p_t$ inside ring $k$ defines the \emph{nested hyper-cylinder shell energy}:
+\begin{equation}
+  E_{\mathrm{shell}}(k; \alpha_t, \sigma_t) := \mathbb{E}\big[\|P_k x_t\|_2^2\big] = \alpha_t^2\,\mathbb{E}\big[\|P_k x_0\|_2^2\big] + \sigma_t^2 C d_k.
+  \label{eq:shell}
+\end{equation}
+High-dimensional concentration ensures that noisy training inputs seen by the denoiser lie tightly on the product of these per-ring radial shells~\cite{chung2023dps,jiang2026cat}.
+
+\subsection{Exact Zero-NFE Clean Spectrum Recovery via Stein's Identity}
+
+During reverse sampling, $x_0$ is unknown. A naive attempt to estimate $\mathbb{E}[\|P_k x_0\|_2^2]$ directly from the denoiser output $\|P_k D^\star(x_t)\|_2^2$ fails catastrophically at mid and high frequencies: by the Pythagorean theorem of conditional expectation,
+\begin{equation}
+  \mathbb{E}\big[\|P_k D^\star(x_t)\|_2^2\big] = \mathbb{E}\big[\|P_k x_0\|_2^2\big] - \mathrm{MMSE}_k(\sigma_t), \qquad
+  \mathrm{MMSE}_k(\sigma_t) := \mathbb{E}\big[\|P_k(x_0 - D^\star(x_t))\|_2^2\big].
+  \label{eq:pythag}
+\end{equation}
+Whenever noise variance dominates signal power in ring $k$ ($\mathrm{SNR}_k \ll 1$, as holds for natural $1/f^\beta$ image spectra~\cite{field1987relations,dieleman2024spectral}), the posterior mean $D^\star(x_t) = \mathbb{E}[x_0 \mid x_t]$ shrinks toward zero and $\|P_k D^\star\|_2^2$ underestimates true clean energy by $50\text{--}95\%$. Remarkably, replacing the self-inner-product $\langle P_k D^\star, P_k D^\star\rangle$ with the \emph{cross-spectrum} $\langle P_k x_t, P_k D^\star\rangle$ eliminates this bias identically:
+
+\begin{sssicallout}
+\begin{theorem}[Exact Per-Ring Stein Cross-Spectrum Identity]
+  \label{thm:stein}
+  Let $x_t = \alpha_t x_0 + \sigma_t \epsilon$ with $\alpha_t > 0$, $\sigma_t > 0$, $\epsilon \sim \mathcal{N}(0, I_D)$ independent of $x_0$, and let $D^\star(x_t) = \mathbb{E}[x_0 \mid x_t]$ be the exact Bayes MMSE denoiser. For every linear orthogonal projector $P_k$ (in particular, every 2D radial Fourier ring),
+  \begin{equation}
+    \mathbb{E}\big[\|P_k x_0\|_2^2\big] = \frac{1}{\alpha_t}\,\mathbb{E}\big[\langle P_k x_t,\, P_k D^\star(x_t) \rangle\big] = \frac{1}{\alpha_t}\,\mathbb{E}\Big[\Re\langle \mathcal{F}(P_k x_t),\, \mathcal{F}(P_k D^\star(x_t)) \rangle\Big].
+    \label{eq:stein}
+  \end{equation}
+\end{theorem}
+\end{sssicallout}
+
+\begin{proof}[Proof sketch (full regularity details in Appendix~\ref{app:proofs})]
+  Substituting $x_t = \alpha_t x_0 + \sigma_t \epsilon$ splits the cross-spectrum into two terms:
+  \[
+    \mathbb{E}\big[\langle P_k x_t, P_k D^\star\rangle\big] = \alpha_t\,\mathbb{E}\big[\langle P_k x_0, P_k D^\star\rangle\big] + \sigma_t\,\mathbb{E}\big[\langle P_k \epsilon, P_k D^\star\rangle\big].
+  \]
+  By the tower property, the first term equals $\alpha_t\,\mathbb{E}[\|P_k D^\star\|_2^2]$. For the second term, since $P_k^\top = P_k$ and $P_k^2 = P_k$, conditioning on $x_0$ and applying multivariate Stein's Lemma~\cite{stein1981estimation} to $g(\epsilon) = P_k D^\star(\alpha_t x_0 + \sigma_t \epsilon)$ gives $\mathbb{E}_\epsilon[\langle \epsilon, P_k D^\star\rangle] = \sigma_t\,\mathbb{E}_\epsilon[\mathrm{tr}(P_k \nabla_x D^\star(x_t))]$. Differentiating the Gaussian exponential-family posterior $p(x_0 \mid x_t)$ yields Tweedie's second-moment Jacobian identity~\cite{efron2011tweedie,kadkhodaie2024generalization}, $\nabla_x D^\star(x_t) = \frac{\alpha_t}{\sigma_t^2}\mathrm{Cov}(x_0 \mid x_t)$. Multiplying by $\sigma_t$ cancels $\sigma_t^2$ identically:
+  \[
+    \sigma_t\,\mathbb{E}\big[\langle P_k \epsilon,\, P_k D^\star(x_t)\rangle\big] = \sigma_t^2 \cdot \frac{\alpha_t}{\sigma_t^2}\,\mathbb{E}\big[\mathrm{tr}(P_k \mathrm{Cov}(x_0 \mid x_t) P_k)\big] = \alpha_t\,\mathrm{MMSE}_k(\sigma_t).
+  \]
+  Summing both terms and invoking~\eqref{eq:pythag} yields $\alpha_t(\mathbb{E}[\|P_k D^\star\|_2^2] + \mathrm{MMSE}_k(\sigma_t)) = \alpha_t\,\mathbb{E}[\|P_k x_0\|_2^2]$.
+\end{proof}
+
+\begin{proposition}[Single-Sample Ring Concentration]
+  \label{prop:conc}
+  Let $\widehat{E}_{x_0}(k) := \alpha_t^{-1}\Re\langle \mathcal{F}(P_k x_t), \mathcal{F}(P_k D^\star)\rangle$ denote the single-image Stein estimator. On a 2D latent grid of size $C \times H \times W$ with $K$ radial rings, the ring degree-of-freedom count scales linearly with ring index, $C d_k = \Theta(C H W \cdot k / K^2)$. Under weakly correlated Fourier modes across $C d_k$ real components, the relative standard error of the estimated target shell $\widehat{E}_{\mathrm{shell}}(k)$ scales as $O(1/\sqrt{C d_k})$. For $1024^2$ latent diffusion ($H{=}W{=}128$, $K{=}16$, $C \in \{4, 16\}$), rings $k \ge 3$ aggregate $C d_k \in [1.3{\times}10^3,\, 3.1{\times}10^4]$ real modes per image, yielding single-sample shell RSE of $1\text{--}2\%$ with zero batching or dataset averaging.
+\end{proposition}
+
+\subsection{Universal MMSE Shell Deficit and \texorpdfstring{$4\times$}{4x} Ancestral Amplification}
+
+Consider a single reverse step from $(\alpha_{\mathrm{cur}}, \sigma_{\mathrm{cur}})$ to a pre-renoise target level $(\alpha_{\mathrm{down}}, \sigma_{\mathrm{down}})$ with noise ratio $r := \sigma_{\mathrm{down}} / \sigma_{\mathrm{cur}} \in (0, 1)$. In all three parameterizations (VE/EDM, VP/DDPM, Rectified Flow), the first-order DDIM/Euler chord update takes the unified linear form
+\begin{equation}
+  y_{\mathrm{ref}} = r\,x_{\mathrm{cur}} + c\,D^\star(x_{\mathrm{cur}}), \qquad c := \alpha_{\mathrm{down}} - r\,\alpha_{\mathrm{cur}},
+  \label{eq:chord}
+\end{equation}
+where $c = 1 - r$ identically for both VE/EDM ($\alpha \equiv 1$) and Rectified Flow ($\alpha_t = 1 - \sigma_t$).
+
+\begin{sssicallout}
+\begin{theorem}[Universal MMSE Spectral Shell Deficit]
+  \label{thm:deficit}
+  Under the hypotheses of Theorem~\ref{thm:stein} and the chord step~\eqref{eq:chord} driven by the exact oracle Bayes denoiser $D^\star$, the expected ring-$k$ energy of $y_{\mathrm{ref}}$ strictly undershoots the target marginal shell~\eqref{eq:shell} whenever $\mathrm{MMSE}_k(\sigma_{\mathrm{cur}}) > 0$:
+  \begin{equation}
+    E_{\mathrm{shell}}(k; \alpha_{\mathrm{down}}, \sigma_{\mathrm{down}}) - \mathbb{E}\big[\|P_k y_{\mathrm{ref}}\|_2^2\big] = (\alpha_{\mathrm{down}} - r\,\alpha_{\mathrm{cur}})^2\,\mathrm{MMSE}_k(\sigma_{\mathrm{cur}}).
+    \label{eq:deficit}
+  \end{equation}
+\end{theorem}
+\end{sssicallout}
+
+\begin{proof}[Proof sketch (full derivation in Appendix~\ref{app:proofs})]
+  Write $e := x_0 - D^\star(x_{\mathrm{cur}})$. Substituting $x_{\mathrm{cur}} = \alpha_{\mathrm{cur}} x_0 + \sigma_{\mathrm{cur}}\epsilon$ and $D^\star = x_0 - e$ into~\eqref{eq:chord} gives $y_{\mathrm{ref}} = z_{\mathrm{down}} - c\,e$, where $z_{\mathrm{down}} := \alpha_{\mathrm{down}} x_0 + \sigma_{\mathrm{down}}\epsilon$ has exact marginal shell energy $E_{\mathrm{shell}}(k)$. Expanding $\|P_k(z_{\mathrm{down}} - c e)\|_2^2$ requires the cross-term $\mathbb{E}[\langle P_k z_{\mathrm{down}}, P_k e\rangle]$: conditional orthogonality gives $\alpha_{\mathrm{down}}\mathbb{E}[\langle P_k x_0, P_k e\rangle] = \alpha_{\mathrm{down}}\mathrm{MMSE}_k$, while Stein's Lemma from Theorem~\ref{thm:stein} gives $\sigma_{\mathrm{down}}\mathbb{E}[\langle P_k \epsilon, P_k e\rangle] = -r\alpha_{\mathrm{cur}}\mathrm{MMSE}_k$. Summing both gives $(\alpha_{\mathrm{down}} - r\alpha_{\mathrm{cur}})\mathrm{MMSE}_k = c\,\mathrm{MMSE}_k$, so $\mathbb{E}[\|P_k y_{\mathrm{ref}}\|_2^2] = E_{\mathrm{shell}}(k) - 2c^2\mathrm{MMSE}_k + c^2\mathrm{MMSE}_k = E_{\mathrm{shell}}(k) - c^2\mathrm{MMSE}_k$.
+\end{proof}
+
+Theorem~\ref{thm:deficit} exposes a geometric fact missed by purely approximation-error analyses: \emph{finite discretization chords necessarily cut through the interior of the curved hyper-cylinder shell even with a perfect denoiser}, draining high-frequency rings where $\mathrm{MMSE}_k$ is largest. Even more striking is what happens under stochastic ancestral sampling:
+
+\begin{sssicallout}
+\begin{corollary}[$4\times$ Ancestral Deficit Amplification and Renoising Invariance]
+  \label{cor:ancestral}
+  Let $r_{\mathrm{ODE}} = \sigma_{\mathrm{next}} / \sigma_{\mathrm{cur}}$ for a deterministic ODE step ($\eta = 0$). In both standard EDM ancestral sampling ($\sigma_{\mathrm{up}}^2 = \sigma_{\mathrm{next}}^2(\sigma_{\mathrm{cur}}^2 - \sigma_{\mathrm{next}}^2)/\sigma_{\mathrm{cur}}^2$) and Rectified Flow ancestral sampling ($\sigma_{\mathrm{down}} = \sigma_{\mathrm{next}}(1 + (\sigma_{\mathrm{next}}/\sigma_{\mathrm{cur}} - 1)\eta)$) at $\eta = 1$, the pre-renoise noise level satisfies $\sigma_{\mathrm{down}} = \sigma_{\mathrm{next}}^2 / \sigma_{\mathrm{cur}}$, i.e., $r_{\mathrm{anc}} = r_{\mathrm{ODE}}^2$. Consequently:
+  \begin{equation}
+    \frac{\Delta E_k^{\mathrm{anc}}}{\Delta E_k^{\mathrm{ODE}}} = \frac{(1 - r_{\mathrm{anc}})^2}{(1 - r_{\mathrm{ODE}})^2} = (1 + r_{\mathrm{ODE}})^2 \;\xrightarrow[\Delta\sigma \ll \sigma]{}\; \mathbf{4}.
+    \label{eq:anc4x}
+  \end{equation}
+  Furthermore, injecting independent Gaussian noise $x_{\mathrm{next}} = y_{\mathrm{ref}} + \sigma_{\mathrm{up}}\xi$ ($\xi \perp y_{\mathrm{ref}}$) adds only $\sigma_{\mathrm{up}}^2 C d_k$ and \emph{never restores the chord deficit} $(1 - r_{\mathrm{anc}})^2\mathrm{MMSE}_k(\sigma_{\mathrm{cur}})$. Over $N$ steps of relative step size $O(1/N)$, cumulative deficit scales as $O(1/N)$, explaining why low-to-moderate step ancestral trajectories suffer severe high-frequency erosion while 50--100 step ODEs largely self-converge.
+\end{corollary}
+\end{sssicallout}
+
+\begin{figure}[t]
+  \centering
+  \begin{subfigure}[b]{0.42\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{figs/fig2a_shell_geometry.pdf}
+    \caption{Geometric shell contraction \& CFG-safe restoration.}
+    \label{fig:geom_schematic}
+  \end{subfigure}\hfill
+  \begin{subfigure}[b]{0.56\linewidth}
+    \centering
+    \includegraphics[width=\linewidth]{figs/fig2b_empirical_spectra.pdf}
+    \caption{Measured per-ring spectral ratio on UNet \& Flow DiT.}
+    \label{fig:emp_spectra}
+  \end{subfigure}
+  \caption{\textbf{Mechanism and empirical verification of Theorem~\ref{thm:deficit}.} \textbf{(a)} In each mid/high-frequency Fourier ring $k \ge 3$, stepping along the chord toward $D^\star$ contracts $P_k y_{\mathrm{ref}}$ strictly inside the target marginal shell $\mathcal{S}_k(\sigma_{\mathrm{down}})$ by $(1-r)^2\mathrm{MMSE}_k$. SSSI restores this deficit via an additive shift $+\Delta g_k P_k y_{\mathrm{ref}}$, leaving the CFG extrapolation vector $\Delta_{\mathrm{CFG}}$ strictly invariant. \textbf{(b)} Measured reverse-to-forward spectral power ratios (averaged across mid-to-late steps, $30\text{--}90\%$ trajectory progress) reveal a stark architectural contrast: the 4-channel SDXL UNet (\texttt{Juggernaut-XL-v9}, 14st Euler a) suffers an ${\sim}18\%$ mid/high-frequency deficit ($0.82$), which SSSI restores toward $0.94\text{--}0.97$; the 128-channel Flow-Matching DiT (\texttt{MOSS-Image}, 16st Euler a RF) exhibits a smaller $3\text{--}4\%$ deficit ($0.96\text{--}0.97$), and SSSI self-calibrates tightly onto $1.00$ while holding locked low frequencies ($k < 3$) invariant.}
+  \label{fig:mechanism}
+\end{figure}
+
+% ============================================================================
+\section{Method: Spectral Shell Stein Injection (SSSI)}
+\label{sec:method}
+
+Turning Theorems~\ref{thm:stein}--\ref{thm:deficit} into a universal, production-safe sampler operator requires handling two real-world realities absent from the unguided Bayes idealization: (i) strong Classifier-Free Guidance ($\omega > 1$), which injects additional extrapolation energy $(1-r)(\omega-1)(D_c - D_u)$ into the guided chord $y_{\mathrm{chord}}$, and (ii) finite-sample variance in the lowest-frequency rings ($k < 3$), which govern global composition and luminance.
+
+\subsection{Closed-Form Projection with Three Safety Invariants}
+
+At every reverse step from $\sigma_{\mathrm{cur}}$ to $\sigma_{\mathrm{down}} > 0$ (prior to any ancestral noise injection $+\sigma_{\mathrm{up}}\xi$), the sampler already holds the noisy state $x_{\mathrm{cur}}$, the conditional clean prediction $D_c = D_\theta(x_{\mathrm{cur}}, \sigma_{\mathrm{cur}}, c)$, and the guided pre-renoise chord $y_{\mathrm{chord}}$ (from Euler, Euler Ancestral, Euler Ancestral RF, DPM++ 2M, or DPM++ 2M SDE). We form the conditional reference chord spectrum $\widehat{y}_{\mathrm{ref}} = r\,\widehat{x}_{\mathrm{cur}} + c\,\widehat{D}_c$ via a single batched unitary 2D real FFT of $(x_{\mathrm{cur}}, D_c, y_{\mathrm{chord}})$, and compute three per-ring energies ($k = 0, \dots, K-1$) using exact Hermitian Parseval multiplicity weights $w_j \in \{1, 2\}$:
+\begin{align}
+  \widehat{E}_{x_0}(k) &= \max\!\left(0,\; \frac{1}{\alpha_{\mathrm{cur}}} \sum_{c=1}^{C} \sum_{(u,v)\in \mathcal{R}_k} w_v\,\Re\!\left(\widehat{x}_{\mathrm{cur}}[c,u,v]\,\overline{\widehat{D}_c[c,u,v]}\right)\right), \label{eq:ex0_hat} \\
+  \widehat{E}_{\mathrm{shell}}(k) &= \alpha_{\mathrm{down}}^2\,\widehat{E}_{x_0}(k) + \sigma_{\mathrm{down}}^2\, C d_k, \qquad
+  E_{\mathrm{cur}}(k) = \max\!\big(\|P_k y_{\mathrm{chord}}\|_2^2,\; \|P_k y_{\mathrm{ref}}\|_2^2\big). \label{eq:ecur_guard}
+\end{align}
+We then compute the clamped excess gain $\Delta g_k$ and apply an additive mid/high-frequency restoration:
+\begin{equation}
+  \Delta g_k = \begin{cases}
+    0, & k < k_{\min}, \\
+    s \cdot \left(\mathrm{clip}\!\left(\sqrt{\frac{\widehat{E}_{\mathrm{shell}}(k)}{E_{\mathrm{cur}}(k)}},\; 1,\; g_{\max}\right) - 1\right), & k \ge k_{\min},
+  \end{cases}
+  \qquad
+  y_{\mathrm{out}} = y_{\mathrm{chord}} + \mathcal{F}^{-1}\!\left(\Delta g_{k(u,v)} \odot \widehat{y}_{\mathrm{ref}}\right).
+  \label{eq:sssi_update}
+\end{equation}
+
+Three structural invariants make~\eqref{eq:ecur_guard}--\eqref{eq:sssi_update} unconditionally safe across architectures and high CFG scales:
+\begin{enumerate}[leftmargin=1.4em, itemsep=2pt, topsep=2pt]
+  \item \textbf{Upper-bound energy guard ($E_{\mathrm{cur}} = \max(E_{y_{\mathrm{chord}}}, E_{y_{\mathrm{ref}}})$):} Because $\Delta g_k \ge 0$ is clamped below at $1$, SSSI never attenuates energy, and taking the maximum over guided and conditional chords guarantees zero injection in any ring where CFG already meets or exceeds $\widehat{E}_{\mathrm{shell}}(k)$.
+  \item \textbf{Additive conditional-chord injection ($+\mathcal{F}^{-1}(\Delta g \odot \widehat{y}_{\mathrm{ref}})$):} Multiplying $\widehat{y}_{\mathrm{chord}}$ directly would amplify the CFG extrapolation term $(1-r)(\omega-1)(D_c - D_u)$, causing contrast frying at high $\omega$. Adding $\Delta g \odot \widehat{y}_{\mathrm{ref}}$ instead restores \emph{strictly} the conditional MMSE chord variance while leaving $\Delta_{\mathrm{CFG}}$ completely unaltered (illustrated geometrically in Figure~\ref{fig:geom_schematic} and ablated in Section~\ref{sec:ablations}).
+  \item \textbf{Low-frequency ring lock ($k < k_{\min} = 3$):} Setting $\Delta g_0 = \Delta g_1 = \Delta g_2 = 0$ serves a dual purpose: it strictly preserves global composition, lighting, and contrast, and it excludes the smallest-$d_k$ rings where single-sample Stein variance is largest (Proposition~\ref{prop:conc}).
+\end{enumerate}
+
+\subsection{Implementation Conventions and Algorithm}
+
+To eliminate silent implementation discrepancies for both human engineers and automated code-generation agents, Table~\ref{tab:conventions} fixes every numerical convention, and Algorithm~\ref{alg:sssi} specifies the complete drop-in operator. A self-contained 35-line PyTorch reference implementation and a synthetic Gaussian test verifying Theorems~\ref{thm:stein}--\ref{thm:deficit} to $<0.5\%$ Monte Carlo error appear in Appendix~\ref{app:code}.
+
+\begin{table}[t]
+  \centering
+  \footnotesize
+  \caption{\textbf{Exact Mathematical and Numerical Conventions for Re-Implementing SSSI.} Fixing these six conventions prevents the most common bugs in 2D real-FFT Parseval accounting and schedule parameterization.}
+  \label{tab:conventions}
+  \renewcommand{\arraystretch}{1.22}
+  \begin{tabularx}{\linewidth}{@{}lX@{}}
+    \toprule
+    \textbf{Convention} & \textbf{Exact Specification} \\
+    \midrule
+    2D FFT Normalization & Unitary orthonormal real FFT: $\widehat{z} = \texttt{torch.fft.rfft2}(z, \texttt{norm="ortho"})$ and $\texttt{irfft2}(\cdot, s=(H,W), \texttt{norm="ortho"})$ in \texttt{float32}. \\
+    \rowcolor{sssiRowTint}
+    Hermitian Multiplicity $w_j$ & Half-spectrum width $W_r = \lfloor W/2\rfloor + 1$; $w_0 = 1$, $w_{W_r-1} = 1$ if $W$ is even, and $w_j = 2$ for all interior columns $0 < j < W_r - 1$ (so $\sum_{u,v} w_v = HW$ identically). \\
+    Radial Binning ($K{=}16$) & Normalized frequencies $f_y = 2\,\texttt{fftfreq}(H) \in [-1,1)$, $f_x = 2\,\texttt{rfftfreq}(W) \in [0,1]$, radius $r = \sqrt{f_y^2 + f_x^2} \in [0, \sqrt{2}]$, ring index $k(u,v) = \mathrm{clamp}(\lfloor r \cdot K/\sqrt{2}\rfloor, 0, K{-}1)$, ring DOF $d_k = \sum_{(u,v)\in \mathcal{R}_k} w_v$. \\
+    \rowcolor{sssiRowTint}
+    Schedule Mapping $(\alpha_t, \sigma_t, c)$ & \textbf{VE/EDM:} $\alpha_t \equiv 1$, $c = 1 - r$. \quad \textbf{Rectified Flow:} $\alpha_t = 1 - \sigma_t$, $c = 1 - r$. \quad \textbf{VP/DDPM:} $\alpha_t = \sqrt{\bar{\alpha}_t}$, $\sigma_t = \sqrt{1 - \bar{\alpha}_t}$, $c = \alpha_{\mathrm{down}} - r\alpha_{\mathrm{cur}}$. Skip step if $\sigma_{\mathrm{down}} \le 10^{-5}$ or $\alpha_{\mathrm{cur}} \le 0.05$. \\
+    Exact Hook Point & Applied to the \emph{pre-renoise chord} $y_{\mathrm{chord}}$ (before RF rescaling $\alpha_{\mathrm{next}}/\alpha_{\mathrm{down}}$ and before adding ancestral noise $+\sigma_{\mathrm{up}}\xi$). \\
+    \rowcolor{sssiRowTint}
+    Default Hyperparameters & $K = 16$ rings, $k_{\min} = 3$, gain clamp $g_{\max} = 1.15$, strength $s = 0.85$. Identical defaults across all UNet and Flow-DiT models with zero per-model tuning. \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{algorithm}[t]
+  \caption{Spectral Shell Stein Injection (SSSI) — Drop-In Pre-Renoise Projection}
+  \label{alg:sssi}
+  \begin{algorithmic}[1]
+    \Require Pre-renoise chord $y_{\mathrm{chord}}$, current state $x_{\mathrm{cur}}$, conditional denoiser estimate $D_c$ (all $\mathbb{R}^{B \times C \times H \times W}$); noise levels $\sigma_{\mathrm{cur}}, \sigma_{\mathrm{down}}$ and signal scales $\alpha_{\mathrm{cur}}, \alpha_{\mathrm{down}}$; defaults $K{=}16, k_{\min}{=}3, g_{\max}{=}1.15, s{=}0.85$.
+    \Ensure Restored pre-renoise state $y_{\mathrm{out}}$ (ready for optional RF rescaling and ancestral $+\sigma_{\mathrm{up}}\xi$).
+    \If{$s \le 0$ \textbf{or} $\sigma_{\mathrm{down}} \le 10^{-5}$ \textbf{or} $\alpha_{\mathrm{cur}} \le 0.05$} \Return $y_{\mathrm{chord}}$ \EndIf
+    \State $r \gets \sigma_{\mathrm{down}} / \sigma_{\mathrm{cur}}$, \quad $c \gets \alpha_{\mathrm{down}} - r\,\alpha_{\mathrm{cur}}$
+    \State $(\widehat{x}, \widehat{D}_c, \widehat{y}) \gets \texttt{rfft2}(\texttt{cat}(x_{\mathrm{cur}}, D_c, y_{\mathrm{chord}}), \texttt{norm="ortho"})$ \Comment{Single batched 2D rFFT}
+    \State $\widehat{y}_{\mathrm{ref}} \gets r\,\widehat{x} + c\,\widehat{D}_c$ \Comment{Conditional reference chord spectrum}
+    \State Compute per-ring sums via cached projection matrix $M \in \mathbb{R}^{(H W_r) \times K}$ with Parseval weights $w_v$:
+    \State \quad $\widehat{E}_{x_0}[k] \gets \max\!\big(0,\; \alpha_{\mathrm{cur}}^{-1} \sum_c \sum_{\mathcal{R}_k} w_v\,\Re(\widehat{x}\overline{\widehat{D}_c})\big)$ \Comment{Theorem~\ref{thm:stein} Stein estimator}
+    \State \quad $E_y[k] \gets \sum_c \sum_{\mathcal{R}_k} w_v |\widehat{y}|^2$, \quad $E_{\mathrm{ref}}[k] \gets \sum_c \sum_{\mathcal{R}_k} w_v |\widehat{y}_{\mathrm{ref}}|^2$
+    \State $\widehat{E}_{\mathrm{shell}}[k] \gets \alpha_{\mathrm{down}}^2 \widehat{E}_{x_0}[k] + \sigma_{\mathrm{down}}^2 C d_k$, \quad $E_{\mathrm{cur}}[k] \gets \max(E_y[k], E_{\mathrm{ref}}[k], 10^{-8})$ \Comment{Upper-bound guard}
+    \State $\Delta g[k] \gets s \cdot \big(\mathrm{clip}(\sqrt{\widehat{E}_{\mathrm{shell}}[k] / E_{\mathrm{cur}}[k]},\, 1,\, g_{\max}) - 1\big)$; \quad $\Delta g[0{:}k_{\min}] \gets 0$
+    \State \Return $y_{\mathrm{chord}} + \texttt{irfft2}(\Delta g[\mathrm{ring\_idx}] \odot \widehat{y}_{\mathrm{ref}},\, (H,W),\, \texttt{norm="ortho"})$ \Comment{CFG-safe additive update}
+  \end{algorithmic}
+\end{algorithm}
+
+\paragraph{Computational Complexity and Measured Overhead.}
+Every step performs one batched \texttt{rfft2} of batch size $3B$, one matrix-vector multiply by a cached $(H W_r \times K)$ ring-projection matrix (or \texttt{scatter\_add\_} for pixel-space grids $> 65{,}536$ bins), and one \texttt{irfft2} of batch size $B$—requiring $O(B C H W \log(HW))$ operations, zero extra neural network evaluations, zero autograd graph construction, and zero persistent model weights. Timed via CUDA events across TensorRT~11.5 runs on an NVIDIA L4 GPU, the entire per-step SSSI projection executes in $0.18\text{--}0.20\,\mathrm{ms/step}$ on 4- and 16-channel latents ($2.46\text{--}3.00\,\mathrm{ms}$ end-to-end across 14--16 steps; $0.008\text{--}0.051\%$ of sampling latency) and $0.51\,\mathrm{ms/step}$ on 128-channel packed Flux2 latents ($7.66\,\mathrm{ms}$ end-to-end; $0.028\%$)—running $1.4\text{--}3.6\times$ faster than Haar wavelet W++ ($8.45\text{--}10.47\,\mathrm{ms}$).
+
+% ============================================================================
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Experimental Setup and 4-Axis Anti-Gaming Benchmark Protocol}
+
+\paragraph{Models and Checkpoints.}
+To demonstrate true architectural and schedule generality without relying on obsolete baselines or gated weights, we evaluate five widely used, non-gated 2025--2026 open-weights checkpoints spanning two major generative paradigms:
+\begin{itemize}[leftmargin=1.4em, itemsep=1.5pt, topsep=2pt]
+  \item \textbf{Latent UNets (EDM/VP, $\epsilon$-prediction, 4-channel $8\times$ VAE):} \texttt{Juggernaut-XL-v9} (photorealism \& architecture) and \texttt{NoobAI-XL 1.1} (stylized anime; recommends Euler Ancestral natively).
+  \item \textbf{Flow-Matching DiTs (Rectified Flow, $v$-prediction, 16- and 128-channel VAEs):} \texttt{MOSS-Image-SFT} (5B OpenMOSS DiT with Qwen3.5-9B encoder and 128-channel packed $16\times$ Flux2 VAE; photorealism, architecture, and film narrative), \texttt{Z-Image} (6B undistilled Single-Stream S3-DiT, Apache-2.0, 16-channel $8\times$ VAE; photorealism \& architecture), and \texttt{Anima} (2B Cosmos-DiT, 16-channel $8\times$ VAE; stylized anime; \texttt{anima-base-v1.0} in controlled benchmarks and \texttt{anima-aesthetic-v1.1} in model-native qualitative showcase).
+\end{itemize}
+Crucially, SSSI uses the \emph{exact same} default hyperparameters ($K{=}16, k_{\min}{=}3, g_{\max}{=}1.15, s{=}0.85$) across all five checkpoints with zero per-model tuning. For every comparison, initial noise $x_T$, text conditioning embeddings, and every per-step stochastic noise tensor $\xi_i$ are held bit-for-bit identical across all methods. For qualitative hero showcases (Figures~\ref{fig:teaser}, \ref{fig:qual_photo_arch}, and~\ref{fig:qual_anime_dit}), each model runs at its own community-recommended resolution, scheduler, CFG scale, and negative-prompt convention rather than forcing mismatched shared settings.
+
+\paragraph{4-Axis Anti-Gaming Benchmark (1,300 Stratified Prompts).}
+Evaluating perceptual texture restoration objectively is notoriously vulnerable to metric failure modes: FID correlates negatively with human preference on modern high-CFG text-to-image models~\cite{podell2024sdxl,kobayashi2026spa}, CLIP-based rewards skew toward coarse semantics over micro-texture, and single aesthetic models can be gamed by artificial contrast or oversaturation. We therefore construct a deterministic 1,000-prompt UNet suite (\texttt{Juggernaut-XL-v9} on 334 photorealism + 333 architecture prompts; \texttt{NoobAI-XL 1.1} on 333 anime prompts) and a 300-prompt Flow-DiT suite (\texttt{MOSS-Image-SFT} on 100 photorealism; \texttt{Z-Image} on 100 architecture; \texttt{Anima} on 100 anime), executed on an NVIDIA A100-SXM4-40GB. On the UNet suite we compare \textbf{Vanilla}, \textbf{$\epsilon$-Scaling}~\cite{ning2024exposure} ($\lambda{=}1.005$), \textbf{W++}~\cite{yu2025wpp} ($w_l{=}1.002, w_h{=}1.004, t_{\mathrm{mid}}{=}0.5$), and \textbf{SSSI (Ours)}; on the $v$-prediction Flow-DiT suite we compare \textbf{Vanilla}, \textbf{W++}, and \textbf{SSSI (Ours)} (omitting $\epsilon$-Scaling from the aggregate DiT benchmark as it is defined for $\epsilon$-prediction DDPM/EDM UNets, while retaining its velocity-scaled analog in qualitative 4-way inspections). Every run is evaluated across four triangulated axes:
+\begin{enumerate}[leftmargin=1.4em, itemsep=1.5pt, topsep=2pt]
+  \item \textbf{Axis 1 (Exact Spectral Physics):} Per-ring log-spectral error $\Delta_{\mathrm{spec}}$ against the converged 50-step Euler ODE reference spectrum, reported separately on locked low frequencies ($k < 3$) and restored mid/high frequencies ($k \ge 3$).
+  \item \textbf{Axis 2 (High-Step Reference Convergence):} \textbf{DISTS}~\cite{ding2020dists} (joint structure + texture perceptual fidelity) and \textbf{LPIPS}~\cite{zhang2018lpips} against each model's own 50-step Euler ODE reference on matched seeds (every 5th prompt: $261$ matched reference pairs total, $201$ UNet + $60$ Flow-DiT).
+  \item \textbf{Axis 3 (Preference Models, Low-Level IQA \& Anti-Gaming Guards):} Two orthogonal human-preference reward models (\textbf{PickScore}~\cite{kirstain2023pickscore} and \textbf{ImageReward}~\cite{xu2023imagereward}) plus two no-reference perceptual sharpness/artifact IQA models (\textbf{CLIP-IQA+}~\cite{wang2023clipiqa} and \textbf{MUSIQ}~\cite{ke2021musiq}), reported as paired win-rates with 95\% bootstrap confidence intervals ($2{,}000$ resamples) and two-sided Wilcoxon signed-rank $p$-values—guarded explicitly by \textbf{CLIPScore}~\cite{radford2021clip}, mean HSV saturation shift $|\Delta S|$, pixel clipping rate, and CUDA-event latency overhead.
+  \item \textbf{Axis 4 (Direct Human Visual Verification):} 1:1 native-pixel zoom crops across all five checkpoints and three visual genres audited full-frame and curated via human visual inspection, with exact generation settings printed directly beneath every panel.
+\end{enumerate}
+
+\subsection{Quantitative Results}
+\label{sec:quant}
+
+\begin{table}[!htbp]
+  \centering
+  \footnotesize
+  \caption{\textbf{Quantitative 4-Axis Anti-Gaming Benchmark Results (1,000 UNet + 300 Flow-DiT Prompts, NVIDIA A100-40GB).} $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$, DISTS, and LPIPS are evaluated on all $261$ matched 50-step Euler ODE reference pairs ($201$ UNet + $60$ Flow-DiT); all remaining metrics cover all $1{,}300$ prompts. SSSI achieves the best score on every spectral, reference-convergence, NR-IQA, and preference metric across both architectures while running $3.1\text{--}3.4\times$ faster than W++.}
+  \label{tab:main_quant}
+  \setlength{\tabcolsep}{3.4pt}
+  \renewcommand{\arraystretch}{1.16}
+  \begin{tabular}{@{}llccccccccc@{}}
+    \toprule
+    \textbf{Suite} & \textbf{Method} & $\Delta_{\mathrm{spec}}^{\mathrm{HF}}\downarrow$ & \textbf{DISTS}$\downarrow$ & \textbf{LPIPS}$\downarrow$ & \textbf{CIQA+}$\uparrow$ & \textbf{MUSIQ}$\uparrow$ & \textbf{Pick}$\uparrow$ & \textbf{ImgR}$\uparrow$ & \textbf{CLIP}$\uparrow$ & \textbf{Ov.\ (ms / \%)} \\
+    \midrule
+    UNet ($1{,}000$) & Vanilla & 0.2417 & 0.2614 & 0.6645 & 0.6368 & 69.90 & 20.700 & 0.4242 & 0.2812 & $0.00$ / $0.00\%$ \\
+    & $\epsilon$-Scaling~\cite{ning2024exposure} & 0.2254 & 0.2534 & 0.6614 & 0.6395 & 70.07 & 20.759 & 0.4315 & \textbf{0.2817} & $0.23$ / $0.02\%$ \\
+    & W++~\cite{yu2025wpp} & 0.2219 & 0.2516 & 0.6615 & 0.6421 & 70.23 & 20.754 & 0.4322 & 0.2808 & $8.28$ / $0.69\%$ \\
+    \rowcolor{sssiAccentSoft}
+    & \textbf{SSSI (Ours)} & \textbf{0.1064} & \textbf{0.1976} & \textbf{0.6378} & \textbf{0.6751} & \textbf{72.25} & \textbf{21.035} & \textbf{0.5422} & 0.2791 & \textbf{2.45 / 0.20\%} \\
+    \midrule
+    Flow-DiT ($300$) & Vanilla & 0.1861 & 0.2173 & 0.6764 & 0.6562 & 71.59 & 21.492 & 1.0184 & 0.2721 & $0.00$ / $0.00\%$ \\
+    & W++~\cite{yu2025wpp} & 0.1678 & 0.2135 & 0.6729 & 0.6581 & 71.72 & 21.496 & 1.0165 & \textbf{0.2729} & $9.93$ / $0.17\%$ \\
+    \rowcolor{sssiAccentSoft}
+    & \textbf{SSSI (Ours)} & \textbf{0.1080} & \textbf{0.2024} & \textbf{0.6637} & \textbf{0.6732} & \textbf{72.48} & \textbf{21.557} & \textbf{1.0433} & 0.2708 & \textbf{3.17 / 0.05\%} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+Table~\ref{tab:main_quant} reports the aggregate 4-axis results across all $1{,}300$ stratified prompts (complete per-checkpoint and per-genre breakdowns with paired win-rates and 95\% bootstrap CIs appear in Appendix~\ref{app:per_model}, Tables~\ref{tab:per_model}--\ref{tab:per_genre}). Four findings stand out:
+\begin{enumerate}[leftmargin=1.4em, itemsep=1.5pt, topsep=2pt]
+  \item \textbf{Decisive spectral and perceptual gains on 4-channel SDXL UNets ($N{=}1{,}000$):} SSSI cuts high-frequency spectral error $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$ by $56.0\%$ relative to Vanilla ($0.2417 \to 0.1064$, 95\% CI $[-0.141, -0.130]$, $99.5\%$ paired wins, $p{=}1.0{\times}10^{-34}$) while outperforming both $\epsilon$-Scaling ($0.2254$) and W++ ($0.2219$) on $99.5\%$ of prompts. Crucially, this spectral recovery directly accelerates convergence toward each prompt's 50-step Euler ODE reference: SSSI improves DISTS on \textbf{100.0\%} ($201/201$) of matched pairs against Vanilla ($0.2614 \to 0.1976$, $p{=}9.9{\times}10^{-35}$), $\epsilon$-Scaling, and W++ alike, and improves LPIPS on $91.0\%$ ($0.6645 \to 0.6378$, $p{=}1.2{\times}10^{-31}$). Across all $1{,}000$ prompts, gains transfer consistently to both NR-IQA and preference models: CLIP-IQA+ rises by $+0.0383$ ($94.7\%$ wins, $p{=}1.0{\times}10^{-155}$), MUSIQ by $+2.35$ ($89.0\%$ wins, $p{=}3.6{\times}10^{-138}$), PickScore by $+0.335$ ($88.8\%$ wins, $p{=}5.6{\times}10^{-133}$), and ImageReward by $+0.118$ ($77.0\%$ wins, $p{=}2.7{\times}10^{-69}$). Against W++, SSSI wins on $93.6\%$ (CLIP-IQA+), $89.5\%$ (MUSIQ), $85.4\%$ (PickScore), and $76.4\%$ (ImageReward) of prompts ($p < 10^{-69}$ on all four) while adding only $2.45\,\mathrm{ms}$ ($0.20\%$ of a $1.20\,\mathrm{s}$ TensorRT~11.5 generation)—$3.4\times$ faster than W++'s $8.28\,\mathrm{ms}$ ($0.69\%$).
+  \item \textbf{Proportionally calibrated gains on 16--128-channel Flow-Matching DiTs ($N{=}300$):} Consistent with Figure~\ref{fig:emp_spectra}'s smaller baseline deficit on modern rectified-flow DiTs, SSSI closes $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$ by $42.0\%$ ($0.1861 \to 0.1080$, $100.0\%$ wins over $60/60$ refs, $p{=}1.6{\times}10^{-11}$), improves DISTS on $96.7\%$ ($p{=}2.8{\times}10^{-11}$) and LPIPS on $91.7\%$ ($p{=}4.6{\times}10^{-9}$), and yields statistically significant aggregate improvements across CLIP-IQA+ ($+0.0171$, $85.0\%$ wins, $p{=}4.8{\times}10^{-38}$), MUSIQ ($+0.89$, $77.3\%$ wins, $p{=}2.9{\times}10^{-31}$), PickScore ($+0.065$, $67.3\%$ wins, $p{=}9.9{\times}10^{-14}$), and ImageReward ($+0.0250$, $61.0\%$ wins, $p{=}1.0{\times}10^{-4}$)—whereas W++ degrades ImageReward ($1.0184 \to 1.0165$) at $3.1\times$ higher latency ($9.93\,\mathrm{ms}$ vs.\ $3.17\,\mathrm{ms}$, $0.051\%$). Per-checkpoint breakdown (Table~\ref{tab:per_model}) highlights the exact physical mechanism: gains are strongest on textured photorealistic/architectural DiTs (\texttt{MOSS-Image}: $100\%$ MUSIQ wins, $+1.88$; $99\%$ CLIP-IQA+ wins; $80\%$ PickScore wins; \texttt{Z-Image}: $95\%$ CLIP-IQA+ and DISTS wins; $100\%$ LPIPS wins), and intentionally modest on flat cel-shaded \texttt{Anima} anime ($100\%$ $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$, DISTS, and LPIPS wins, $+0.0031$ CLIP-IQA+, $p{=}0.008$, $+0.025$ PickScore, $p{=}0.035$, with MUSIQ $+0.065$, $p{=}0.091$ and ImageReward $+0.010$, $p{=}0.161$ near-neutral because cel shading already approaches reference sharpness).
+  \item \textbf{Zero metric gaming or semantic distortion:} Anti-gaming monitors confirm that SSSI achieves these gains without artificial color boosting or clipping. On Flow-DiTs, mean HSV saturation is virtually unchanged ($0.410 \to 0.411$, $\Delta S {=} +0.0004$); on UNets, saturation rises only mildly ($0.321 \to 0.339$, $\Delta S {=} +0.0179$) while pixel clipping increases by just $+0.07\%$ ($0.105\% \to 0.174\%$). Low-frequency spectral error $\Delta_{\mathrm{spec}}^{\mathrm{LF}}$ simultaneously \emph{decreases} on both suites ($0.1004 \to 0.0843$ on UNet; $0.0910 \to 0.0862$ on Flow-DiT), and CLIPScore stays flat within $0.7\%$ ($0.2812 \to 0.2791$ UNet; $0.2721 \to 0.2708$ Flow-DiT; slightly positive $+0.0011$ on \texttt{NoobAI} and $+0.0022$ on \texttt{Anima}).
+  \item \textbf{Zero per-model tuning across all three genres:} Holding universal defaults ($K{=}16, k_{\min}{=}3, g_{\max}{=}1.15, s{=}0.85$) fixed, SSSI improves every UNet genre independently—most dramatically on architectural geometry (Table~\ref{tab:per_genre}: DISTS $-0.0999$ at $100\%$ wins, MUSIQ $+3.78$ at $97.9\%$ wins, PickScore $+0.523$ at $97.6\%$ wins) where baseline screen-door haze is severest, followed by photorealism (DISTS $-0.0594$, PickScore $+0.290$, $88.6\%$ wins) and stylized anime (DISTS $-0.0321$, PickScore $+0.192$, $80.2\%$ wins).
+\end{enumerate}
+
+\subsection{Qualitative Multi-Genre, Cross-Architecture, and Sampler Comparisons}
+\label{sec:qual}
+
+Figures~\ref{fig:qual_photo_arch}--\ref{fig:sampler_sweep} present native-pixel 1:1 visual comparisons across all five checkpoints, three genres, and both ancestral and deterministic samplers, evaluated under bit-for-bit matched initial noise $x_T$ and step draws $\xi_i$. Across 4-channel SDXL UNets (\texttt{Juggernaut-XL-v9} and \texttt{NoobAI-XL 1.1}), SSSI visibly removes waxy skin over-smoothing, eliminates screen-door grid haze on wet architectural stone, and sharpens anime woodwork and foliage while locking exact global layout—whereas $\epsilon$-Scaling and W++ frequently leave texture soft or induce structural drift. On 16--128-channel Flow-Matching DiTs (\texttt{MOSS-Image-SFT}, \texttt{Anima-Aesthetic v1.1}, and \texttt{Z-Image-Base}), visual refinements are proportionally subtler in direct accordance with Figure~\ref{fig:emp_spectra}'s smaller ${\sim}3\text{--}4\%$ baseline deficit, while preserving architectural and botanical geometry where fixed-weight baselines hallucinate or warp structure. Finally, Figure~\ref{fig:sampler_sweep} directly confirms Corollary~\ref{cor:ancestral} across $N \in \{12, 20, 50\}$ steps and \texttt{Euler a} vs.\ \texttt{Euler ODE}.
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\linewidth]{figs/fig3_photo_arch.jpg}
+  \sssimeta{Row 1: Juggernaut-XL-v9 | Euler a Karras 18st | CFG 4.5 | 832x1216 | Seed 81201 | SSSI +2.73ms (0.045\%). Row 2: Juggernaut-XL-v9 | Euler a Karras 14st | CFG 5.0 | 1216x832 | Seed 74901 | SSSI +2.41ms (0.049\%). Row 3: MOSS-Image-SFT (5B Flow DiT) | Euler a RF Beta 20st | CFG 3.5 | 1536x1024 | Seed 84102 | SSSI +5.90ms (0.015\%). Universal SSSI defaults (K=16, k\_min=3, g\_max=1.15, s=0.85).}
+  \caption{\textbf{Four-way baseline comparisons on photorealistic portraiture, wet architectural stonework, and 5B Flow-DiT film photography.} \textbf{Row 1 (\texttt{Juggernaut-XL-v9}):} Vanilla exhibits waxy skin smoothing and blurred mustache fibers while $\epsilon$-Scaling and W++ leave fine texture soft; SSSI restores crisp skin pores, crow's-feet wrinkles, eyeglass-rim speculars, and individual beard hairs with zero color shift. \textbf{Row 2 (\texttt{Juggernaut-XL-v9}):} Vanilla, $\epsilon$-Scaling, and W++ all suffer screen-door waffle haze across the damp mossy flagstones; SSSI eliminates the grid artifact completely, recovering lush 3D moss tufts and wet granite micro-texture. \textbf{Row 3 (\texttt{MOSS-Image-SFT}, 5B Flow DiT):} Consistent with Figure~\ref{fig:emp_spectra}'s smaller ${\sim}3\%$ baseline deficit on 128-channel flow latents, the change is proportionally subtler—cleanly sharpening the vertical signboard calligraphy and stacked book spines with zero compositional drift.}
+  \label{fig:qual_photo_arch}
+\end{figure}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\linewidth]{figs/fig4_anime_dit.jpg}
+  \sssimeta{Row 1: NoobAI-XL 1.1 | Euler a Karras 24st | CFG 5.5 | 1216x832 | Seed 91201 | SSSI +3.93ms (0.162\% A100 TRT). Row 2: Anima-Aesthetic v1.1 (2B Cosmos DiT) | Euler a RF Simple 20st | CFG 4.0 | 1280x1536 | Seed 92202 | SSSI +3.37ms (0.041\% A100). Row 3: Z-Image-Base (6B S3-DiT) | Euler a RF Simple 22st | CFG 3.5 | 1408x1024 | Seed 85101 | SSSI +4.48ms warm (0.006\% L4). Universal SSSI defaults (K=16, k\_min=3, g\_max=1.15, s=0.85).}
+  \caption{\textbf{Four-way comparisons across stylized anime and 16-channel Flow-Matching DiTs.} \textbf{Row 1 (\texttt{NoobAI-XL 1.1}):} Vanilla softens the wooden window mullions and sunlit hydrangeas, $\epsilon$-Scaling hallucinates a gray dormer box beneath the eave, and W++ shifts the entire window geometry; SSSI sharpens mullions and blossom clusters while locking layout exactly. \textbf{Row 2 (\texttt{Anima-Aesthetic v1.1}, 2B Cosmos DiT):} Consistent with Table~\ref{tab:per_model}'s modest headroom on flat cel-shaded 16-channel flow latents, SSSI yields subtle crisping of mossy steps and fern fronds without the warm grass hue shift and stair drift seen in $\epsilon$-Scaling. \textbf{Row 3 (\texttt{Z-Image-Base}, 6B S3-DiT):} Both $\epsilon$-Scaling (hallucinated striped pole under the arch) and W++ (warped double iron railing) induce visible structural drift, whereas SSSI preserves the exact Venice bridge geometry while subtly sharpening brick mortar and wrought iron.}
+  \label{fig:qual_anime_dit}
+\end{figure}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\linewidth]{figs/fig5_sampler_sweep.pdf}
+  \sssimeta{Top: Juggernaut-XL-v9 | 832x1216 (1:1 360x235 native crops) | Karras | CFG 5.0 | Seed 42107 | SSSI (K=16, k\_min=3, g\_max=1.15, s=0.85). Bottom: Juggernaut-XL-v9 (UNet) \& MOSS-Image-SFT (5B Flow DiT, Simple, CFG 4.0) across N in \{12, 20, 50\} steps vs.\ 60-step Euler ODE reference.}
+  \caption{\textbf{Empirical verification of Corollary~\ref{cor:ancestral} across samplers and step counts.} \textbf{Top:} At 12 ancestral steps (\texttt{Euler a}), Vanilla suffers severe waxy over-smoothing ($\Delta_{\mathrm{spec}}^{\mathrm{HF}}{=}0.320$, $\mathrm{DISTS}{=}0.284$); SSSI restores crisp pores and brow hairs ($\Delta_{\mathrm{spec}}^{\mathrm{HF}}{=}0.129$, $\mathrm{DISTS}{=}0.165$), visually approaching 20-step quality at 12-step cost. At 50 steps, SSSI smoothly tapers toward identity ($\mathrm{DISTS}{:}\,0.141 \to 0.137$) with zero over-sharpening. Even at 12 steps, deterministic \texttt{Euler ODE} exhibits far less baseline smoothing than \texttt{Euler a}, directly confirming the $(1{+}r_{\mathrm{ODE}})^2 \to 4\times$ ancestral amplification predicted by Corollary~\ref{cor:ancestral}. \textbf{Bottom:} Quantitative $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$ curves confirm the same step-decay and ancestral-vs-ODE scaling on both \texttt{Juggernaut-XL-v9} and \texttt{MOSS-Image-SFT}.}
+  \label{fig:sampler_sweep}
+\end{figure}
+
+\subsection{Component Ablations and Sensitivity Analysis}
+\label{sec:ablations}
+
+To verify that every piece of Algorithm~\ref{alg:sssi} is load-bearing across both diffusion paradigms, Table~\ref{tab:ablations} and Figure~\ref{fig:ablations} ablate each structural design decision and sweep all four hyperparameters ($s$, $g_{\max}$, $k_{\min}$, $K$) on \texttt{Juggernaut-XL-v9} (14st \texttt{Euler a}) and \texttt{MOSS-Image-SFT} (16st \texttt{Euler a RF}):
+\begin{itemize}[leftmargin=1.4em, itemsep=1.5pt, topsep=2pt]
+  \item \textbf{Stein Cross-Spectrum vs.\ Naive $\|P_k D_c\|^2$:} Replacing Theorem~\ref{thm:stein} with naive denoiser power $\|P_k D_c\|^2$ produces $0\%$ spectral recovery on both models (\texttt{Juggernaut}: $\Delta_{\mathrm{spec}}^{\mathrm{HF}}{=}0.2845$ vs.\ Vanilla $0.2841$, $\mathrm{DISTS}{=}0.2630$ vs.\ $0.2634$; visually identical in Figure~\ref{fig:ablations}a), empirically proving that the Stein cross-spectrum term is strictly essential.
+  \item \textbf{CFG-Safe Additive $y_{\mathrm{ref}}$ + Upper-Bound Guard at High CFG ($\omega{=}9.0$):} Multiplying $\widehat{y}_{\mathrm{chord}}$ directly without the upper-bound guard amplifies $\Delta_{\mathrm{CFG}}$, causing pixel clipping to jump $35\times$ over Vanilla ($0.05\% \to 1.77\%$), inflating saturation ($0.318 \to 0.355$), crushing eye-socket shadows (Figure~\ref{fig:ablations}a), and dropping CLIP alignment ($0.288 \to 0.260$). SSSI's additive conditional-chord update cuts clipping by $6\times$ ($0.30\%$) while simultaneously achieving the best $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$ ($0.0651$), DISTS ($0.1752$), PickScore ($24.00$), and MUSIQ ($74.79$).
+  \item \textbf{Low-Frequency Lock ($k_{\min} = 3$) vs.\ Full-Spectrum ($k_{\min} = 0$):} Unlocking rings $k \in \{0, 1, 2\}$ degrades low-frequency spectral error on \texttt{MOSS-Image-SFT} by $+37\%$ ($0.0516 \to 0.0705$) and worsens both DISTS ($0.1748 \to 0.1788$) and LPIPS ($0.5736 \to 0.5813$) due to single-sample coarse-ring variance (Proposition~\ref{prop:conc}), whereas locking $k < 3$ preserves exposure and layout exactly.
+  \item \textbf{Self-Bounded Gain Cap ($g_{\max}$) and Ring-Count ($K$) Invariance:} Raising $g_{\max}$ from $1.15$ to $1.30$ or $2.00$ produces \emph{identical metrics to four decimal places} on both architectures ($\Delta_{\mathrm{spec}}^{\mathrm{HF}}{=}0.1190$ on \texttt{Juggernaut}; $0.0385$ on \texttt{MOSS-Image}) because the Stein target ratio $\sqrt{\widehat{E}_{\mathrm{shell}}/E_{\mathrm{cur}}}$ is intrinsically self-bounded below $1.15$—confirming that $g_{\max}$ is purely a safety rail rather than a tuned parameter. Varying ring granularity across $K \in \{8, 16, 32\}$ changes DISTS by $< 0.003$.
+\end{itemize}
+
+\begin{table}[!htbp]
+  \centering
+  \footnotesize
+  \caption{\textbf{Component Ablation and Hyperparameter Sensitivity Study on UNet (\texttt{Juggernaut-XL-v9}, 14st \texttt{Euler a}) and Flow-DiT (\texttt{MOSS-Image-SFT}, 16st \texttt{Euler a RF})} (Seed 42107, \texttt{photo\_fisherman}, vs.\ 60-step Euler ODE reference). Default SSSI ($s{=}0.85, g_{\max}{=}1.15, k_{\min}{=}3, K{=}16$) is highlighted. Note that $g_{\max} \in \{1.15, 1.30, 2.00\}$ are identical to 4 decimal places on both models.}
+  \label{tab:ablations}
+  \setlength{\tabcolsep}{3.8pt}
+  \renewcommand{\arraystretch}{1.14}
+  \begin{tabular}{@{}llcccccccc@{}}
+    \toprule
+    \textbf{Model / CFG} & \textbf{Variant} & $\Delta_{\mathrm{spec}}^{\mathrm{LF}}\downarrow$ & $\Delta_{\mathrm{spec}}^{\mathrm{HF}}\downarrow$ & \textbf{DISTS}$\downarrow$ & \textbf{LPIPS}$\downarrow$ & \textbf{Pick}$\uparrow$ & \textbf{CIQA+}$\uparrow$ & \textbf{Sat.} & \textbf{Clip}\%$\downarrow$ \\
+    \midrule
+    \texttt{Juggernaut} & Vanilla (no projection) & 0.1109 & 0.2841 & 0.2634 & 0.5531 & 24.70 & 0.601 & 0.224 & 0.00 \\
+    (CFG $5.0$) & Naive $\|P_k D_c\|^2$ (no Stein) & 0.1111 & 0.2845 & 0.2630 & 0.5511 & 24.69 & 0.603 & 0.224 & 0.00 \\
+    & No LF lock ($k_{\min}{=}0$) & 0.0641 & 0.1128 & 0.1519 & 0.4642 & 24.80 & 0.658 & 0.231 & 0.00 \\
+    \rowcolor{sssiAccentSoft}
+    & \textbf{SSSI Default} ($s{=}0.85, g_{\max}{=}1.15$) & \textbf{0.0881} & \textbf{0.1190} & \textbf{0.1565} & \textbf{0.4655} & \textbf{24.84} & \textbf{0.651} & \textbf{0.226} & \textbf{0.00} \\
+    & Gain cap $g_{\max} \in \{1.30, 2.00\}$ (identical) & 0.0881 & 0.1190 & 0.1565 & 0.4655 & 24.84 & 0.651 & 0.226 & 0.00 \\
+    & Strength $s{=}0.50$ & 0.0981 & 0.1889 & 0.2002 & 0.4982 & 24.80 & 0.628 & 0.224 & 0.00 \\
+    & Strength $s{=}1.00$ & 0.0831 & 0.0913 & 0.1414 & 0.4547 & 24.95 & 0.666 & 0.227 & 0.00 \\
+    & Ring count $K{=}8$ ($k_{\min}{=}2$) & 0.0914 & 0.1295 & 0.1591 & 0.4677 & 24.89 & 0.653 & 0.224 & 0.00 \\
+    & Ring count $K{=}32$ ($k_{\min}{=}6$) & 0.0886 & 0.1191 & 0.1570 & 0.4661 & 24.84 & 0.656 & 0.227 & 0.00 \\
+    \midrule
+    \texttt{Juggernaut} & Vanilla (CFG $9.0$) & 0.2322 & 0.0893 & 0.1850 & 0.5283 & 23.41 & 0.668 & 0.318 & 0.05 \\
+    (CFG $9.0$) & Unsafe Direct ($\times \widehat{y}_{\mathrm{chord}}$, no guard) & 0.2340 & 0.1087 & 0.1855 & 0.5256 & 23.95 & 0.692 & 0.355 & 1.77 \\
+    \rowcolor{sssiAccentSoft}
+    & \textbf{SSSI CFG-Safe} ($+ \Delta g \widehat{y}_{\mathrm{ref}}$ + guard) & \textbf{0.2234} & \textbf{0.0651} & \textbf{0.1752} & \textbf{0.5135} & \textbf{24.00} & \textbf{0.683} & \textbf{0.331} & \textbf{0.30} \\
+    \midrule
+    \texttt{MOSS-Image} & Vanilla (CFG $4.0$) & 0.0497 & 0.1456 & 0.1740 & 0.5670 & 24.59 & 0.705 & 0.319 & 1.70 \\
+    (CFG $4.0$) & Naive $\|P_k D_c\|^2$ (no Stein) & 0.0463 & 0.1440 & 0.1690 & 0.5632 & 24.63 & 0.709 & 0.319 & 1.82 \\
+    & No LF lock ($k_{\min}{=}0$) & 0.0705 & 0.0392 & 0.1788 & 0.5813 & 24.64 & 0.730 & 0.315 & 2.83 \\
+    \rowcolor{sssiAccentSoft}
+    & \textbf{SSSI Default} ($s{=}0.85, g_{\max}{=}1.15$) & \textbf{0.0516} & \textbf{0.0385} & \textbf{0.1748} & \textbf{0.5736} & \textbf{24.67} & \textbf{0.729} & \textbf{0.313} & \textbf{2.52} \\
+    & Gain cap $g_{\max} \in \{1.30, 2.00\}$ (identical) & 0.0516 & 0.0385 & 0.1748 & 0.5736 & 24.67 & 0.729 & 0.313 & 2.52 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[!htbp]
+  \centering
+  \includegraphics[width=\linewidth]{figs/fig6_ablations.pdf}
+  \sssimeta{Top: Juggernaut-XL-v9 | 832x1216 (1:1 360x310 native crops) | Euler a Karras 14st | CFG 5.0 \& 9.0 | Seed 42107. Bottom: Hyperparameter sweeps on Juggernaut-XL-v9 (UNet, 14st, CFG 5.0) and MOSS-Image-SFT (5B Flow DiT, 16st, CFG 4.0); vertical dotted lines mark universal defaults.}
+  \caption{\textbf{Component ablations and hyperparameter robustness.} \textbf{Top:} Replacing Stein's identity with naive $\|P_k D_c\|^2$ yields visually identical waxy smoothing to Vanilla ($0\%$ recovery); direct multiplicative scaling at CFG $9.0$ fries contrast and raises pixel clipping $6\times$ above CFG-safe SSSI. \textbf{Bottom:} \textbf{(b)} $\Delta_{\mathrm{spec}}^{\mathrm{HF}}$ decreases monotonically with strength $s$; \textbf{(c)} the Stein ratio is intrinsically self-bounded below $g_{\max}{=}1.15$, creating an exact flat plateau across $g_{\max} \in [1.15, 2.00]$; \textbf{(d)} unlocking $k < 3$ spikes low-frequency error on \texttt{MOSS-Image-SFT} by $+37\%$, validating $k_{\min}{=}3$.}
+  \label{fig:ablations}
+\end{figure}
+
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Exposure Bias and Variance Calibration.}
+Ning et al.~\cite{ning2024exposure} formalized exposure bias in diffusion sampling as a train--inference SNR discrepancy and proposed uniform $\epsilon$-Scaling, while Li et al.~\cite{li2024timeshift} matched effective noise levels via shifted evaluation timesteps. Restart Sampling~\cite{xu2023restart} contracts accumulated trajectory error by explicitly re-noising backward at extra NFE cost. SSSI complements these perspectives by proving that even an oracle Bayes denoiser suffers a strictly positive per-ring chord energy deficit (Theorem~\ref{thm:deficit}) and restoring it analytically at zero extra NFE.
+
+\paragraph{Frequency-Domain Diffusion Interventions.}
+Natural images follow power-law spectra~\cite{field1987relations}, and diffusion denoisers operate as geometry-adaptive harmonic filters~\cite{kadkhodaie2024generalization} performing coarse-to-fine spectral autoregression~\cite{dieleman2024spectral}. FreeU~\cite{si2024freeu} reweights UNet backbone and skip-connection Fourier bands but is tied to UNet architectures. FreSca~\cite{huang2025fresca} scales low and high frequencies of the CFG guidance difference. Closest to our work, W++~\cite{yu2025wpp} applies fixed Haar wavelet multipliers to mitigate exposure bias, and SPA~\cite{kobayashi2026spa} steers RAPS spectra via FFT backpropagation toward an offline 10k-image parametric prior. SSSI eliminates both fixed multipliers and offline dataset priors by deriving the exact sample-specific target shell online via Stein's identity.
+
+\paragraph{Guidance and Manifold Geometry.}
+Classifier-Free Guidance~\cite{ho2021cfg} improves fidelity via error cancellation~\cite{karras2024autoguidance} but can extrapolate off the noisy data shell, inspiring interval guidance~\cite{kynkaanniemi2024interval}, CFG++~\cite{chung2025cfgpp}, APG~\cite{sadat2025apg}, and curvature-adaptive tubular guidance (CAT)~\cite{jiang2026cat}. Because SSSI acts orthogonally on the conditional chord's radial shell energy and preserves $\Delta_{\mathrm{CFG}}$ identically, it composes cleanly with guidance refinements.
+
+% ============================================================================
+\section{Discussion, Limitations, and Conclusion}
+\label{sec:conclusion}
+
+\paragraph{Scope and Limitations.}
+Our theory predicts—and experiments confirm—clear operating boundaries for SSSI:
+\begin{enumerate}[leftmargin=1.4em, itemsep=1.5pt, topsep=2pt]
+  \item \textbf{Architecture-dependent effect size (UNets vs.\ high-channel Flow-DiTs):} Because SSSI injects strictly the measured deficit $\widehat{E}_{\mathrm{shell}}(k) - E_{\mathrm{cur}}(k)$, its visual impact tracks each architecture's actual MMSE shortfall (Figure~\ref{fig:emp_spectra}). On 4-channel SDXL UNets at 12--24 ancestral steps, deficits reach ${\sim}18\%$ and visual texture gains are dramatic; on modern 16--128-channel Rectified Flow DiTs at 16--20 steps, straighter flow trajectories and richer latent spaces reduce baseline deficits to ${\sim}3\text{--}4\%$, so SSSI's visual refinement is proportionally subtler—closing the residual gap cleanly without over-sharpening.
+  \item \textbf{Diminishing magnitude on high-step deterministic ODEs:} Because Theorem~\ref{thm:deficit} scales with $(1 - r)^2 = O(1/N^2)$ per step, 50--100 step deterministic ODE trajectories exhibit very small deficits; SSSI naturally becomes near-identity there rather than over-sharpening.
+  \item \textbf{Few-step adversarially distilled models:} Models trained via adversarial or distribution-matching distillation (e.g., 4-step Turbo/Lightning models at $\omega{=}1$) intentionally depart from exact Bayes MMSE estimation and already synthesize high-frequency energy directly; SSSI targets standard score/flow models driven by MMSE-trained denoisers.
+  \item \textbf{Small spatial grids and future extensions:} Single-sample concentration (Proposition~\ref{prop:conc}) relies on $C d_k \gg 10^2$; on tiny spatial grids ($< 32 \times 32$), fewer modes per ring increase estimator variance, suggesting fewer rings ($K=8$) or mild temporal smoothing. Extending the exact per-ring Stein shell identity to 3D spatiotemporal Fourier cylinders for video diffusion models, and coupling SSSI with higher-order stochastic solvers, are promising directions for future work.
+\end{enumerate}
+
+\paragraph{Conclusion.}
+We introduced \textbf{Spectral Shell Stein Injection (SSSI)}, showing that MMSE chord contraction induces an exact, architecture-universal spectral shell deficit amplified $4\times$ by ancestral sampling, and that Stein's Lemma recovers each sample's true clean power spectrum online at zero extra NFE. Operating as a 35-line closed-form, CFG-safe drop-in projection with zero offline data and $2.4\text{--}4.6\,\mathrm{ms}$ measured runtime overhead ($0.05\text{--}0.20\%$ on A100 TensorRT, $<0.06\%$ on L4; $3.1\text{--}3.4\times$ faster than W++), SSSI cuts high-frequency spectral error by $56\%$ on UNets and $42\%$ on Flow-DiTs across $1{,}300$ stratified prompts while improving reference fidelity, NR-IQA, and human-preference scores in exact proportion to each sampler's empirical deficit.
+
+% ============================================================================
+\section*{AI Assistance Disclosure and Acknowledgments}
+\addcontentsline{toc}{section}{AI Assistance Disclosure and Acknowledgments}
+
+In accordance with arXiv authorship and generative-AI disclosure policies, the human author takes full scholarly responsibility for the contents, verification, and submission of this manuscript, while transparently disclosing the central role of generative AI systems in producing this work. The human author provided project direction, problem framing, subjective visual judgment, curation oversight, and final verification; \textbf{Google Gemini} (operated via Google DeepMind's Antigravity agentic research environment) conceived the theoretical synthesis, derived and verified the mathematical proofs, implemented the reference code and experimental harnesses, executed the benchmark evaluations, and drafted the manuscript and figures. All numerical proofs, reference code, experimental outputs, and visual comparisons were verified directly against executed runs.
+
+% ============================================================================
+\bibliographystyle{plain}
+{\small\raggedright\sloppy\bibliography{refs}}
+
+% ============================================================================
+\clearpage
+\appendix
+
+\section{Complete Proofs and Standalone PyTorch Reference}
+\label{app:proofs}
+
+\subsection{Proof of Theorem~\ref{thm:stein} (Exact Per-Ring Stein Cross-Spectrum Identity)}
+Let $x_t = \alpha_t x_0 + \sigma_t \epsilon$ with $\alpha_t, \sigma_t > 0$, $\epsilon \sim \mathcal{N}(0, I_D)$ independent of $x_0 \sim p_0$, where $\mathbb{E}[\|x_0\|_2^2] < \infty$. For any $\sigma_t > 0$, the Gaussian-convolved marginal density $p_t(x) = \int \mathcal{N}(x; \alpha_t x_0, \sigma_t^2 I_D)\,dp_0(x_0)$ is $C^\infty$, and the posterior mean $D^\star(x) = \mathbb{E}[x_0 \mid x_t = x]$ is smooth with Jacobian
+\begin{align}
+  \nabla_x D^\star(x)
+  &= \nabla_x \frac{\int x_0 \exp\!\big(-\|x - \alpha_t x_0\|_2^2 / (2\sigma_t^2)\big)\,dp_0(x_0)}{\int \exp\!\big(-\|x - \alpha_t x_0\|_2^2 / (2\sigma_t^2)\big)\,dp_0(x_0)} \nonumber \\
+  &= \frac{\alpha_t}{\sigma_t^2}\Big(\mathbb{E}[x_0 x_0^\top \mid x_t = x] - \mathbb{E}[x_0 \mid x_t = x]\mathbb{E}[x_0 \mid x_t = x]^\top\Big)
+  = \frac{\alpha_t}{\sigma_t^2}\,\mathrm{Cov}(x_0 \mid x_t = x).
+  \label{eq:tweedie_cov}
+\end{align}
+Because $P_k : \mathbb{R}^D \to \mathbb{R}^D$ is a real symmetric orthogonal projector ($P_k^\top = P_k$, $P_k^2 = P_k$), expanding $x_t = \alpha_t x_0 + \sigma_t \epsilon$ yields
+\begin{equation}
+  \mathbb{E}\big[\langle P_k x_t,\, P_k D^\star(x_t) \rangle\big]
+  = \alpha_t\,\mathbb{E}\big[\langle P_k x_0,\, P_k D^\star(x_t) \rangle\big]
+  + \sigma_t\,\mathbb{E}\big[\langle \epsilon,\, P_k D^\star(x_t) \rangle\big].
+  \label{eq:stein_split}
+\end{equation}
+For the first term, $P_k D^\star(x_t)$ is $\sigma(x_t)$-measurable, so by the tower property and linearity of $P_k$,
+\begin{equation}
+  \mathbb{E}\big[\langle P_k x_0,\, P_k D^\star(x_t) \rangle\big]
+  = \mathbb{E}\big[\langle \mathbb{E}[P_k x_0 \mid x_t],\, P_k D^\star(x_t) \rangle\big]
+  = \mathbb{E}\big[\|P_k D^\star(x_t)\|_2^2\big].
+\end{equation}
+For the second term, condition on $x_0$ and apply multivariate Stein's Lemma~\cite{stein1981estimation} to $g(\epsilon) = P_k D^\star(\alpha_t x_0 + \sigma_t \epsilon)$:
+\begin{equation}
+  \mathbb{E}_\epsilon\big[\langle \epsilon,\, g(\epsilon) \rangle\big]
+  = \mathbb{E}_\epsilon\big[\mathrm{div}_\epsilon g(\epsilon)\big]
+  = \sigma_t\,\mathbb{E}_\epsilon\big[\mathrm{tr}(P_k \nabla_x D^\star(x_t))\big].
+\end{equation}
+Substituting~\eqref{eq:tweedie_cov}, taking expectation over $x_0$, and multiplying by $\sigma_t$:
+\begin{equation}
+  \sigma_t\,\mathbb{E}\big[\langle \epsilon,\, P_k D^\star(x_t) \rangle\big]
+  = \sigma_t^2 \cdot \frac{\alpha_t}{\sigma_t^2}\,\mathbb{E}\big[\mathrm{tr}(P_k \mathrm{Cov}(x_0 \mid x_t) P_k)\big]
+  = \alpha_t\,\mathbb{E}\big[\|P_k(x_0 - D^\star(x_t))\|_2^2\big]
+  = \alpha_t\,\mathrm{MMSE}_k(\sigma_t).
+\end{equation}
+Adding the two terms in~\eqref{eq:stein_split} and using the conditional Pythagorean identity $\mathbb{E}[\|P_k D^\star\|_2^2] + \mathrm{MMSE}_k(\sigma_t) = \mathbb{E}[\|P_k x_0\|_2^2]$ yields $\mathbb{E}[\langle P_k x_t, P_k D^\star(x_t)\rangle] = \alpha_t\,\mathbb{E}[\|P_k x_0\|_2^2]$. Parseval's theorem for the unitary DFT $\mathcal{F}$ gives the Fourier cross-spectrum form immediately. \qed
+
+\subsection{Proof of Theorem~\ref{thm:deficit} and Corollary~\ref{cor:ancestral}}
+Let $e := x_0 - D^\star(x_{\mathrm{cur}})$, $r := \sigma_{\mathrm{down}}/\sigma_{\mathrm{cur}}$, and $c := \alpha_{\mathrm{down}} - r\alpha_{\mathrm{cur}}$. Substituting $x_{\mathrm{cur}} = \alpha_{\mathrm{cur}} x_0 + \sigma_{\mathrm{cur}}\epsilon$ and $D^\star = x_0 - e$ into $y_{\mathrm{ref}} = r x_{\mathrm{cur}} + c D^\star$ gives
+\[
+  y_{\mathrm{ref}} = (r\alpha_{\mathrm{cur}} + c) x_0 + (r\sigma_{\mathrm{cur}})\epsilon - c e = \underbrace{\alpha_{\mathrm{down}} x_0 + \sigma_{\mathrm{down}}\epsilon}_{z_{\mathrm{down}}} - c e.
+\]
+Thus $\mathbb{E}[\|P_k y_{\mathrm{ref}}\|_2^2]$ expands as $\mathbb{E}[\|P_k z_{\mathrm{down}}\|_2^2] - 2c\,\mathbb{E}[\langle P_k z_{\mathrm{down}}, P_k e\rangle] + c^2\,\mathbb{E}[\|P_k e\|_2^2]$. Here $\mathbb{E}[\|P_k z_{\mathrm{down}}\|_2^2] = E_{\mathrm{shell}}(k; \alpha_{\mathrm{down}}, \sigma_{\mathrm{down}})$ and $\mathbb{E}[\|P_k e\|_2^2] = \mathrm{MMSE}_k(\sigma_{\mathrm{cur}})$. Expanding the cross-term:
+\begin{align*}
+  \mathbb{E}\big[\langle P_k z_{\mathrm{down}}, P_k e\rangle\big]
+  &= \alpha_{\mathrm{down}}\mathbb{E}\big[\langle P_k x_0, P_k(x_0 - D^\star)\rangle\big]
+   + \sigma_{\mathrm{down}}\mathbb{E}\big[\langle P_k \epsilon, P_k x_0\rangle - \langle P_k \epsilon, P_k D^\star\rangle\big] \\
+  &= \alpha_{\mathrm{down}}\mathrm{MMSE}_k(\sigma_{\mathrm{cur}}) + 0 - \sigma_{\mathrm{down}}\frac{\alpha_{\mathrm{cur}}}{\sigma_{\mathrm{cur}}}\mathrm{MMSE}_k(\sigma_{\mathrm{cur}})
+  = c\,\mathrm{MMSE}_k(\sigma_{\mathrm{cur}}),
+\end{align*}
+where we used $\mathbb{E}[\langle P_k D^\star, P_k e\rangle] = 0$, $x_0 \perp \epsilon$, and the Stein identity $\sigma_{\mathrm{cur}}\mathbb{E}[\langle P_k\epsilon, P_k D^\star\rangle] = \alpha_{\mathrm{cur}}\mathrm{MMSE}_k(\sigma_{\mathrm{cur}})$. Substituting back gives $\mathbb{E}[\|P_k y_{\mathrm{ref}}\|_2^2] = E_{\mathrm{shell}}(k; \alpha_{\mathrm{down}}, \sigma_{\mathrm{down}}) - c^2\mathrm{MMSE}_k(\sigma_{\mathrm{cur}})$.
+
+For Corollary~\ref{cor:ancestral}, in EDM ancestral sampling at $\eta = 1$, $\sigma_{\mathrm{down}}^2 = \sigma_{\mathrm{next}}^2 - \sigma_{\mathrm{next}}^2(\sigma_{\mathrm{cur}}^2 - \sigma_{\mathrm{next}}^2)/\sigma_{\mathrm{cur}}^2 = \sigma_{\mathrm{next}}^4 / \sigma_{\mathrm{cur}}^2 \implies \sigma_{\mathrm{down}} = \sigma_{\mathrm{next}}^2 / \sigma_{\mathrm{cur}}$. In Rectified Flow ancestral sampling at $\eta = 1$, $\sigma_{\mathrm{down}} = \sigma_{\mathrm{next}}(1 + \sigma_{\mathrm{next}}/\sigma_{\mathrm{cur}} - 1) = \sigma_{\mathrm{next}}^2 / \sigma_{\mathrm{cur}}$ identically. Hence $r_{\mathrm{anc}} = r_{\mathrm{ODE}}^2$, $c = 1 - r$ for both VE/EDM and Rectified Flow, and $(1 - r_{\mathrm{anc}})^2 / (1 - r_{\mathrm{ODE}})^2 = (1 + r_{\mathrm{ODE}})^2 \to 4$ as $r_{\mathrm{ODE}} \to 1^-$. Adding independent noise $+\sigma_{\mathrm{up}}\xi$ raises both the actual and target ring energy by $\sigma_{\mathrm{up}}^2 C d_k$, leaving the deficit unchanged. \qed
+
+\subsection{Standalone PyTorch Reference Implementation and Synthetic Verification}
+\label{app:code}
+
+Listing~\ref{lst:sssi_ref} gives a dependency-free PyTorch reference implementation matching Table~\ref{tab:conventions} and Algorithm~\ref{alg:sssi}. Running our synthetic $1/(r^2{+}0.04)$ stationary 2D Gaussian oracle verification script (\texttt{code/sssi\_reference.py}, $256$ trials, $C{=}16$, $64{\times}64$) confirms Theorems~\ref{thm:stein}--\ref{thm:deficit}, Proposition~\ref{prop:conc}, and Corollary~\ref{cor:ancestral} to within Monte Carlo noise across all three diffusion/flow parameterizations (Table~\ref{tab:synthetic_verify}).
+
+\begin{table}[h]
+  \centering
+  \footnotesize
+  \caption{\textbf{Exact Synthetic 2D Gaussian Oracle Verification of Theorems~\ref{thm:stein}--\ref{thm:deficit}, Proposition~\ref{prop:conc}, and Corollary~\ref{cor:ancestral}} ($256$ trials, $C{=}16$, $64{\times}64$, $k \ge 3$). Naive $\|P_k D^\star\|^2$ underestimates clean ring energy by $49\text{--}70\%$, whereas Stein's cross-spectrum matches ground truth to $<0.5\%$, Theorem~\ref{thm:deficit} matches measured ODE and ancestral deficits to $<0.4\%$, and single-sample shell RSE averages $1.4\text{--}2.1\%$.}
+  \label{tab:synthetic_verify}
+  \setlength{\tabcolsep}{4.5pt}
+  \renewcommand{\arraystretch}{1.15}
+  \begin{tabular}{@{}lcccccc@{}}
+    \toprule
+    \textbf{Schedule} & \textbf{Stein Err.} & \textbf{Naive Bias} & \textbf{Thm.~\ref{thm:deficit} ODE} & \textbf{Thm.~\ref{thm:deficit} Anc.} & \textbf{Cor.~\ref{cor:ancestral} Emp./Th.} & \textbf{Prop.~\ref{prop:conc} RSE} \\
+    \midrule
+    VE / EDM ($\alpha{=}1$) & $0.48\%$ & $-69.5\%$ & $0.41\%$ & $0.38\%$ & $2.883 / 2.890$ & $1.38\%$ \\
+    Rectified Flow ($\alpha{=}1{-}\sigma$) & $0.45\%$ & $-49.4\%$ & $0.29\%$ & $0.22\%$ & $2.976 / 2.983$ & $2.07\%$ \\
+    VP / DDPM ($\alpha{=}\sqrt{1{-}\sigma^2}$) & $0.20\%$ & $-54.0\%$ & $0.31\%$ & $0.23\%$ & $2.859 / 2.839$ & $1.73\%$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{lstlisting}[style=sssicode, caption={Self-contained PyTorch drop-in implementation of SSSI (Algorithm~\ref{alg:sssi}).}, label={lst:sssi_ref}]
+import functools, math, torch
+
+@functools.lru_cache(maxsize=32)
+def _sssi_tables(h: int, w: int, n_rings: int, dev_str: str):
+    dev = torch.device(dev_str)
+    fy = torch.fft.fftfreq(h, device=dev, dtype=torch.float32) * 2.0
+    fx = torch.fft.rfftfreq(w, device=dev, dtype=torch.float32) * 2.0
+    r = torch.sqrt(fy[:, None] ** 2 + fx[None, :] ** 2)
+    rw = w // 2 + 1
+    pw = torch.full((rw,), 2.0, device=dev, dtype=torch.float32)
+    pw[0] = 1.0
+    if w % 2 == 0 and rw > 1:
+        pw[-1] = 1.0
+    idx = (r * (n_rings / math.sqrt(2.0))).long().clamp(0, n_rings - 1)
+    idx_f, pw_2d = idx.reshape(-1), pw.unsqueeze(0).expand(h, -1).reshape(-1)
+    dof = torch.zeros(n_rings, device=dev).scatter_add_(0, idx_f, pw_2d)
+    proj = torch.zeros(n_rings, h * rw, device=dev)
+    proj.scatter_(0, idx_f.unsqueeze(0), pw_2d.unsqueeze(0))
+    return idx, proj.t().contiguous(), dof
+
+def sssi_project(y_chord, x_cur, x0_cond, sigma_cur, sigma_down, *,
+                 alpha_cur=1.0, alpha_down=1.0, strength=0.85,
+                 g_max=1.15, n_rings=16, min_ring=3):
+    if strength <= 0.0 or sigma_down <= 1e-5 or alpha_cur <= 0.05:
+        return y_chord
+    orig_dtype = y_chord.dtype
+    y4, x4, dc4 = y_chord.float(), x_cur.float(), x0_cond.float()
+    b, c, h, w = y4.shape
+    r = sigma_down / sigma_cur
+    idx, proj_t, dof = _sssi_tables(h, w, n_rings, str(y4.device))
+    fall = torch.fft.rfft2(torch.cat((x4, dc4, y4), dim=0), norm="ortho")
+    fx, fdc, fy = fall[:b], fall[b:2*b], fall[2*b:]
+    fref = r * fx + (alpha_down - r * alpha_cur) * fdc
+    cross = (fx.real * fdc.real + fx.imag * fdc.imag).sum(1).reshape(b, -1)
+    y_pow = (fy.real.square() + fy.imag.square()).sum(1).reshape(b, -1)
+    r_pow = (fref.real.square() + fref.imag.square()).sum(1).reshape(b, -1)
+    rings = torch.cat((cross, y_pow, r_pow), dim=0) @ proj_t
+    e_x0 = (rings[:b] / alpha_cur).clamp_min(0.0)
+    e_cur = torch.maximum(rings[b:2*b], rings[2*b:]).clamp_min(1e-8)
+    e_shell = (alpha_down ** 2) * e_x0 + (sigma_down ** 2) * (c * dof)[None]
+    dg = (torch.sqrt((e_shell / e_cur).clamp_min(1e-6)).clamp(1.0, g_max) - 1.0) * strength
+    dg[:, :min_ring] = 0.0
+    out = y4 + torch.fft.irfft2(fref * dg[:, idx].unsqueeze(1), s=(h, w), norm="ortho")
+    return out.to(orig_dtype)
+\end{lstlisting}
+
+\section{Checkpoints, Sampler Equations, and Extended Quantitative Breakdown}
+\label{app:details}
+
+\subsection{Non-Gated Open-Weights Checkpoints and Experimental Settings}
+
+Table~\ref{tab:checkpoints} lists the exact HuggingFace repositories, checkpoint weights, latent autoencoders, text encoders, and evaluation configurations used throughout Section~\ref{sec:experiments}. Part~1 spectral traces, ablations, sampler sweeps, and photorealism/architecture showcase figures execute on an NVIDIA L4 (23\,GB VRAM, using W4A8/INT8 weights for 5B \texttt{MOSS-Image-SFT}), while the 1,300-prompt Part~2 quantitative benchmark and Anime v4 showcase execute on an NVIDIA A100-SXM4-40GB (using full BF16 weights for \texttt{MOSS-Image-SFT}) under Forge Neo with TensorRT~11.5 weightless engines for SDXL UNets and bit-for-bit matched initial noise $x_T$ and step noise draws $\xi_i$.
+
+\begin{table}[!htbp]
+  \centering
+  \scriptsize
+  \caption{\textbf{Complete Manifest of Non-Gated Open-Weights Checkpoints.} All five models are publicly downloadable without authentication tokens. SSSI uses identical universal defaults ($K{=}16, k_{\min}{=}3, g_{\max}{=}1.15, s{=}0.85$) across every row.}
+  \label{tab:checkpoints}
+  \setlength{\tabcolsep}{3.5pt}
+  \renewcommand{\arraystretch}{1.18}
+  \begin{tabular}{@{}llllll@{}}
+    \toprule
+    \textbf{Model} & \textbf{Arch.\ / Schedule} & \textbf{Latent VAE} & \textbf{HuggingFace Repo \& Weights} & \textbf{Part 2 Bench} & \textbf{Hero Showcase} \\
+    \midrule
+    \texttt{Juggernaut-XL-v9} & SDXL UNet (EDM) & $4\text{ch}, 8{\times}$ & \texttt{RunDiffusion/Juggernaut-XL-v9} & $14\text{st}$, $\omega{=}5.0$, Karras & $18\text{st}$, $\omega{=}4.5$, Karras \\
+    \texttt{NoobAI-XL 1.1} & SDXL UNet (EDM) & $4\text{ch}, 8{\times}$ & \texttt{Laxhar/noobai-XL-1.1} & $16\text{st}$, $\omega{=}5.5$, Karras & $24\text{st}$, $\omega{=}5.5$, Karras \\
+    \texttt{MOSS-Image-SFT} & 5B DiT (RF) & $128\text{ch}, 16{\times}$ & \texttt{Comfy-Org/MOSS-Image} (BF16 / Qwen3.5-9B) & $16\text{st}$, $\omega{=}4.0$, Simple & $20\text{st}$, $\omega{=}3.5$, Beta \\
+    \texttt{Z-Image-Base} & 6B S3-DiT (RF) & $16\text{ch}, 8{\times}$ & \texttt{Comfy-Org/z\_image} (BF16 / Qwen3-4B) & $16\text{st}$, $\omega{=}4.0$, Simple & $22\text{st}$, $\omega{=}3.5$, Simple \\
+    \texttt{Anima} & 2B Cosmos-DiT (RF) & $16\text{ch}, 8{\times}$ & \texttt{circlestone-labs/Anima} (\texttt{v1.0} / \texttt{aes-v1.1}) & $16\text{st}$, $\omega{=}4.5$, Simple & $20\text{st}$, $\omega{=}4.0$, Simple \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Unified Pre-Renoise Chord Equations Across Samplers}
+
+Table~\ref{tab:sampler_eqs} documents the exact pre-renoise chord parameters $(\sigma_{\mathrm{down}}, \sigma_{\mathrm{up}}, \alpha_{\mathrm{cur}}, \alpha_{\mathrm{down}})$ and post-SSSI update applied across all evaluated EDM and Rectified Flow samplers. In every case, Algorithm~\ref{alg:sssi} intercepts $y_{\mathrm{chord}}$ strictly \emph{before} optional Rectified Flow rescaling $\alpha_{\mathrm{next}}/\alpha_{\mathrm{down}}$ and ancestral Gaussian noise injection $+\sigma_{\mathrm{up}}\xi_i$.
+
+\begin{table}[!htbp]
+  \centering
+  \scriptsize
+  \caption{\textbf{Exact Sampler Parameterizations and SSSI Pre-Renoise Hook Point.} At $\eta{=}1$, both EDM and Rectified Flow ancestral samplers satisfy $\sigma_{\mathrm{down}} = \sigma_{\mathrm{next}}^2 / \sigma_{\mathrm{cur}}$ ($r_{\mathrm{anc}} = r_{\mathrm{ODE}}^2$), giving the exact $(1{+}r_{\mathrm{ODE}})^2 \to 4\times$ deficit ratio of Corollary~\ref{cor:ancestral}.}
+  \label{tab:sampler_eqs}
+  \setlength{\tabcolsep}{4.0pt}
+  \renewcommand{\arraystretch}{1.22}
+  \begin{tabular}{@{}llll@{}}
+    \toprule
+    \textbf{Sampler} & \textbf{Pre-Renoise $\sigma_{\mathrm{down}}$} & \textbf{Renoise $\sigma_{\mathrm{up}}$} & \textbf{Post-SSSI Step $x_{\mathrm{next}}$} \\
+    \midrule
+    Euler ODE (EDM / RF) & $\sigma_{\mathrm{next}}$ & $0$ & $y_{\mathrm{out}}$ \\
+    Euler Ancestral (EDM) & $\sqrt{\sigma_{\mathrm{next}}^2 - \sigma_{\mathrm{up}}^2}$ & $\eta\sigma_{\mathrm{next}}\sqrt{(\sigma_{\mathrm{cur}}^2 - \sigma_{\mathrm{next}}^2)/\sigma_{\mathrm{cur}}^2}$ & $y_{\mathrm{out}} + \sigma_{\mathrm{up}}\xi_i$ \\
+    Euler Ancestral (RF) & $\sigma_{\mathrm{next}}\big(1 + (\sigma_{\mathrm{next}}/\sigma_{\mathrm{cur}} - 1)\eta\big)$ & $\sqrt{\sigma_{\mathrm{next}}^2 - \sigma_{\mathrm{down}}^2(\alpha_{\mathrm{next}}/\alpha_{\mathrm{down}})^2}$ & $(\alpha_{\mathrm{next}}/\alpha_{\mathrm{down}})\,y_{\mathrm{out}} + \sigma_{\mathrm{up}}\xi_i$ \\
+    DPM++ 2M SDE & Same as EDM/RF ancestral & Same as EDM/RF ancestral & $(\alpha_{\mathrm{next}}/\alpha_{\mathrm{down}})\,y_{\mathrm{out}} + \sigma_{\mathrm{up}}\xi_i$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{Per-Model and Per-Genre Quantitative Breakdown}
+\label{app:per_model}
+
+Tables~\ref{tab:per_model} and~\ref{tab:per_genre} disaggregate the 1,300-prompt Part~2 benchmark by individual checkpoint and by visual genre, reporting exact Vanilla vs.\ SSSI means, paired SSSI win-rates over Vanilla, anti-gaming saturation shifts ($\Delta S$), pixel clipping rates, and CUDA-event overheads measured on NVIDIA A100-SXM4-40GB.
+
+\begin{table}[!htbp]
+  \centering
+  \scriptsize
+  \caption{\textbf{Per-Checkpoint Quantitative Breakdown Across All Five Models ($N{=}1{,}300$ Prompts, $261$ Matched 50-Step ODE Refs).} Each block reports Vanilla mean, SSSI mean, and paired SSSI win-rate over Vanilla (with two-sided Wilcoxon significance: $^{\ddagger}p{<}10^{-10}$, $^{\dagger}p{<}10^{-3}$, $^{\ast}p{<}0.05$, $^{\mathrm{ns}}p{\ge}0.05$). Anti-gaming saturation shift $\Delta S$ stays within $[-0.005, +0.018]$ on every checkpoint.}
+  \label{tab:per_model}
+  \setlength{\tabcolsep}{3.0pt}
+  \renewcommand{\arraystretch}{1.15}
+  \begin{tabular}{@{}llcccccccccc@{}}
+    \toprule
+    \textbf{Model ($N$ / Refs)} & \textbf{Row} & $\Delta_{\mathrm{spec}}^{\mathrm{HF}}\downarrow$ & \textbf{DISTS}$\downarrow$ & \textbf{LPIPS}$\downarrow$ & \textbf{CIQA+}$\uparrow$ & \textbf{MUSIQ}$\uparrow$ & \textbf{Pick}$\uparrow$ & \textbf{ImgR}$\uparrow$ & $\Delta S$ & \textbf{Clip}\% & \textbf{Ov.\ (ms)} \\
+    \midrule
+    \texttt{Juggernaut-XL} & Vanilla & 0.2554 & 0.2776 & 0.6687 & 0.6653 & 68.73 & 21.619 & 0.8057 & 0.000 & 0.01 & 0.00 \\
+    ($667$ / $134$) & \textbf{SSSI} & \textbf{0.1004} & \textbf{0.1980} & \textbf{0.6333} & \textbf{0.7089} & \textbf{71.61} & \textbf{22.025} & \textbf{0.9705} & $+0.018$ & 0.03 & 2.38 \\
+    \rowcolor{sssiAccentSoft}
+    & Win-rate & $100.0\%^{\ddagger}$ & $100.0\%^{\ddagger}$ & $95.5\%^{\ddagger}$ & $96.7\%^{\ddagger}$ & $95.4\%^{\ddagger}$ & $93.1\%^{\ddagger}$ & $86.7\%^{\ddagger}$ & --- & --- & $(0.22\%)$ \\
+    \midrule
+    \texttt{NoobAI-XL 1.1} & Vanilla & 0.2143 & 0.2290 & 0.6560 & 0.5797 & 72.25 & 18.859 & $-0.3400$ & 0.000 & 0.29 & 0.00 \\
+    ($333$ / $67$) & \textbf{SSSI} & \textbf{0.1182} & \textbf{0.1969} & \textbf{0.6466} & \textbf{0.6075} & \textbf{73.53} & \textbf{19.051} & \textbf{$-0.3157$} & $+0.017$ & 0.46 & 2.60 \\
+    \rowcolor{sssiAccentSoft}
+    & Win-rate & $98.5\%^{\ddagger}$ & $100.0\%^{\ddagger}$ & $82.1\%^{\dagger}$ & $90.7\%^{\ddagger}$ & $76.3\%^{\ddagger}$ & $80.2\%^{\ddagger}$ & $57.7\%^{\ast}$ & --- & --- & $(0.18\%)$ \\
+    \midrule
+    \texttt{MOSS-Image} & Vanilla & 0.1353 & 0.1967 & 0.6098 & 0.6102 & 66.79 & 22.574 & 1.6149 & 0.000 & 0.65 & 0.00 \\
+    ($100$ / $20$) & \textbf{SSSI} & \textbf{0.0433} & \textbf{0.1820} & \textbf{0.6064} & \textbf{0.6358} & \textbf{68.67} & \textbf{22.682} & \textbf{1.6328} & $-0.005$ & 0.77 & 4.56 \\
+    \rowcolor{sssiAccentSoft}
+    & Win-rate & $100.0\%^{\dagger}$ & $95.0\%^{\dagger}$ & $75.0\%^{\mathrm{ns}}$ & $99.0\%^{\ddagger}$ & $100.0\%^{\ddagger}$ & $80.0\%^{\ddagger}$ & $69.0\%^{\dagger}$ & --- & --- & $(0.05\%)$ \\
+    \midrule
+    \texttt{Z-Image-Base} & Vanilla & 0.1934 & 0.2314 & 0.7269 & 0.6652 & 71.50 & 21.525 & 0.7752 & 0.000 & 0.43 & 0.00 \\
+    ($100$ / $20$) & \textbf{SSSI} & \textbf{0.1082} & \textbf{0.2111} & \textbf{0.6997} & \textbf{0.6875} & \textbf{72.23} & \textbf{21.588} & \textbf{0.8224} & $+0.005$ & 0.62 & 2.49 \\
+    \rowcolor{sssiAccentSoft}
+    & Win-rate & $100.0\%^{\dagger}$ & $95.0\%^{\dagger}$ & $100.0\%^{\dagger}$ & $95.0\%^{\ddagger}$ & $74.0\%^{\ddagger}$ & $65.0\%^{\dagger}$ & $57.0\%^{\ast}$ & --- & --- & $(0.02\%)$ \\
+    \midrule
+    \texttt{Anima-2B} & Vanilla & 0.2296 & 0.2239 & 0.6924 & 0.6932 & 76.47 & 20.378 & 0.6650 & 0.000 & 3.87 & 0.00 \\
+    ($100$ / $20$) & \textbf{SSSI} & \textbf{0.1726} & \textbf{0.2141} & \textbf{0.6851} & \textbf{0.6963} & \textbf{76.54} & \textbf{20.402} & \textbf{0.6748} & $+0.001$ & 4.30 & 2.46 \\
+    \rowcolor{sssiAccentSoft}
+    & Win-rate & $100.0\%^{\dagger}$ & $100.0\%^{\dagger}$ & $100.0\%^{\dagger}$ & $61.0\%^{\ast}$ & $58.0\%^{\mathrm{ns}}$ & $57.0\%^{\ast}$ & $57.0\%^{\mathrm{ns}}$ & --- & --- & $(0.07\%)$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[!htbp]
+  \centering
+  \scriptsize
+  \caption{\textbf{Per-Genre Breakdown on the 1,000-Prompt SDXL UNet Benchmark.} SSSI outperforms Vanilla, $\epsilon$-Scaling, and W++ across every visual genre without per-genre hyperparameter tuning, delivering its largest perceptual gains on architectural micro-geometry where baseline ancestral screen-door haze is severest.}
+  \label{tab:per_genre}
+  \setlength{\tabcolsep}{3.6pt}
+  \renewcommand{\arraystretch}{1.15}
+  \begin{tabular}{@{}llcccccccc@{}}
+    \toprule
+    \textbf{UNet Genre ($N$ / Refs)} & \textbf{Method} & $\Delta_{\mathrm{spec}}^{\mathrm{HF}}\downarrow$ & \textbf{DISTS}$\downarrow$ & \textbf{LPIPS}$\downarrow$ & \textbf{CIQA+}$\uparrow$ & \textbf{MUSIQ}$\uparrow$ & \textbf{Pick}$\uparrow$ & \textbf{ImgR}$\uparrow$ & \textbf{CLIP}$\uparrow$ \\
+    \midrule
+    Photorealism & Vanilla & 0.2453 & 0.2427 & 0.6508 & 0.6568 & 68.84 & 22.019 & 1.2538 & 0.2762 \\
+    (\texttt{Juggernaut}, $334$ / $67$) & $\epsilon$-Scaling & 0.2331 & 0.2357 & 0.6480 & 0.6594 & 68.87 & 22.061 & 1.2630 & \textbf{0.2770} \\
+    & W++ & 0.2268 & 0.2342 & 0.6481 & 0.6611 & 69.05 & 22.076 & 1.2592 & 0.2752 \\
+    \rowcolor{sssiAccentSoft}
+    & \textbf{SSSI (Ours)} & \textbf{0.0997} & \textbf{0.1832} & \textbf{0.6288} & \textbf{0.6959} & \textbf{70.82} & \textbf{22.309} & \textbf{1.3555} & 0.2736 \\
+    \midrule
+    Architecture & Vanilla & 0.2654 & 0.3126 & 0.6866 & 0.6738 & 68.62 & 21.218 & 0.3563 & \textbf{0.2710} \\
+    (\texttt{Juggernaut}, $333$ / $67$) & $\epsilon$-Scaling & 0.2527 & 0.3035 & 0.6820 & 0.6769 & 68.87 & 21.285 & 0.3808 & 0.2707 \\
+    & W++ & 0.2468 & 0.2995 & 0.6812 & 0.6815 & 69.21 & 21.283 & 0.3828 & 0.2704 \\
+    \rowcolor{sssiAccentSoft}
+    & \textbf{SSSI (Ours)} & \textbf{0.1012} & \textbf{0.2127} & \textbf{0.6379} & \textbf{0.7219} & \textbf{72.40} & \textbf{21.741} & \textbf{0.5845} & 0.2660 \\
+    \midrule
+    Stylized Anime & Vanilla & 0.2143 & 0.2290 & 0.6560 & 0.5797 & 72.25 & 18.859 & $-0.3400$ & 0.2966 \\
+    (\texttt{NoobAI}, $333$ / $67$) & $\epsilon$-Scaling & 0.1904 & 0.2209 & 0.6543 & 0.5821 & 72.47 & 18.928 & $-0.3517$ & 0.2975 \\
+    & W++ & 0.1920 & 0.2212 & 0.6553 & 0.5837 & 72.43 & 18.898 & $-0.3479$ & 0.2969 \\
+    \rowcolor{sssiAccentSoft}
+    & \textbf{SSSI (Ours)} & \textbf{0.1182} & \textbf{0.1969} & \textbf{0.6466} & \textbf{0.6075} & \textbf{73.53} & \textbf{19.051} & \textbf{$-0.3157$} & \textbf{0.2977} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\end{document}

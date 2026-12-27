@@ -1,0 +1,232 @@
+\begin{thebibliography}{10}
+
+\bibitem{chung2023dps}
+Hyungjin Chung, Jeongsol Kim, Michael~T. Mccann, Marc~L. Klasky, and Jong~Chul
+  Ye.
+\newblock Diffusion posterior sampling for general noisy inverse problems.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2023.
+
+\bibitem{chung2025cfgpp}
+Hyungjin Chung, Jeongsol Kim, Geon~Yeong Park, Hyelin Nam, and Jong~Chul Ye.
+\newblock {CFG++}: Manifold-constrained classifier free guidance for diffusion
+  models.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2025.
+
+\bibitem{dieleman2024spectral}
+Sander Dieleman.
+\newblock Diffusion is spectral autoregression.
+\newblock \url{https://sander.ai/2024/09/02/spectral-autoregression.html},
+  2024.
+
+\bibitem{ding2020dists}
+Keyan Ding, Kede Ma, Shiqi Wang, and Eero~P. Simoncelli.
+\newblock Image quality assessment: Unifying structure and texture similarity.
+\newblock {\em IEEE Transactions on Pattern Analysis and Machine Intelligence
+  (TPAMI)}, 44(5):2567--2581, 2022.
+
+\bibitem{efron2011tweedie}
+Bradley Efron.
+\newblock Tweedie's formula and selection bias.
+\newblock {\em Journal of the American Statistical Association},
+  106(496):1602--1614, 2011.
+
+\bibitem{esser2024sd3}
+Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas
+  M{\"u}ller, Harry Saini, Yam Levi, Dominik Lorenz, Axel Sauer, Frederic
+  Boesel, Dustin Podell, Tim Dockhorn, Zion English, and Robin Rombach.
+\newblock Scaling rectified flow transformers for high-resolution image
+  synthesis.
+\newblock In {\em International Conference on Machine Learning (ICML)}, 2024.
+
+\bibitem{field1987relations}
+David~J. Field.
+\newblock Relations between the statistics of natural images and the response
+  properties of cortical cells.
+\newblock {\em Journal of the Optical Society of America A}, 4(12):2379--2394,
+  1987.
+
+\bibitem{ho2020ddpm}
+Jonathan Ho, Ajay Jain, and Pieter Abbeel.
+\newblock Denoising diffusion probabilistic models.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2020.
+
+\bibitem{ho2021cfg}
+Jonathan Ho and Tim Salimans.
+\newblock Classifier-free diffusion guidance.
+\newblock In {\em NeurIPS Workshop on Deep Generative Models and Downstream
+  Applications}, 2021.
+
+\bibitem{huang2025fresca}
+Chao Huang, Susan Liang, Yapeng Tian, Anurag Kumar, and Chenliang Xu.
+\newblock {FreSca}: Unveiling the scaling space in diffusion guidance.
+\newblock {\em arXiv preprint arXiv:2504.02154}, 2025.
+
+\bibitem{jiang2026cat}
+Enze Jiang, Jinwei He, and Zheng Ma.
+\newblock Geometry-aware diffusion guidance via curvature-adaptive tubular
+  correction.
+\newblock {\em arXiv preprint arXiv:2609.21251}, 2026.
+
+\bibitem{kadkhodaie2024generalization}
+Zahra Kadkhodaie, Florentin Guth, Eero~P. Simoncelli, and St{\'e}phane Mallat.
+\newblock Generalization in diffusion models arises from geometry-adaptive
+  harmonic representations.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2024.
+
+\bibitem{karras2022edm}
+Tero Karras, Miika Aittala, Timo Aila, and Samuli Laine.
+\newblock Elucidating the design space of diffusion-based generative models.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2022.
+
+\bibitem{karras2024autoguidance}
+Tero Karras, Miika Aittala, Tuomas Kynk{\"a}{\"a}nniemi, Jaakko Lehtinen, Timo
+  Aila, and Samuli Laine.
+\newblock Guiding a diffusion model with a bad version of itself.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2024.
+
+\bibitem{ke2021musiq}
+Junjie Ke, Qifei Wang, Yilin Wang, Peyman Milanfar, and Feng Yang.
+\newblock {MUSIQ}: Multi-scale image quality transformer.
+\newblock In {\em IEEE/CVF International Conference on Computer Vision (ICCV)},
+  2021.
+
+\bibitem{kirstain2023pickscore}
+Yuval Kirstain, Adam Polyak, Uriel Singer, Shahbuland Matiana, Joe Penna, and
+  Omer Levy.
+\newblock {Pick-a-Pic}: An open dataset of user preferences for text-to-image
+  generation.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2023.
+
+\bibitem{kobayashi2026spa}
+Yuya Kobayashi, Masato Ishii, Yuhta Takida, Takashi Shibuya, and Yuki
+  Mitsufuji.
+\newblock Spectral prior for reducing exposure bias in diffusion models.
+\newblock {\em arXiv preprint arXiv:2607.22091}, 2026.
+
+\bibitem{kynkaanniemi2024interval}
+Tuomas Kynk{\"a}{\"a}nniemi, Miika Aittala, Tero Karras, Samuli Laine, Timo
+  Aila, and Jaakko Lehtinen.
+\newblock Applying guidance in a limited interval improves sample and
+  distribution quality in diffusion models.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2024.
+
+\bibitem{li2024timeshift}
+Mingxiao Li, Tingyu Qu, Ruicong Yao, Wei Sun, and Marie-Francine Moens.
+\newblock Alleviating exposure bias in diffusion models through sampling with
+  shifted time steps.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2024.
+
+\bibitem{lipman2023flowmatching}
+Yaron Lipman, Ricky T.~Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matthew
+  Le.
+\newblock Flow matching for generative modeling.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2023.
+
+\bibitem{liu2023rectified}
+Xingchao Liu, Chengyue Gong, and Qiang Liu.
+\newblock Flow straight and fast: Learning to generate and transfer data with
+  rectified flow.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2023.
+
+\bibitem{ning2024exposure}
+Mang Ning, Mingxiao Li, Jianlin Su, Albert~Ali Salah, and Itir~Onal Ertugrul.
+\newblock Elucidating the exposure bias in diffusion models.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2024.
+
+\bibitem{podell2024sdxl}
+Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas
+  M{\"u}ller, Joe Penna, and Robin Rombach.
+\newblock {SDXL}: Improving latent diffusion models for high-resolution image
+  synthesis.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2024.
+
+\bibitem{radford2021clip}
+Alec Radford, Jong~Wook Kim, Chris Hallacy, Aditya Ramesh, Gabriel Goh,
+  Sandhini Agarwal, Girish Sastry, Amanda Askell, Pamela Mishkin, Jack Clark,
+  Gretchen Krueger, and Ilya Sutskever.
+\newblock Learning transferable visual models from natural language
+  supervision.
+\newblock In {\em International Conference on Machine Learning (ICML)}, 2021.
+
+\bibitem{rombach2022ldm}
+Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Bj{\"o}rn
+  Ommer.
+\newblock High-resolution image synthesis with latent diffusion models.
+\newblock In {\em IEEE/CVF Conference on Computer Vision and Pattern
+  Recognition (CVPR)}, 2022.
+
+\bibitem{sadat2025apg}
+Seyedmorteza Sadat, Otmar Hilliges, and Romann~M. Weber.
+\newblock Eliminating oversaturation and artifacts of high guidance scales in
+  diffusion models.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2025.
+
+\bibitem{si2024freeu}
+Chenyang Si, Ziqi Huang, Yuming Jiang, and Ziwei Liu.
+\newblock {FreeU}: Free lunch in diffusion {U-Net}.
+\newblock In {\em IEEE/CVF Conference on Computer Vision and Pattern
+  Recognition (CVPR)}, 2024.
+
+\bibitem{song2021sde}
+Yang Song, Jascha Sohl-Dickstein, Diederik~P. Kingma, Abhishek Kumar, Stefano
+  Ermon, and Ben Poole.
+\newblock Score-based generative modeling through stochastic differential
+  equations.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2021.
+
+\bibitem{stein1981estimation}
+Charles~M. Stein.
+\newblock Estimation of the mean of a multivariate normal distribution.
+\newblock {\em The Annals of Statistics}, 9(6):1135--1151, 1981.
+
+\bibitem{wang2023clipiqa}
+Jianyi Wang, Kelvin C.~K. Chan, and Chen~Change Loy.
+\newblock Exploring {CLIP} for assessing the look and feel of images.
+\newblock In {\em AAAI Conference on Artificial Intelligence}, 2023.
+
+\bibitem{xu2023imagereward}
+Jiazheng Xu, Xiao Liu, Yuchen Wu, Yuxuan Tong, Qinkai Li, Ming Ding, Jie Tang,
+  and Yuxiao Dong.
+\newblock {ImageReward}: Learning and evaluating human preferences for
+  text-to-image generation.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2023.
+
+\bibitem{xu2023restart}
+Yilun Xu, Mingyang Deng, Xiang Cheng, Yonglong Tian, Ziming Liu, and Tommi
+  Jaakkola.
+\newblock Restart sampling for improving generative processes.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2023.
+
+\bibitem{yu2025wpp}
+Meng Yu and Kun Zhan.
+\newblock Frequency regulation for exposure bias mitigation in diffusion
+  models.
+\newblock In {\em Proceedings of the 33rd ACM International Conference on
+  Multimedia (ACM MM)}, 2025.
+\newblock arXiv:2507.10072.
+
+\bibitem{zhang2018lpips}
+Richard Zhang, Phillip Isola, Alexei~A. Efros, Eli Shechtman, and Oliver Wang.
+\newblock The unreasonable effectiveness of deep features as a perceptual
+  metric.
+\newblock In {\em IEEE/CVF Conference on Computer Vision and Pattern
+  Recognition (CVPR)}, 2018.
+
+\end{thebibliography}
