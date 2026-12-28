@@ -677,8 +677,8 @@ def _load_dedup_jsonl(path: str) -> list:
     return list(seen.values())
 
 
-def make_fig_real_latent_probe(r2_out_dir: str, out_pdf: str, out_png: str = ""):
-    """Build Real-Latent Estimator Validation figure (Exp R2-A) on universal noise coordinate sigma_t / alpha_t."""
+def make_fig_real_latent_probe(r2_out_dir: str, out_pdf: str, out_png: str = "", r3_out_dir: str = ""):
+    """Build Real-Latent Estimator Validation figure (Exp R2-A + Route #3 Kodak & uncond probes)."""
     models = [
         ("juggernaut", "Juggernaut-XL (UNet)", NAVY, "o"),
         ("noobai", "NoobAI-XL (UNet)", "#2563EB", "^"),
@@ -690,14 +690,23 @@ def make_fig_real_latent_probe(r2_out_dir: str, out_pdf: str, out_png: str = "")
     for mkey, lbl, col, mk in models:
         p = os.path.join(r2_out_dir, f"r2a_real_latent_{mkey}.json")
         if os.path.isfile(p):
-            loaded.append((mkey, lbl, col, mk, json.load(open(p))))
+            loaded.append((mkey, lbl, col, mk, json.load(open(p)), False))
+    if r3_out_dir:
+        pk = os.path.join(r3_out_dir, "r3_kodak_probe.json")
+        if os.path.isfile(pk):
+            kd = json.load(open(pk))["uncond"]
+            loaded.append(("kodak_uncond", "Kodak Photos (uncond)", "#0F172A", "*", kd, True))
+        pu = os.path.join(r3_out_dir, "r3_jugg_uncond_probe.json")
+        if os.path.isfile(pu):
+            ud = json.load(open(pu))
+            loaded.append(("jugg_uncond", "Juggernaut (uncond)", "#64748B", "P", ud, True))
     if not loaded:
         print("No r2a_real_latent_*.json found in", r2_out_dir)
         return
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(6.7, 2.85), dpi=240)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(6.7, 2.95), dpi=240)
     legend_handles = []
-    for mkey, lbl, col, mk, d in loaded:
+    for mkey, lbl, col, mk, d, is_r3 in loaded:
         is_flow = bool(d.get("is_flow", False))
         xs, rc, rn, pr = [], [], [], []
         for sk in sorted(d["sigmas"].keys(), key=lambda x: float(x)):
@@ -715,16 +724,20 @@ def make_fig_real_latent_probe(r2_out_dir: str, out_pdf: str, out_png: str = "")
         rc = np.asarray(rc)[order]
         rn = np.asarray(rn)[order]
         pr = np.asarray(pr)[order]
-        h, = ax1.plot(xs, rc, color=col, marker=mk, ms=3.8, lw=1.6, label=lbl, clip_on=True, zorder=4)
+        lw = 1.85 if mkey == "kodak_uncond" else (1.35 if mkey == "jugg_uncond" else 1.55)
+        ms = 5.0 if mkey == "kodak_uncond" else 3.7
+        ls = "-." if mkey == "jugg_uncond" else "-"
+        zo = 6 if mkey == "kodak_uncond" else (3 if mkey == "jugg_uncond" else 4)
+        h, = ax1.plot(xs, rc, color=col, marker=mk, ms=ms, lw=lw, ls=ls, label=lbl, clip_on=True, zorder=zo)
         legend_handles.append(h)
-        if mkey in ("juggernaut", "moss"):
-            ax1.plot(xs, rn, color=col, marker=mk, ms=3.0, lw=1.15, ls="--", alpha=0.68, clip_on=True, zorder=2)
-        ax2.plot(xs, pr, color=col, marker=mk, ms=3.8, lw=1.6, clip_on=True, zorder=4)
+        if mkey in ("juggernaut", "moss", "kodak_uncond"):
+            ax1.plot(xs, rn, color=col, marker=mk, ms=3.0, lw=1.05, ls="--", alpha=0.62, clip_on=True, zorder=2)
+        ax2.plot(xs, pr, color=col, marker=mk, ms=ms, lw=lw, ls=ls, clip_on=True, zorder=zo)
 
     ax1.axhline(1.0, color="#64748B", lw=1.0, ls=":", zorder=1)
     h_naive, = ax1.plot([], [], color="#475569", lw=1.2, ls="--", label=r"Naive $\Vert P_k D_\theta \Vert^2$ (a)")
-    h_static = ax2.axhline(0.0, color="#64748B", lw=1.0, ls=":", zorder=1, label=r"Target $1.0$ (a) / Static $r{=}0$ (b)")
-    legend_handles.extend([h_naive, h_static])
+    legend_handles.append(h_naive)
+    ax2.axhline(0.0, color="#64748B", lw=1.0, ls=":", zorder=1)
 
     ax1.set_xscale("log")
     ax1.set_title("(a) Ensemble Ratio $\\mathbb{E}[\\widehat{E}_{x_0}]/\\mathbb{E}[E_{\\mathrm{true}}]$ ($k \\geq 3$)", fontsize=8.0, fontweight="bold", color=SLATE, pad=5)
@@ -732,7 +745,7 @@ def make_fig_real_latent_probe(r2_out_dir: str, out_pdf: str, out_png: str = "")
     ax1.set_ylabel("Ensemble Power Ratio", fontsize=7.6, color=SLATE)
     ax1.set_ylim(0.0, 1.68)
     ax1.annotate("Z-Image: 4.0× / 14.9×\n($\\sigma \\geq 0.88$, guarded)", xy=(3.95, 1.54), xytext=(0.12, 1.32),
-                 fontsize=6.8, color=AMBER, fontweight="bold",
+                 fontsize=6.7, color=AMBER, fontweight="bold",
                  arrowprops=dict(arrowstyle="->", color=AMBER, lw=0.9))
     ax1.grid(True, which="major", color="#E2E8F0", lw=0.6)
     ax1.spines["top"].set_visible(False)
@@ -743,18 +756,19 @@ def make_fig_real_latent_probe(r2_out_dir: str, out_pdf: str, out_png: str = "")
     ax2.set_title("(b) Per-Image Correlation $r(\\widehat{E}_{x_0}, E_{\\mathrm{true}})$ ($k \\geq 3$)", fontsize=8.0, fontweight="bold", color=SLATE, pad=5)
     ax2.set_xlabel(r"Effective Noise Ratio $\sigma_t / \alpha_t$ (log scale)", fontsize=7.6, color=SLATE)
     ax2.set_ylabel("Per-Image Pearson $r$", fontsize=7.6, color=SLATE)
-    ax2.set_ylim(-0.08, 1.06)
+    ax2.set_ylim(-0.06, 1.06)
+    ax2.text(0.11, 0.03, "Static prior ($r=0$)", fontsize=6.4, color="#64748B", fontstyle="italic")
     ax2.grid(True, which="major", color="#E2E8F0", lw=0.6)
     ax2.spines["top"].set_visible(False)
     ax2.spines["right"].set_visible(False)
     ax2.tick_params(labelsize=7.1)
 
     fig.legend(
-        handles=legend_handles, ncol=4, loc="upper center", bbox_to_anchor=(0.53, 1.005),
-        fontsize=6.8, frameon=True, facecolor="white", edgecolor="#CBD5E1",
-        columnspacing=1.0, handlelength=1.7, borderpad=0.32, labelspacing=0.25,
+        handles=legend_handles, ncol=4, loc="upper center", bbox_to_anchor=(0.53, 1.01),
+        fontsize=6.6, frameon=True, facecolor="white", edgecolor="#CBD5E1",
+        columnspacing=0.9, handlelength=1.65, borderpad=0.30, labelspacing=0.22,
     )
-    fig.subplots_adjust(left=0.08, right=0.99, top=0.77, bottom=0.17, wspace=0.20)
+    fig.subplots_adjust(left=0.08, right=0.99, top=0.75, bottom=0.16, wspace=0.20)
     os.makedirs(os.path.dirname(out_pdf), exist_ok=True)
     fig.savefig(out_pdf, bbox_inches="tight", pad_inches=0.04)
     if out_png:
@@ -797,7 +811,6 @@ def make_fig2b_r2(r2_out_dir: str, out_pdf: str, out_png: str = ""):
         print("No r2d traces found in", r2_out_dir)
         return
 
-    # Native 1:1 width matching 0.55\linewidth (~3.68 in) so fonts print unshrunk
     fig, axes = plt.subplots(1, len(panels), figsize=(3.68, 2.50), dpi=240, sharey=True)
     if len(panels) == 1:
         axes = [axes]
@@ -822,7 +835,6 @@ def make_fig2b_r2(r2_out_dir: str, out_pdf: str, out_png: str = ""):
                         fontsize=6.8, color=RED, fontweight="bold",
                         arrowprops=dict(arrowstyle="->", color=RED, lw=0.85))
         elif p_i == 1:
-            # Point midway between markers 11 and 12 so arrow clears every square marker
             ax.annotate(f"~{def_pct:.1f}% mid-late\n(~20% at step 14)", xy=(11.5, 0.5 * (float(rv[11]) + float(rv[12]))), xytext=(8.6, 1.11),
                         ha="center", fontsize=6.6, color=RED, fontweight="bold",
                         arrowprops=dict(arrowstyle="->", color=RED, lw=0.85, connectionstyle="arc3,rad=-0.10"))
@@ -838,10 +850,11 @@ def make_fig2b_r2(r2_out_dir: str, out_pdf: str, out_png: str = ""):
     print("Wrote 10-prompt Fig 2b:", out_pdf)
 
 
-def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = ""):
+def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "", r3_out_dir: str = ""):
     """Build upgraded Figure 7: (a) 1:1 visual ablation crops + (b-d) multi-seed N=30 sweeps (+/- 1 SE)."""
     j_rows = _load_dedup_jsonl(os.path.join(r2_out_dir, "scored_r2c_abl_juggernaut.jsonl"))
-    u_rows = _load_dedup_jsonl(os.path.join(r2_out_dir, "scored_r2b_juggernaut_unguided.jsonl"))
+    u_rows_r2 = _load_dedup_jsonl(os.path.join(r2_out_dir, "scored_r2b_juggernaut_unguided.jsonl"))
+    u_rows_r3 = _load_dedup_jsonl(os.path.join(r3_out_dir, "scored_r3_jugg_unguided.jsonl")) if r3_out_dir else []
     m_rows = _load_dedup_jsonl(os.path.join(r2_out_dir, "scored_r2bc_moss.jsonl"))
     if not (j_rows and m_rows):
         print("Missing Route #2 multi-seed ablation JSONLs in", r2_out_dir)
@@ -853,19 +866,19 @@ def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "
         vals = np.asarray([r["results"][tag][metric] for r in rows if tag in r["results"] and metric in r["results"][tag]], dtype=np.float64)
         return float(vals.mean()), float(vals.std(ddof=1) / np.sqrt(len(vals))) if len(vals) > 1 else 0.0
 
-    fig = plt.figure(figsize=(6.7, 4.72), dpi=240)
-    fig.text(0.50, 0.985, "(a) Visual Component Ablations — Cross-Spectrum Estimator (CFG 5) & CFG-Safe Guard (CFG 9)",
-             fontsize=8.0, fontweight="bold", color=SLATE, ha="center", va="top")
+    fig = plt.figure(figsize=(6.7, 4.82), dpi=240)
+    fig.text(0.50, 0.985, "(a) Visual Ablations (Seed 42107; CFG 9 N=30 mean clip: 0.88% Unsafe vs. 0.61% SSSI vs. 0.30% Van.)",
+             fontsize=7.6, fontweight="bold", color=SLATE, ha="center", va="top")
     crop_box = (240, 210, 600, 520)
     panels = [
         ("Vanilla\n(CFG 5)", "juggernaut/show_photo_fisherman_s42107_vanilla.png", "HF 0.284\nDISTS 0.263", "#94A3B8"),
         (r"Naive $\Vert P_k D_c \Vert^2$" + "\n(CFG 5)", "juggernaut/abl_naive_est.png", "HF 0.285\nDISTS 0.263", RED),
         ("SSSI Default\n(CFG 5)", "juggernaut/show_photo_fisherman_s42107_sssi.png", "HF 0.119\nDISTS 0.157", TEAL),
-        ("Unsafe Direct\n(CFG 9)", "juggernaut/abl_hicfg_unsafe_direct.png", "clip 1.77%\nsat 0.355", RED),
-        ("SSSI CFG-Safe\n(CFG 9)", "juggernaut/abl_hicfg_sssi_safe.png", "clip 0.30%\nsat 0.331", NAVY),
+        ("Unsafe Direct\n(CFG 9)", "juggernaut/abl_hicfg_unsafe_direct.png", "seed 1.77%\n(N=30: 0.88%)", RED),
+        ("SSSI Guarded\n(CFG 9)", "juggernaut/abl_hicfg_sssi_safe.png", "seed 0.30%\n(N=30: 0.61%)", NAVY),
     ]
     gs_top = GridSpec(1, 6, figure=fig, width_ratios=[1, 1, 1, 0.16, 1, 1],
-                      left=0.01, right=0.99, top=0.895, bottom=0.610, wspace=0.08)
+                      left=0.01, right=0.99, top=0.895, bottom=0.615, wspace=0.08)
     col_map = [0, 1, 2, 4, 5]
     for idx_p, (title, rel_p, sub, ecol) in enumerate(panels):
         ax = fig.add_subplot(gs_top[0, col_map[idx_p]])
@@ -876,16 +889,16 @@ def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "
         for sp in ax.spines.values():
             sp.set_edgecolor(ecol)
             sp.set_linewidth(1.35 if ecol in (TEAL, NAVY, RED) else 0.8)
-        ax.set_title(title, fontsize=7.4, fontweight="bold", color=SLATE, pad=4.0)
-        ax.set_xlabel(sub, fontsize=6.7, color=SLATE, labelpad=3.5)
+        ax.set_title(title, fontsize=7.3, fontweight="bold", color=SLATE, pad=4.0)
+        ax.set_xlabel(sub, fontsize=6.4, color=SLATE, labelpad=3.2)
 
     ax_sep = fig.add_subplot(gs_top[0, 3])
     ax_sep.axis("off")
     ax_sep.plot([0.5, 0.5], [0.02, 0.98], color="#CBD5E1", ls="--", lw=1.0, transform=ax_sep.transAxes)
 
-    gs_bot = GridSpec(1, 3, figure=fig, left=0.085, right=0.99, top=0.395, bottom=0.095, wspace=0.22)
+    gs_bot = GridSpec(1, 3, figure=fig, left=0.085, right=0.99, top=0.385, bottom=0.095, wspace=0.22)
 
-    # (b) Strength s vs same-sampler Anc-50 (N=30 means +/- 1 SE): shows U-shaped optimum at s in [0.85, 1.0]!
+    # (b) Strength s: compare blurry Anc-50 ruler vs converged 2M-50 ruler at unguided CFG 1!
     ax_s = fig.add_subplot(gs_bot[0, 0])
     s_vals = [0.0, 0.50, 0.85, 1.00, 1.25]
     j_tags = ["vanilla", "s_050", "sssi_default", "s_100", "s_125"]
@@ -893,22 +906,41 @@ def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "
     jm, je = zip(*[_mean_se(j_rows, t, "spec_hf_anc50") for t in j_tags])
     mm, me = zip(*[_mean_se(m_rows, t, "spec_hf_anc50") for t in m_tags])
     ax_s.axvline(0.85, color="#94A3B8", ls=":", lw=1.0)
-    h_j = ax_s.errorbar(s_vals, jm, yerr=je, color=NAVY, marker="o", ms=3.8, lw=1.6, capsize=2.0, label="Juggernaut (CFG 5)")
-    h_m = ax_s.errorbar(s_vals, mm, yerr=me, color=TEAL, marker="s", ms=3.6, lw=1.6, capsize=2.0, label="MOSS-Image (CFG 4)")
+    h_j = ax_s.errorbar(s_vals, jm, yerr=je, color=NAVY, marker="o", ms=3.6, lw=1.5, capsize=2.0, label="Jugg CFG 5 (vs Anc-50)")
+    h_m = ax_s.errorbar(s_vals, mm, yerr=me, color=TEAL, marker="s", ms=3.5, lw=1.5, capsize=2.0, label="MOSS CFG 4 (vs Anc-50)")
     shared_handles = [h_j, h_m]
-    if u_rows:
-        u_s = [0.0, 0.85, 1.00, 1.25]
-        u_tags = ["ung_anc_vanilla", "ung_anc_sssi_085", "ung_anc_sssi_100", "ung_anc_sssi_125"]
-        um, ue = zip(*[_mean_se(u_rows, t, "spec_hf_anc50") for t in u_tags])
-        h_u = ax_s.errorbar(u_s, um, yerr=ue, color=AMBER, ls="--", marker="^", ms=3.7, lw=1.45, capsize=2.0, label="Juggernaut Unguided (CFG 1)")
-        shared_handles.append(h_u)
-    ax_s.set_title(r"(b) Strength $s$ vs. Anc-50 ($N{=}30$)", fontsize=7.6, fontweight="bold", color=SLATE, pad=4)
+    if u_rows_r3 and u_rows_r2:
+        # Full 6-point unguided curve vs Anc-50 (0, 0.50, 0.70, 0.85, 1.00 from R3 + 1.25 from R2)
+        u_s_a = [0.0, 0.50, 0.70, 0.85, 1.00, 1.25]
+        um_a = [
+            _mean_se(u_rows_r3, "ung_anc_van", "spec_hf_anc50"),
+            _mean_se(u_rows_r3, "ung_anc_sssi_050", "spec_hf_anc50"),
+            _mean_se(u_rows_r3, "ung_anc_sssi_070", "spec_hf_anc50"),
+            _mean_se(u_rows_r3, "ung_anc_sssi_085", "spec_hf_anc50"),
+            _mean_se(u_rows_r3, "ung_anc_sssi_100", "spec_hf_anc50"),
+            _mean_se(u_rows_r2, "ung_anc_sssi_125", "spec_hf_anc50"),
+        ]
+        um_v, ue_v = zip(*um_a)
+        h_u = ax_s.errorbar(u_s_a, um_v, yerr=ue_v, color=AMBER, ls="-", marker="^", ms=3.6, lw=1.45, capsize=2.0, label="Jugg CFG 1 (vs Anc-50)")
+        # Converged 2M-50 ruler curve for unguided (0, 0.50, 0.70, 0.85, 1.00) -> monotonic to s=1.0!
+        u_s_2m = [0.50, 0.70, 0.85, 1.00]
+        um_2m = [
+            _mean_se(u_rows_r3, "ung_anc_sssi_050", "spec_hf_2m50"),
+            _mean_se(u_rows_r3, "ung_anc_sssi_070", "spec_hf_2m50"),
+            _mean_se(u_rows_r3, "ung_anc_sssi_085", "spec_hf_2m50"),
+            _mean_se(u_rows_r3, "ung_anc_sssi_100", "spec_hf_2m50"),
+        ]
+        u2_v, u2_e = zip(*um_2m)
+        h_u2 = ax_s.errorbar(u_s_2m, u2_v, yerr=u2_e, color=RED, ls="--", marker="v", ms=3.6, lw=1.45, capsize=2.0, label="Jugg CFG 1 (vs 2M-50)")
+        shared_handles.extend([h_u, h_u2])
+    ax_s.set_title(r"(b) Strength $s$: Anc-50 vs. 2M-50", fontsize=7.5, fontweight="bold", color=SLATE, pad=4)
     ax_s.set_xlabel("Strength $s$ (default $0.85$)", fontsize=7.3, color=SLATE)
-    ax_s.set_ylabel(r"HF Error vs. Anc-50 ($\downarrow$)", fontsize=7.3, color=SLATE)
+    ax_s.set_ylabel(r"HF Spectral Error ($\downarrow$)", fontsize=7.3, color=SLATE)
     ax_s.set_xticks([0.0, 0.5, 0.85, 1.25])
-    ax_s.set_ylim(0.0, 0.30)
-    ax_s.annotate("CFG 1 ($s{=}0$):\n0.544", xy=(0.46, 0.276), xytext=(0.64, 0.236), fontsize=6.4, color=AMBER, fontweight="bold",
-                  arrowprops=dict(arrowstyle="->", color=AMBER, lw=0.85))
+    ax_s.set_ylim(0.0, 0.48)
+    ax_s.annotate("Monotonic to\ntheory $s{=}1.0$", xy=(1.00, 0.195), xytext=(1.06, 0.375),
+                  fontsize=6.2, color=RED, fontweight="bold", ha="center",
+                  arrowprops=dict(arrowstyle="->", color=RED, lw=0.85))
     ax_s.grid(True, axis="y", color="#E2E8F0", lw=0.6)
     ax_s.spines["top"].set_visible(False)
     ax_s.spines["right"].set_visible(False)
@@ -928,7 +960,7 @@ def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "
                   arrowprops=dict(arrowstyle="->", color=NAVY, lw=0.85))
     ax_g.text(1.5, 0.0, "//", transform=ax_g.get_xaxis_transform(), fontsize=7.5, fontweight="bold",
               color=SLATE, ha="center", va="center", bbox=dict(boxstyle="square,pad=0.05", facecolor="white", edgecolor="none"))
-    ax_g.set_title(r"(c) Gain Cap $g_{\max}$ ($N{=}30$)", fontsize=7.6, fontweight="bold", color=SLATE, pad=4)
+    ax_g.set_title(r"(c) Gain Cap $g_{\max}$ ($N{=}30$)", fontsize=7.5, fontweight="bold", color=SLATE, pad=4)
     ax_g.set_xlabel(r"Gain Cap $g_{\max}$ (default $1.15$)", fontsize=7.3, color=SLATE)
     ax_g.set_ylim(0.0, max(jm_g) * 1.50)
     ax_g.set_xticks(gx)
@@ -938,7 +970,7 @@ def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "
     ax_g.spines["right"].set_visible(False)
     ax_g.tick_params(labelsize=6.9)
 
-    # (d) Low-frequency lock k_min (N=30 means +/- 1 SE): shares y-axis meaning with (b)-(c), no duplicate ylabel
+    # (d) Low-frequency lock k_min (N=30 means +/- 1 SE)
     ax_k = fig.add_subplot(gs_bot[0, 2])
     k_vals = [0, 1, 3, 5]
     jm_k, je_k = zip(*[_mean_se(j_rows, t, "spec_hf_anc50") for t in ("kmin_0", "kmin_1", "sssi_default", "kmin_5")])
@@ -948,7 +980,7 @@ def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "
     ax_k.text(1.05, 0.079, "LF unlocked\n(more clip)", fontsize=6.5, fontstyle="italic", color=RED, ha="center", va="top")
     ax_k.errorbar(k_vals, jm_k, yerr=je_k, color=NAVY, marker="o", ms=3.8, lw=1.6, capsize=2.0)
     ax_k.errorbar(k_vals, mm_k, yerr=me_k, color=TEAL, marker="s", ms=3.6, lw=1.6, capsize=2.0)
-    ax_k.set_title(r"(d) LF Lock $k_{\min}$ ($N{=}30$)", fontsize=7.6, fontweight="bold", color=SLATE, pad=4)
+    ax_k.set_title(r"(d) LF Lock $k_{\min}$ ($N{=}30$)", fontsize=7.5, fontweight="bold", color=SLATE, pad=4)
     ax_k.set_xlabel(r"Min Ring $k_{\min}$ (default $3$)", fontsize=7.3, color=SLATE)
     ax_k.set_xticks([0, 1, 3, 5])
     ax_k.set_ylim(0.002, 0.082)
@@ -958,9 +990,9 @@ def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "
     ax_k.tick_params(labelsize=6.9)
 
     fig.legend(
-        handles=shared_handles, ncol=3, loc="upper center", bbox_to_anchor=(0.535, 0.495),
-        fontsize=7.0, frameon=True, facecolor="white", edgecolor="#CBD5E1",
-        columnspacing=1.2, handlelength=2.0, borderpad=0.30,
+        handles=shared_handles, ncol=4, loc="upper center", bbox_to_anchor=(0.535, 0.502),
+        fontsize=6.4, frameon=True, facecolor="white", edgecolor="#CBD5E1",
+        columnspacing=0.85, handlelength=1.6, borderpad=0.28,
     )
 
     os.makedirs(os.path.dirname(out_pdf), exist_ok=True)
@@ -976,6 +1008,7 @@ if __name__ == "__main__":
     ap.add_argument("--part1-dir", default="")
     ap.add_argument("--part2-dir", default="")
     ap.add_argument("--r2-out-dir", default="")
+    ap.add_argument("--r3-out-dir", default="")
     ap.add_argument("--figs-dir", default="/home/antigravity/Peter-Flynn/Stable-Diffusion-WebUI-TensorRT/research/sssi_paper/figs")
     args = ap.parse_args()
     if args.part1_dir:
@@ -984,10 +1017,10 @@ if __name__ == "__main__":
             make_fig2b_empirical_spectra(args.part1_dir, f"{args.figs_dir}/fig2b_empirical_spectra.pdf", f"{args.figs_dir}/fig2b_empirical_spectra.png")
             make_fig6_ablations(args.part1_dir, f"{args.figs_dir}/fig6_ablations.pdf", f"{args.figs_dir}/fig6_ablations.png")
     if args.r2_out_dir:
-        make_fig_real_latent_probe(args.r2_out_dir, f"{args.figs_dir}/fig_real_latent_probe.pdf")
+        make_fig_real_latent_probe(args.r2_out_dir, f"{args.figs_dir}/fig_real_latent_probe.pdf", r3_out_dir=args.r3_out_dir)
         make_fig2b_r2(args.r2_out_dir, f"{args.figs_dir}/fig2b_empirical_spectra.pdf")
         if args.part1_dir:
-            make_fig6_r2(args.part1_dir, args.r2_out_dir, f"{args.figs_dir}/fig6_ablations.pdf")
+            make_fig6_r2(args.part1_dir, args.r2_out_dir, f"{args.figs_dir}/fig6_ablations.pdf", r3_out_dir=args.r3_out_dir)
     if args.part2_dir:
         out_j = os.path.join(args.part2_dir, "summary_table3.json")
         summarize_part2(args.part2_dir, out_j)

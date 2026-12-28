@@ -206,6 +206,11 @@ Seyedmorteza Sadat, Otmar Hilliges, and Romann~M. Weber.
 \newblock In {\em International Conference on Learning Representations (ICLR)},
   2025.
 
+\bibitem{schioppa2026covariance}
+Andrea Schioppa and Tim Salimans.
+\newblock Covariance-aware sampling for diffusion models.
+\newblock {\em arXiv preprint arXiv:2605.13910}, 2026.
+
 \bibitem{si2024freeu}
 Chenyang Si, Ziqi Huang, Yuming Jiang, and Ziwei Liu.
 \newblock {FreeU}: Free lunch in diffusion {U-Net}.

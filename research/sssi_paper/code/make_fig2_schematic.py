@@ -1,5 +1,5 @@
 """Generate Figure 2a: Vector geometric schematic of Nested Hyper-Cylinder Shells,
-MMSE Chord Contraction (Proposition 1), and SSSI CFG-Safe Additive Restoration.
+MMSE Chord Contraction (Proposition 1), and SSSI CFG-Guarded Additive Restoration.
 """
 import os
 import numpy as np

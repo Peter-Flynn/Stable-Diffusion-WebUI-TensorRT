@@ -66,7 +66,7 @@ def sssi_project(
     min_ring: int = 3,
     min_rel_step: float = 0.0,
 ) -> torch.Tensor:
-    """Apply CFG-safe Self-Calibrating Spectral Shell Injection to a pre-renoise chord state.
+    """Apply CFG-guarded Self-Calibrating Spectral Shell Injection to a pre-renoise chord state.
 
     Supports VE/EDM (alpha_cur=alpha_down=1.0), Rectified Flow (alpha=1-sigma),
     and VP/DDPM (alpha=sqrt(alpha_bar)) via the unified forward marginal
