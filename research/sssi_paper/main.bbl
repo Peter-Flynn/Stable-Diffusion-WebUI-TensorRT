@@ -1,5 +1,19 @@
 \begin{thebibliography}{10}
 
+\bibitem{bao2022estimating}
+Fan Bao, Chongxuan Li, Jiacheng Sun, Jun Zhu, and Bo~Zhang.
+\newblock Estimating the optimal covariance with imperfect mean in diffusion
+  probabilistic models.
+\newblock In {\em International Conference on Machine Learning (ICML)}, volume
+  162, pages 1555--1584, 2022.
+
+\bibitem{bao2022analytic}
+Fan Bao, Chongxuan Li, Jun Zhu, and Bo~Zhang.
+\newblock {Analytic-DPM}: an analytic estimate of the optimal reverse variance
+  in diffusion probabilistic models.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2022.
+
 \bibitem{chung2023dps}
 Hyungjin Chung, Jeongsol Kim, Michael~T. {McCann}, Marc~L. Klasky, and
   Jong~Chul Ye.
@@ -108,7 +122,8 @@ Yuval Kirstain, Adam Polyak, Uriel Singer, Shahbuland Matiana, Joe Penna, and
 Yuya Kobayashi, Masato Ishii, Yuhta Takida, Takashi Shibuya, and Yuki
   Mitsufuji.
 \newblock Spectral prior for reducing exposure bias in diffusion models.
-\newblock {\em arXiv preprint arXiv:2607.22091}, 2026.
+\newblock In {\em European Conference on Computer Vision (ECCV)}, 2026.
+\newblock arXiv:2607.22091.
 
 \bibitem{kynkaanniemi2024interval}
 Tuomas Kynk{\"a}{\"a}nniemi, Miika Aittala, Tero Karras, Samuli Laine, Timo
@@ -150,6 +165,16 @@ Mang Ning, Mingxiao Li, Jianlin Su, Albert~Ali Salah, and Itir~Onal Ertugrul.
 \newblock Elucidating the exposure bias in diffusion models.
 \newblock In {\em International Conference on Learning Representations (ICLR)},
   2024.
+
+\bibitem{oquab2024dinov2}
+Maxime Oquab, Timoth{\'e}e Darcet, Th{\'e}o Moutakanni, Huy~V. Vo, Marc
+  Szafraniec, Vasil Khalidov, Pierre Fernandez, Daniel Haziza, Francisco Massa,
+  Alaaeldin El-Nouby, Mido Assran, Nicolas Ballas, Wojciech Galuba, Russell
+  Howes, Po-Yao Huang, Shang-Wen Li, Ishan Misra, Michael Rabbat, Vasu Sharma,
+  Gabriel Synnaeve, Hu~Xu, Herv{\'e} J{\'e}gou, Julien Mairal, Patrick Labatut,
+  Armand Joulin, and Piotr Bojanowski.
+\newblock {DINOv2}: Learning robust visual features without supervision.
+\newblock {\em Transactions on Machine Learning Research (TMLR)}, 2024.
 
 \bibitem{podell2024sdxl}
 Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas
@@ -205,6 +230,15 @@ Yang Song, Jascha Sohl-Dickstein, Diederik~P. Kingma, Abhishek Kumar, Stefano
 Charles~M. Stein.
 \newblock Estimation of the mean of a multivariate normal distribution.
 \newblock {\em The Annals of Statistics}, 9(6):1135--1151, 1981.
+
+\bibitem{stein2023exposing}
+George Stein, Jesse~C. Cresswell, Rasa Hosseinzadeh, Yi~Sui, Brendan~Leigh
+  Ross, Valentin Villecroze, Zhaoyan Liu, Anthony~L. Caterini, J.~Eric~T.
+  Taylor, and Gabriel Loaiza-Ganem.
+\newblock Exposing flaws of generative model evaluation metrics and their
+  unfair treatment of diffusion models.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  2023.
 
 \bibitem{wang2023clipiqa}
 Jianyi Wang, Kelvin C.~K. Chan, and Chen~Change Loy.

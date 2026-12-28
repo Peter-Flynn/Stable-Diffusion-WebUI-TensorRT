@@ -1,10 +1,10 @@
-"""Reference implementation of Spectral Shell Stein Injection (SSSI).
+"""Reference implementation of Self-Calibrating Spectral Shell Injection (SSSI).
 
 Self-contained PyTorch implementation of Algorithm 1 alongside a closed-form
-synthetic 2D Gaussian oracle verification suite for Theorem 1 (Universal MMSE
-Spectral Shell Deficit), Corollary 1 (4x Ancestral Amplification Factor),
-Theorem 2 (Exact Per-Ring Stein Cross-Spectrum Identity), and Proposition 1
-(Single-Sample Ring Concentration).
+synthetic 2D Gaussian oracle verification suite for Proposition 1 (Universal
+MMSE Spectral Shell Deficit), Corollary 1 (Up to 4x Ancestral Amplification),
+Proposition 2 (Per-Ring Cross-Spectrum Identity), and Proposition 3
+(Single-Sample Ring Concentration and SNR-Dependent Instance Sensitivity).
 """
 
 import functools
@@ -66,7 +66,7 @@ def sssi_project(
     min_ring: int = 3,
     min_rel_step: float = 0.0,
 ) -> torch.Tensor:
-    """Apply CFG-safe Spectral Shell Stein Injection to a pre-renoise chord state.
+    """Apply CFG-safe Self-Calibrating Spectral Shell Injection to a pre-renoise chord state.
 
     Supports VE/EDM (alpha_cur=alpha_down=1.0), Rectified Flow (alpha=1-sigma),
     and VP/DDPM (alpha=sqrt(alpha_bar)) via the unified forward marginal
@@ -118,7 +118,7 @@ def sssi_project(
 
 
 def verify_theorems_synthetic(n_trials: int = 256, c: int = 16, h: int = 64, w: int = 64, seed: int = 0) -> dict:
-    """Numerically verify Theorems 1 & 2, Corollary 1, and Proposition 1 on an exact Gaussian prior.
+    """Numerically verify Propositions 1--3 and Corollary 1 on an exact Gaussian prior.
 
     Constructs a 1/rho^2-like stationary 2D Gaussian image field with closed-form
     per-frequency power spectrum S(u, v) and exact Bayes MMSE denoiser D*(x_t).
@@ -140,7 +140,7 @@ def verify_theorems_synthetic(n_trials: int = 256, c: int = 16, h: int = 64, w: 
         alpha_next = 1.0 if name == "EDM_VE" else (1.0 - sigma_next if name == "RectifiedFlow" else math.sqrt(1.0 - sigma_next**2))
         r_ode = sigma_next / sigma_cur
         sigma_down_anc = (sigma_next * sigma_next) / sigma_cur
-        # Rescaled unit-variance VP chord matching Table 5 (native unrescaled DDIM uses alpha_down = alpha_next)
+        # Rescaled unit-variance VP chord matching Appendix A.4 (native DDIM uses alpha_down = alpha_next; see Contract #1)
         alpha_down_anc = 1.0 if name == "EDM_VE" else (1.0 - sigma_down_anc if name == "RectifiedFlow" else math.sqrt(1.0 - sigma_down_anc**2))
         r_anc = sigma_down_anc / sigma_cur
 
@@ -157,13 +157,13 @@ def verify_theorems_synthetic(n_trials: int = 256, c: int = 16, h: int = 64, w: 
         fd_star = wiener * fx_t
         d_star = torch.fft.irfft2(fd_star, s=(h, w), norm="ortho")
 
-        # Theorem 2: exact ring energies E[||P_k x0||^2] vs Stein cross-spectrum vs naive ||P_k D*||^2
+        # Proposition 2: exact ring energies E[||P_k x0||^2] vs cross-spectrum vs naive ||P_k D*||^2
         p_x0 = _ring_sum((fx0.real**2 + fx0.imag**2).sum(dim=1).reshape(n_trials, -1), n_rings, idx_flat, pw_2d, proj_t).mean(0)
-        p_stein = _ring_sum((fx_t.real * fd_star.real + fx_t.imag * fd_star.imag).sum(dim=1).reshape(n_trials, -1), n_rings, idx_flat, pw_2d, proj_t).mean(0) / alpha_cur
+        p_cross = _ring_sum((fx_t.real * fd_star.real + fx_t.imag * fd_star.imag).sum(dim=1).reshape(n_trials, -1), n_rings, idx_flat, pw_2d, proj_t).mean(0) / alpha_cur
         p_naive = _ring_sum((fd_star.real**2 + fd_star.imag**2).sum(dim=1).reshape(n_trials, -1), n_rings, idx_flat, pw_2d, proj_t).mean(0)
         p_mmse = _ring_sum(((fx0 - fd_star).real**2 + (fx0 - fd_star).imag**2).sum(dim=1).reshape(n_trials, -1), n_rings, idx_flat, pw_2d, proj_t).mean(0)
 
-        # Theorem 1 & Corollary 1: ODE vs Ancestral chord deficit
+        # Proposition 1 & Corollary 1: ODE vs Ancestral chord deficit
         gamma_ode = alpha_next - r_ode * alpha_cur
         gamma_anc = alpha_down_anc - r_anc * alpha_cur
         y_ode = r_ode * x_t + gamma_ode * d_star
@@ -180,19 +180,31 @@ def verify_theorems_synthetic(n_trials: int = 256, c: int = 16, h: int = 64, w: 
         emp_def_anc = e_shell_anc - e_y_anc
         th_def_anc = (gamma_anc**2) * p_mmse
 
-        # Single-sample relative std of Stein estimator for rings k >= 3
-        single_stein = _ring_sum((fx_t.real * fd_star.real + fx_t.imag * fd_star.imag).sum(dim=1).reshape(n_trials, -1), n_rings, idx_flat, pw_2d, proj_t) / alpha_cur
-        single_shell_err = ((alpha_down_anc**2) * (single_stein - p_x0[None, :])).std(0) / e_shell_anc
+        # Proposition 3: single-sample shell RSE for rings k >= 3
+        single_cross = _ring_sum((fx_t.real * fd_star.real + fx_t.imag * fd_star.imag).sum(dim=1).reshape(n_trials, -1), n_rings, idx_flat, pw_2d, proj_t) / alpha_cur
+        single_shell_err = ((alpha_down_anc**2) * (single_cross - p_x0[None, :])).std(0) / e_shell_anc
+
+        # Proposition 3 (instance sensitivity): conditional expectation for a +50% energy clean image
+        # E_eps[E_hat(x_t) | x0_pert] = E[E_x0] * (1 + 0.5 * SNR_k / (1 + SNR_k))
+        fx0_pert = fx0 * math.sqrt(1.5)
+        fx_t_pert = alpha_cur * fx0_pert + sigma_cur * torch.fft.rfft2(eps, norm="ortho")
+        fd_pert = wiener * fx_t_pert
+        p_pert_est = _ring_sum((fx_t_pert.real * fd_pert.real + fx_t_pert.imag * fd_pert.imag).sum(dim=1).reshape(n_trials, -1), n_rings, idx_flat, pw_2d, proj_t).mean(0) / alpha_cur
+        snr_grid = (alpha_cur * alpha_cur * s_psd) / (sigma_cur * sigma_cur)
+        shrink_theory = _ring_sum((s_psd * snr_grid / (1.0 + snr_grid)).reshape(1, -1), n_rings, idx_flat, pw_2d, proj_t)[0] / _ring_sum(s_psd.reshape(1, -1), n_rings, idx_flat, pw_2d, proj_t)[0]
+        emp_excess_ratio = ((p_pert_est[3:] / p_x0[3:]) - 1.0) / 0.5
 
         results[name] = {
-            "thm1_ode_rel_err_k3plus": float(((emp_def_ode[3:] - th_def_ode[3:]).abs() / e_shell_ode[3:]).max().item()),
-            "thm1_anc_rel_err_k3plus": float(((emp_def_anc[3:] - th_def_anc[3:]).abs() / e_shell_anc[3:]).max().item()),
+            "prop1_ode_rel_err_k3plus": float(((emp_def_ode[3:] - th_def_ode[3:]).abs() / e_shell_ode[3:]).max().item()),
+            "prop1_anc_rel_err_k3plus": float(((emp_def_anc[3:] - th_def_anc[3:]).abs() / e_shell_anc[3:]).max().item()),
             "cor1_emp_ratio_anc_vs_ode": float((emp_def_anc[3:].sum() / emp_def_ode[3:].sum()).item()),
             "cor1_theory_ratio": float((gamma_anc**2) / (gamma_ode**2)),
-            "thm2_stein_rel_err_k3plus": float(((p_stein[3:] - p_x0[3:]).abs() / p_x0[3:]).max().item()),
-            "thm2_naive_bias_k3plus": float(((p_x0[3:] - p_naive[3:]) / p_x0[3:]).mean().item()),
-            "prop1_single_sample_shell_rse_max": float(single_shell_err[3:].max().item()),
-            "prop1_single_sample_shell_rse_mean": float(single_shell_err[3:].mean().item()),
+            "prop2_cross_rel_err_k3plus": float(((p_cross[3:] - p_x0[3:]).abs() / p_x0[3:]).max().item()),
+            "prop2_naive_bias_k3plus": float(((p_x0[3:] - p_naive[3:]) / p_x0[3:]).mean().item()),
+            "prop3_single_sample_shell_rse_max": float(single_shell_err[3:].max().item()),
+            "prop3_single_sample_shell_rse_mean": float(single_shell_err[3:].mean().item()),
+            "prop3_instance_slope_emp_k3plus": float(emp_excess_ratio.mean().item()),
+            "prop3_instance_slope_theory_k3plus": float(shrink_theory[3:].mean().item()),
         }
     return results
 

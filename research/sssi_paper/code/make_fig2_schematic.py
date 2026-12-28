@@ -1,5 +1,5 @@
 """Generate Figure 2a: Vector geometric schematic of Nested Hyper-Cylinder Shells,
-MMSE Chord Contraction (Theorem 1), and SSSI CFG-Safe Additive Restoration.
+MMSE Chord Contraction (Proposition 1), and SSSI CFG-Safe Additive Restoration.
 """
 import os
 import numpy as np
@@ -138,13 +138,13 @@ def make_fig2_schematic(out_pdf: str, out_png: str):
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#F0FDFA", edgecolor="#99F6E4", lw=0.7),
     )
 
-    # Top-left theory callout box (Thm. 1 + Cor. 1, crisp 7.0 pt)
+    # Top-left theory callout box (Prop. 1 + Cor. 1, crisp 6.8 pt)
     ax.text(
         -0.74, 2.98,
-        r"$\mathbf{Ring}\ k \geq 3\ \mathbf{(Thm.\ 1)}$" + "\n"
+        r"$\mathbf{Ring}\ k \geq 3\ \mathbf{(Prop.\ 1)}$" + "\n"
         r"$\Delta E_k = \gamma^2\,\mathrm{MMSE}_k(\sigma_{\mathrm{cur}})$" + "\n"
-        r"Ancestral $\Rightarrow \mathbf{4\times}$ deficit",
-        fontsize=6.9, color=SLATE, va="top", ha="left", linespacing=1.18,
+        r"Ancestral $\Rightarrow$ up to $\mathbf{4\times}$",
+        fontsize=6.8, color=SLATE, va="top", ha="left", linespacing=1.18,
         bbox=dict(boxstyle="round,pad=0.32", facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=0.7),
     )
 
