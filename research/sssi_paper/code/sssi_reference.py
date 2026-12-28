@@ -72,6 +72,10 @@ def sssi_project(
     and VP/DDPM (alpha=sqrt(alpha_bar)) via the unified forward marginal
     x_t = alpha_t * x_0 + sigma_t * eps.
     """
+    sigma_cur = float(sigma_cur)
+    sigma_down = float(sigma_down)
+    alpha_cur = float(alpha_cur)
+    alpha_down = float(alpha_down)
     if (
         strength <= 0.0
         or sigma_cur <= 1e-6

@@ -9,7 +9,7 @@ Fan Bao, Chongxuan Li, Jiacheng Sun, Jun Zhu, and Bo~Zhang.
 
 \bibitem{bao2022analytic}
 Fan Bao, Chongxuan Li, Jun Zhu, and Bo~Zhang.
-\newblock {Analytic-DPM}: an analytic estimate of the optimal reverse variance
+\newblock {Analytic-DPM}: An analytic estimate of the optimal reverse variance
   in diffusion probabilistic models.
 \newblock In {\em International Conference on Learning Representations (ICLR)},
   2022.

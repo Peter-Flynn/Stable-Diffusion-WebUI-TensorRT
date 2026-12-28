@@ -13,6 +13,9 @@
 \RequirePackage[scaled=0.90]{inconsolata}
 \RequirePackage{microtype}
 \RequirePackage{booktabs,array,multirow,tabularx}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcolumntype{C}{>{\centering\arraybackslash}X}
+\newcolumntype{R}{>{\raggedleft\arraybackslash}X}
 \RequirePackage{graphicx}
 \RequirePackage{subcaption}
 \RequirePackage{xcolor}
@@ -41,6 +44,10 @@
 \setlength{\parindent}{0pt}
 \setlength{\parskip}{5.5pt}
 \renewcommand{\baselinestretch}{1.12}
+\widowpenalty=10000
+\clubpenalty=10000
+\displaywidowpenalty=10000
+\setlist{beginpenalty=10000}
 
 % Single-column publication float parameters (prevent isolated float-page cascades & giant gaps)
 \renewcommand{\topfraction}{0.86}
@@ -124,7 +131,7 @@
   {\setlength{\fboxsep}{4.5pt}%
   \noindent\colorbox{sssiPanelBg}{%
     \parbox{\dimexpr\linewidth-9pt\relax}{%
-      \raggedright\fontsize{6.8pt}{8.6pt}\selectfont\ttfamily\color{sssiSlate}#1%
+      \raggedright\fontsize{7.1pt}{8.8pt}\selectfont\ttfamily\color{sssiSlate}#1%
     }%
   }}\par\vspace{3pt}%
 }
@@ -141,6 +148,10 @@
   labelfont={bf,color=sssiSlate},
   skip=3pt
 }
+\captionsetup[lstlisting]{
+  singlelinecheck=false,
+  skip=5pt
+}
 \floatname{algorithm}{\sffamily\bfseries\color{sssiAccent}Algorithm}
 \algrenewcommand\algorithmiccomment[1]{\hfill{\footnotesize\sffamily\color{sssiMuted}$\triangleright$ #1}}
 
@@ -151,17 +162,17 @@
   frame=single,
   rulecolor=\color{sssiRule},
   framerule=0.5pt,
-  basicstyle=\fontsize{7.5pt}{9.0pt}\selectfont\ttfamily\color{sssiSlate},
+  basicstyle=\fontsize{6.85pt}{7.55pt}\selectfont\ttfamily\color{sssiSlate},
   keywordstyle=\bfseries\color{sssiAccent},
-  commentstyle=\itshape\color{sssiMuted},
-  stringstyle=\color{sssiAccent},
+  commentstyle=\color{sssiMuted},
+  stringstyle=\color[HTML]{0F766E},
   showstringspaces=false,
   breaklines=true,
   columns=flexible,
   xleftmargin=4pt,
   xrightmargin=4pt,
-  aboveskip=6pt,
-  belowskip=6pt
+  aboveskip=4pt,
+  belowskip=4pt
 }
 
 % Clean modern title block macro (tuned for Page-1 Title + Abstract + Teaser Figure 1)

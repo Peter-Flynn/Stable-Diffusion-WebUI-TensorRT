@@ -74,32 +74,32 @@ def make_fig2_schematic(out_pdf: str, out_png: str):
     ax.add_patch(FancyArrowPatch(
         tuple(x_cur), tuple(y_ref),
         arrowstyle="-|>,head_length=4.8,head_width=2.7",
-        color=RED, lw=1.6, zorder=6,
+        color=RED, lw=1.6, shrinkA=3.5, shrinkB=4.0, zorder=6,
     ))
 
     # Arrow: SSSI radial shell restoration y_ref -> y_sssi
-    perp = np.array([-y_dir[1], y_dir[0]]) * 0.045
+    perp = np.array([-y_dir[1], y_dir[0]]) * 0.072
     ax.add_patch(FancyArrowPatch(
         tuple(y_ref + perp), tuple(y_sssi + perp),
         arrowstyle="-|>,head_length=4.8,head_width=2.7",
-        color=TEAL, lw=1.7, zorder=7,
+        color=TEAL, lw=1.7, shrinkA=3.5, shrinkB=4.0, zorder=7,
     ))
 
     # CFG parallelogram: preserves Delta_CFG identically!
     ax.add_patch(FancyArrowPatch(
         tuple(y_ref), tuple(y_cfg),
         arrowstyle="-|>,head_length=4.2,head_width=2.3",
-        color=AMBER, lw=1.25, ls="--", zorder=5,
+        color=AMBER, lw=1.25, ls="--", shrinkA=3.5, shrinkB=4.0, zorder=5,
     ))
     ax.add_patch(FancyArrowPatch(
         tuple(y_sssi), tuple(y_out),
         arrowstyle="-|>,head_length=4.2,head_width=2.3",
-        color=AMBER, lw=1.25, ls="--", zorder=5,
+        color=AMBER, lw=1.25, ls="--", shrinkA=3.5, shrinkB=4.0, zorder=5,
     ))
     ax.add_patch(FancyArrowPatch(
         tuple(y_cfg), tuple(y_out),
         arrowstyle="-|>,head_length=4.8,head_width=2.7",
-        color=TEAL, lw=1.7, zorder=7,
+        color=TEAL, lw=1.7, shrinkA=3.5, shrinkB=4.0, zorder=7,
     ))
 
     # Plot dots cleanly
@@ -112,10 +112,10 @@ def make_fig2_schematic(out_pdf: str, out_png: str):
     ]:
         ax.scatter([pt[0]], [pt[1]], s=sz, color=col, edgecolor="white", linewidth=0.85, zorder=8)
 
-    # Crisp 1:1 readable labels (7.2-8.4 pt, zero overlaps)
+    # Crisp 1:1 readable labels (>=7.0 pt, zero overlaps)
     ax.text(x_cur[0] + 0.12, x_cur[1] + 0.08, r"$P_k x_{\mathrm{cur}}$", fontsize=8.2, fontweight="bold", color=NAVY, ha="left", va="bottom")
 
-    ax.text(y_ref[0] - 0.14, y_ref[1] - 0.08, r"$P_k y_{\mathrm{ref}}$" + "\n(deficit)", fontsize=7.5, fontweight="bold", color=RED, ha="right", va="center", linespacing=1.05)
+    ax.text(y_ref[0] - 0.14, y_ref[1] - 0.08, r"$P_k y_{\mathrm{ref}}$" + "\n(deficit)", fontsize=7.6, fontweight="bold", color=RED, ha="right", va="center", linespacing=1.05)
 
     # Placed cleanly outside/left of teal arc without touching it
     ax.text(y_sssi[0] - 0.34, y_sssi[1] + 0.24, r"$P_k y_{\mathrm{ref}}^{\star}$", fontsize=8.0, fontweight="bold", color=TEAL, ha="right", va="bottom")
@@ -125,26 +125,26 @@ def make_fig2_schematic(out_pdf: str, out_png: str):
     ax.text(y_out[0] + 0.14, y_out[1] - 0.03, r"$P_k y_{\mathrm{out}}$" + "\n(SSSI)", fontsize=7.6, fontweight="bold", color=TEAL, ha="left", va="center", linespacing=1.05)
 
     # Vector annotations centered cleanly in open whitespace between arcs
-    ax.text(1.59, 1.77, r"$\Delta_{\mathrm{CFG}}$" + "\npreserved", fontsize=6.6, fontweight="bold", color=AMBER, ha="center", va="center", linespacing=1.02)
+    ax.text(1.62, 1.78, r"$\Delta_{\mathrm{CFG}}$" + "\npreserved", fontsize=7.0, fontweight="bold", color=AMBER, ha="center", va="center", linespacing=1.03)
 
-    ax.text(2.24, 0.68, r"$+\Delta g_k$" + "\n" + r"$P_k y_{\mathrm{ref}}$", fontsize=6.8, fontweight="bold", color=TEAL, ha="center", va="center", linespacing=1.02)
+    ax.text(2.26, 0.67, r"$+\Delta g_k$" + "\n" + r"$P_k y_{\mathrm{ref}}$", fontsize=7.1, fontweight="bold", color=TEAL, ha="center", va="center", linespacing=1.03)
 
     # Shell labels cleanly OUTSIDE outer arc and BELOW bottom edge
     ax.text(r_cur * np.cos(0.18) + 0.08, r_cur * np.sin(0.18) + 0.04, r"$\mathcal{S}_k(\sigma_{\mathrm{cur}})$", fontsize=8.0, fontweight="bold", color=NAVY, ha="left", va="center")
     ax.text(
-        1.54, -0.34,
+        1.50, -0.34,
         r"Target $\mathcal{S}_k(\sigma_{\mathrm{down}})$: $\widehat{E}_{\mathrm{shell}} = \alpha_{\mathrm{down}}^2 \widehat{E}_{x_0} + \sigma_{\mathrm{down}}^2 C d_k$",
-        fontsize=6.5, color=TEAL, fontweight="bold", ha="center", va="top",
+        fontsize=7.0, color=TEAL, fontweight="bold", ha="center", va="top",
         bbox=dict(boxstyle="round,pad=0.25", facecolor="#F0FDFA", edgecolor="#99F6E4", lw=0.7),
     )
 
-    # Top-left theory callout box (Prop. 1 + Cor. 1, crisp 6.8 pt)
+    # Top-left theory callout box (Prop. 1 + Cor. 1, crisp 7.1 pt)
     ax.text(
         -0.74, 2.98,
         r"$\mathbf{Ring}\ k \geq 3\ \mathbf{(Prop.\ 1)}$" + "\n"
         r"$\Delta E_k = \gamma^2\,\mathrm{MMSE}_k(\sigma_{\mathrm{cur}})$" + "\n"
         r"Ancestral $\Rightarrow$ up to $\mathbf{4\times}$",
-        fontsize=6.8, color=SLATE, va="top", ha="left", linespacing=1.18,
+        fontsize=7.1, color=SLATE, va="top", ha="left", linespacing=1.18,
         bbox=dict(boxstyle="round,pad=0.32", facecolor="#F8FAFC", edgecolor="#CBD5E1", lw=0.7),
     )
 
