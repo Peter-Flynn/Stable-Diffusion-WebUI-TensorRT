@@ -58,14 +58,19 @@ def make_fig2_schematic(out_pdf: str, out_png: str):
     x_cur = np.array([r_cur * np.cos(ang_x), r_cur * np.sin(ang_x)])
 
     # Chord contracts strictly INSIDE S_down due to gamma^2 * MMSE_k deficit
-    y_ref = 0.49 * x_cur
+    y_ref = 0.42 * x_cur
     y_dir = y_ref / np.linalg.norm(y_ref)
-    y_sssi = r_down * y_dir
 
     # CFG extrapolation vector (tangential along shell)
-    cfg_vec = np.array([0.74, -0.44])
+    cfg_vec = np.array([0.56, -0.34])
     y_cfg = y_ref + cfg_vec
-    y_out = y_cfg + (y_sssi - y_ref)  # IDENTICAL additive SSSI vector!
+
+    # Exact guarded SSSI gain: E_cur = max(||y_cfg||^2, ||y_ref||^2), guaranteeing ||y_out|| <= r_down by triangle inequality
+    e_cur_norm = max(float(np.linalg.norm(y_cfg)), float(np.linalg.norm(y_ref)))
+    dg = r_down / e_cur_norm - 1.0
+    delta_vec = dg * y_ref
+    y_sssi = y_ref + delta_vec
+    y_out = y_cfg + delta_vec  # IDENTICAL additive SSSI vector, strictly inside/on target shell!
 
     # Dashed chord ray from M_k to x_cur
     ax.plot([r_m * np.cos(ang_x), x_cur[0]], [r_m * np.sin(ang_x), x_cur[1]], color="#94A3B8", lw=0.95, ls="--", zorder=2)
@@ -78,7 +83,7 @@ def make_fig2_schematic(out_pdf: str, out_png: str):
     ))
 
     # Arrow: SSSI radial shell restoration y_ref -> y_sssi
-    perp = np.array([-y_dir[1], y_dir[0]]) * 0.072
+    perp = np.array([-y_dir[1], y_dir[0]]) * 0.08
     ax.add_patch(FancyArrowPatch(
         tuple(y_ref + perp), tuple(y_sssi + perp),
         arrowstyle="-|>,head_length=4.8,head_width=2.7",
@@ -117,17 +122,17 @@ def make_fig2_schematic(out_pdf: str, out_png: str):
 
     ax.text(y_ref[0] - 0.14, y_ref[1] - 0.08, r"$P_k y_{\mathrm{ref}}$" + "\n(deficit)", fontsize=7.6, fontweight="bold", color=RED, ha="right", va="center", linespacing=1.05)
 
-    # Placed cleanly outside/left of teal arc without touching it
-    ax.text(y_sssi[0] - 0.34, y_sssi[1] + 0.24, r"$P_k y_{\mathrm{ref}}^{\star}$", fontsize=8.0, fontweight="bold", color=TEAL, ha="right", va="bottom")
+    # Placed cleanly inside-left of teal arc without touching it
+    ax.text(y_sssi[0] - 0.18, y_sssi[1] + 0.07, r"$P_k y_{\mathrm{ref}}^{\star}$", fontsize=8.0, fontweight="bold", color=TEAL, ha="right", va="bottom")
 
-    ax.text(y_cfg[0] - 0.05, y_cfg[1] - 0.18, r"$P_k y_{\mathrm{chord}}$", fontsize=7.6, fontweight="bold", color=RED, ha="center", va="top")
+    ax.text(y_cfg[0] - 0.06, y_cfg[1] - 0.17, r"$P_k y_{\mathrm{chord}}$", fontsize=7.6, fontweight="bold", color=RED, ha="center", va="top")
 
-    ax.text(y_out[0] + 0.14, y_out[1] - 0.03, r"$P_k y_{\mathrm{out}}$" + "\n(SSSI)", fontsize=7.6, fontweight="bold", color=TEAL, ha="left", va="center", linespacing=1.05)
+    ax.text(y_out[0] + 0.42, y_out[1] + 0.08, r"$P_k y_{\mathrm{out}}$" + "\n(SSSI)", fontsize=7.6, fontweight="bold", color=TEAL, ha="left", va="center", linespacing=1.05)
 
     # Vector annotations centered cleanly in open whitespace between arcs
-    ax.text(1.62, 1.78, r"$\Delta_{\mathrm{CFG}}$" + "\npreserved", fontsize=7.0, fontweight="bold", color=AMBER, ha="center", va="center", linespacing=1.03)
+    ax.text(1.55, 1.78, r"$\Delta_{\mathrm{CFG}}$" + "\npreserved", fontsize=6.8, fontweight="bold", color=AMBER, ha="center", va="center", linespacing=1.03)
 
-    ax.text(2.26, 0.67, r"$+\Delta g_k$" + "\n" + r"$P_k y_{\mathrm{ref}}$", fontsize=7.1, fontweight="bold", color=TEAL, ha="center", va="center", linespacing=1.03)
+    ax.text(2.14, 0.42, r"$+\Delta g_k$" + "\n" + r"$P_k y_{\mathrm{ref}}$", fontsize=7.1, fontweight="bold", color=TEAL, ha="center", va="center", linespacing=1.03)
 
     # Shell labels cleanly OUTSIDE outer arc and BELOW bottom edge
     ax.text(r_cur * np.cos(0.18) + 0.08, r_cur * np.sin(0.18) + 0.04, r"$\mathcal{S}_k(\sigma_{\mathrm{cur}})$", fontsize=8.0, fontweight="bold", color=NAVY, ha="left", va="center")

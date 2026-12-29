@@ -867,14 +867,14 @@ def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "
         return float(vals.mean()), float(vals.std(ddof=1) / np.sqrt(len(vals))) if len(vals) > 1 else 0.0
 
     fig = plt.figure(figsize=(6.7, 4.82), dpi=240)
-    fig.text(0.50, 0.985, "(a) Visual Ablations (Seed 42107; CFG 9 N=30 mean clip: 0.88% Unsafe vs. 0.61% SSSI vs. 0.30% Van.)",
+    fig.text(0.50, 0.985, "(a) Visual Ablations (Seed 42107; CFG 9 N=30 mean clip: 0.83% Unsafe vs. 0.61% SSSI vs. 0.31% Van.)",
              fontsize=7.6, fontweight="bold", color=SLATE, ha="center", va="top")
     crop_box = (240, 210, 600, 520)
     panels = [
         ("Vanilla\n(CFG 5)", "juggernaut/show_photo_fisherman_s42107_vanilla.png", "HF 0.284\nDISTS 0.263", "#94A3B8"),
         (r"Naive $\Vert P_k D_c \Vert^2$" + "\n(CFG 5)", "juggernaut/abl_naive_est.png", "HF 0.285\nDISTS 0.263", RED),
         ("SSSI Default\n(CFG 5)", "juggernaut/show_photo_fisherman_s42107_sssi.png", "HF 0.119\nDISTS 0.157", TEAL),
-        ("Unsafe Direct\n(CFG 9)", "juggernaut/abl_hicfg_unsafe_direct.png", "seed 1.77%\n(N=30: 0.88%)", RED),
+        ("Unsafe Direct\n(CFG 9)", "juggernaut/abl_hicfg_unsafe_direct.png", "seed 1.77%\n(N=30: 0.83%)", RED),
         ("SSSI Guarded\n(CFG 9)", "juggernaut/abl_hicfg_sssi_safe.png", "seed 0.30%\n(N=30: 0.61%)", NAVY),
     ]
     gs_top = GridSpec(1, 6, figure=fig, width_ratios=[1, 1, 1, 0.16, 1, 1],
@@ -922,7 +922,7 @@ def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "
         ]
         um_v, ue_v = zip(*um_a)
         h_u = ax_s.errorbar(u_s_a, um_v, yerr=ue_v, color=AMBER, ls="-", marker="^", ms=3.6, lw=1.45, capsize=2.0, label="Jugg CFG 1 (vs Anc-50)")
-        # Converged 2M-50 ruler curve for unguided (0, 0.50, 0.70, 0.85, 1.00) -> monotonic to s=1.0!
+        # Converged 2M-50 ruler curve for unguided (0.50, 0.70, 0.85, 1.00; s=0 at 0.797 above y-window)
         u_s_2m = [0.50, 0.70, 0.85, 1.00]
         um_2m = [
             _mean_se(u_rows_r3, "ung_anc_sssi_050", "spec_hf_2m50"),
@@ -937,8 +937,9 @@ def make_fig6_r2(part1_dir: str, r2_out_dir: str, out_pdf: str, out_png: str = "
     ax_s.set_xlabel("Strength $s$ (default $0.85$)", fontsize=7.3, color=SLATE)
     ax_s.set_ylabel(r"HF Spectral Error ($\downarrow$)", fontsize=7.3, color=SLATE)
     ax_s.set_xticks([0.0, 0.5, 0.85, 1.25])
-    ax_s.set_ylim(0.0, 0.48)
-    ax_s.annotate("Monotonic to\ntheory $s{=}1.0$", xy=(1.00, 0.195), xytext=(1.06, 0.375),
+    ax_s.set_ylim(0.0, 0.51)
+    ax_s.text(0.14, 0.498, r"$\uparrow s{=}0$: 0.54 / 0.80", fontsize=5.5, color=SLATE, ha="left", va="top")
+    ax_s.annotate("Monotonic to\ntheory $s{=}1.0$", xy=(1.00, 0.195), xytext=(1.06, 0.395),
                   fontsize=6.2, color=RED, fontweight="bold", ha="center",
                   arrowprops=dict(arrowstyle="->", color=RED, lw=0.85))
     ax_s.grid(True, axis="y", color="#E2E8F0", lw=0.6)
