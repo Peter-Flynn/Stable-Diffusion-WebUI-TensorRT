@@ -15,9 +15,10 @@ $(PAPER).pdf: $(PAPER).tex sssi_paper.sty refs.bib
 
 arxiv: $(PAPER).pdf
 	rm -rf /tmp/sssi_arxiv_pkg $(ARXIV_TAR)
-	mkdir -p /tmp/sssi_arxiv_pkg/figs
+	mkdir -p /tmp/sssi_arxiv_pkg/figs /tmp/sssi_arxiv_pkg/anc
 	cp $(PAPER).tex sssi_paper.sty $(PAPER).bbl /tmp/sssi_arxiv_pkg/
 	cp figs/*.pdf figs/*.jpg /tmp/sssi_arxiv_pkg/figs/ 2>/dev/null || cp figs/*.pdf /tmp/sssi_arxiv_pkg/figs/
+	cp code/sssi_reference.py code/prompts_1000.json /tmp/sssi_arxiv_pkg/anc/
 	tar -czf $(ARXIV_TAR) -C /tmp/sssi_arxiv_pkg .
 	rm -rf /tmp/sssi_arxiv_pkg
 	@echo "Built $(ARXIV_TAR)"

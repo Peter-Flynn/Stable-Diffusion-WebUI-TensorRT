@@ -1,5 +1,9 @@
 \documentclass[10pt]{article}
 \usepackage{sssi_paper}
+\hypersetup{
+  pdftitle={Self-Calibrating Spectral Shell Injection: Online Variance Restoration for First-Order Ancestral Sampling},
+  pdfauthor={Peter T. Flynn}
+}
 
 \begin{document}
 
@@ -7,11 +11,10 @@
   Self-Calibrating Spectral Shell Injection:\\
   Online Variance Restoration for First-Order Ancestral Sampling%
 }{%
-  {[Author Name]}%
+  Peter T. Flynn%
 }{%
-  {[Affiliation / Independent Researcher]} \quad$\cdot$\quad
-  \texttt{[contact@example.com]} \quad$\cdot$\quad
-  Code: \texttt{[https://github.com/placeholder/sssi]}%
+  Independent Researcher \quad$\cdot$\quad
+  \href{mailto:peter@g.ei.st}{\texttt{peter@g.ei.st}}%
 }{%
   Low-to-moderate step first-order ancestral diffusion and flow sampling blurs fine textures—turning skin waxy and adding screen-door haze. Existing fixes rely on frequency-blind scaling ($\epsilon$-Scaling, $S_{\mathrm{noise}}{>}1$), offline calibration (Analytic-DPM, SPA), fixed wavelet gains (W++), or per-step Jacobian-vector products (covariance-aware pixel DDIM). We show via conditional variance analysis that even an \emph{oracle} Bayes denoiser loses Fourier-ring energy at every finite first-order chord step by cutting inside the noisy marginal shell, with ancestral renoising amplifying this shortfall up to $4\times$ over Euler ODEs. A one-line \emph{Per-Ring Cross-Spectrum Identity} recovers each ring's marginal clean spectrum online at zero extra NFEs—tracking real Kodak photographs within $\le 3.5\%$ bias across $\sigma \in [0.15, 6.0]$. Combining both yields \textbf{Self-Calibrating Spectral Shell Injection (SSSI)}, a ${\sim}40$-line CFG-guarded projection adding $2.4\text{--}4.6\,\mathrm{ms}$ on A100 ($\le 0.21\%$ overhead; $3.1\text{--}3.4\times$ faster than W++). Across 1,300 $1024^2$ ancestral prompts on five UNet and Flow-DiT checkpoints, SSSI wins $88.8\%$ PickScore / $94.7\%$ CLIP-IQA+ on UNets ($67.3\%$ PickScore / $85.0\%$ CLIP-IQA+ on Flow-DiTs) and cuts HF spectral error by $56.0\%$ ($100\%$ DISTS wins) on UNets and $42.0\%$ ($96.7\%$ DISTS wins) on Flow-DiTs over 261 ODE-50 pairs. Controlled studies establish clear operating boundaries: SSSI preserves ancestral diversity, low clipping, and checkpoint-native style (outperforming \texttt{DPM++ 2M SDE} on anime SDXL) while generalizing across CFG scales and step counts where frozen gain tables fail, whereas second-order multistep solvers (\texttt{DPM++ 2M}, \texttt{DPM++ 2M SDE}) avoid chord contraction by design and should leave SSSI disabled.%
 }
@@ -314,7 +317,7 @@ Every step performs one batched \texttt{rfft2} of batch size $3B$, one matrix-ve
   \item \textbf{Parametrization vs.\ native VP:} In \texttt{k-diffusion} / ComfyUI / Forge samplers, VP checkpoints are rescaled to VE form ($\alpha_{\mathrm{cur}} = \alpha_{\mathrm{down}} = 1$). In native DDIM/VP samplers operating directly on $x_t = \sqrt{\bar{\alpha}_t}x_0 + \sqrt{1-\bar{\alpha}_t}\epsilon$, pass $\alpha_{\mathrm{cur}} = \sqrt{\bar{\alpha}_t}$ and $\alpha_{\mathrm{down}} = \sqrt{\bar{\alpha}_{\mathrm{next}}}$ (not $\sqrt{1-\sigma_{\mathrm{down}}^2}$ when $\eta > 0$ alters $\sigma_{\mathrm{down}}$; Table~\ref{tab:sampler_eqs}).
   \item \textbf{Recovering clean $D_c$:} Pass the denoiser's \emph{clean-$x_0$ estimate} before CFG combination: $D_c = (x_t - \sigma_t\hat{\epsilon}_c)/\alpha_t$ ($\epsilon$-pred), $D_c = \alpha_t x_t - \sigma_t\hat{v}_c$ (VP $v$-pred), or $D_c = x_t - \sigma_t\hat{u}_c$ (Rectified Flow velocity $\hat{u}_c = \epsilon - x_0$; flip sign if predicting $x_0 - \epsilon$). Wrappers such as \texttt{k-diffusion}/ComfyUI already return clean $x_0$ (\texttt{cond\_denoised}); capture it before CFG (and before modified-CFG rules such as APG/FreSca, which apply only to $y_{\mathrm{chord}}$). For unguided ($\omega = 1$) or guidance-embedded single-pass models, set $D_c = D_{\mathrm{cfg}}$.
   \item \textbf{Automatic edge-step skipping:} Algorithm~\ref{alg:sssi} line~1 automatically makes SSSI a no-op on the final step ($\sigma_{\mathrm{down}} = 0$), on the pure-noise first RF step ($\sigma_{\mathrm{cur}} = 1 \Rightarrow \alpha_{\mathrm{cur}} = 0$), on backward churn/restart substeps ($\sigma_{\mathrm{down}} \ge \sigma_{\mathrm{cur}}$), and on tiny grids ($\min(H, W) < 8$).
-  \item \textbf{Precision, shapes, odd widths, and batch independence:} Cast inputs to \texttt{float32} before \texttt{rfft2} and cast $y_{\mathrm{out}}$ back to \texttt{y\_chord.dtype}, cast schedule scalars (\texttt{float(sigmas[i])}) to Python floats, allocate cached ring tables with explicit \texttt{dtype=torch.float32}, pass \texttt{s=(H,W)} to \texttt{irfft2} for odd widths, and sum over channels and spatial bins \emph{per batch item $b$} independently. Reshape flattened DiT token sequences $(B, H W, C)$ to $(B, C, H, W)$ around the call (and squeeze single-frame 5D latents $(B, C, 1, H, W)$, as in \texttt{code/sssi\_reference.py}).
+  \item \textbf{Precision, shapes, odd widths, and batch independence:} Cast inputs to \texttt{float32} before \texttt{rfft2} and cast $y_{\mathrm{out}}$ back to \texttt{y\_chord.dtype}, cast schedule scalars (\texttt{float(sigmas[i])}) to Python floats, allocate cached ring tables with explicit \texttt{dtype=torch.float32}, pass \texttt{s=(H,W)} to \texttt{irfft2} for odd widths, and sum over channels and spatial bins \emph{per batch item $b$} independently. Reshape flattened DiT token sequences $(B, H W, C)$ to $(B, C, H, W)$ around the call (and squeeze single-frame 5D latents $(B, C, 1, H, W)$, as in the ancillary file \texttt{sssi\_reference.py}).
 \end{enumerate}
 \end{sssicallout}
 
@@ -334,7 +337,7 @@ To test architectural and schedule generality without gated weights, we evaluate
 Across every experiment and checkpoint, SSSI runs with the \emph{exact same} universal defaults ($K{=}16$, $k_{\min}{=}3$, $g_{\max}{=}1.15$, $s{=}0.85$) and zero per-model tuning (except explicit strength/ablation sweeps). Within every comparison, initial noise $x_T$, text conditioning embeddings, and all per-step stochastic draws $\xi_i$ are bit-for-bit identical across methods. For qualitative showcases (Figures~\ref{fig:teaser}, \ref{fig:qual_photo_arch}, and~\ref{fig:qual_anime_dit}), each checkpoint runs at its own community-recommended resolution, scheduler, CFG scale, and negative-prompt convention rather than forcing mismatched shared parameters.
 
 \paragraph{Prompt Suite.}
-We construct a deterministic template-stratified 1,000-prompt suite (\texttt{code/prompts\_1000.json}: $334$ photorealism, $333$ architecture, and $333$ anime prompts, with matched natural-language and Danbooru-tag variants for \texttt{NoobAI-XL 1.1} and fixed per-prompt seeds; Flow-DiTs evaluate the first $100$ prompts per genre).
+We construct a deterministic template-stratified 1,000-prompt suite (bundled in ancillary \texttt{prompts\_1000.json}: $334$ photorealism, $333$ architecture, and $333$ anime prompts, with matched natural-language and Danbooru-tag variants for \texttt{NoobAI-XL 1.1} and fixed per-prompt seeds; Flow-DiTs evaluate the first $100$ prompts per genre).
 
 \paragraph{Evaluation Protocol and Unified Metrics.}
 Because single metrics have known blind spots—FID correlates poorly with modern text-to-image human preference~\cite{podell2024sdxl,stein2023exposing,kobayashi2026spa}, 768-D FD-DINOv2~\cite{oquab2024dinov2} is rank-deficient on $N \in [20, 50]$ validation splits, CLIP emphasizes coarse semantics over micro-texture, and NR-IQA can reward artificial sharpening—we evaluate across three complementary axes using one unified notation throughout all tables:
@@ -868,7 +871,7 @@ proving~\eqref{eq:snr_shrink}. Marginally over $(z, \epsilon)$, $y_j \sim \mathc
 \subsection{Standalone PyTorch Reference Implementation and Synthetic Verification}
 \label{app:code}
 
-Listing~\ref{lst:sssi_ref} gives the core 4D PyTorch implementation matching Table~\ref{tab:conventions} and Algorithm~\ref{alg:sssi}; the companion script (\texttt{code/sssi\_reference.py}) adds a \texttt{scatter\_add\_} fallback when $H W_r > 65{,}536$, 5D $(B,C,1,H,W)$ frame squeezing, and an optional \texttt{min\_rel\_step} skip threshold (default $0.0$). Its synthetic $1/(\rho^2{+}0.04)$ stationary 2D Gaussian oracle suite ($256$ trials, $C{=}16$, $64{\times}64$) verifies Propositions~\ref{prop:deficit}--\ref{prop:conc} and Corollary~\ref{cor:ancestral} to within Monte Carlo noise across all three parameterizations (Table~\ref{tab:synthetic_verify}), including exact agreement with the $\mathrm{SNR}_k/(1{+}\mathrm{SNR}_k)$ sensitivity slope~\eqref{eq:snr_shrink} under a $+50\%$ ring-power perturbation.
+Listing~\ref{lst:sssi_ref} gives the core 4D PyTorch implementation matching Table~\ref{tab:conventions} and Algorithm~\ref{alg:sssi}; the ancillary script (\texttt{sssi\_reference.py}) adds a \texttt{scatter\_add\_} fallback when $H W_r > 65{,}536$, 5D $(B,C,1,H,W)$ frame squeezing, and an optional \texttt{min\_rel\_step} skip threshold (default $0.0$). Its synthetic $1/(\rho^2{+}0.04)$ stationary 2D Gaussian oracle suite ($256$ trials, $C{=}16$, $64{\times}64$) verifies Propositions~\ref{prop:deficit}--\ref{prop:conc} and Corollary~\ref{cor:ancestral} to within Monte Carlo noise across all three parameterizations (Table~\ref{tab:synthetic_verify}), including exact agreement with the $\mathrm{SNR}_k/(1{+}\mathrm{SNR}_k)$ sensitivity slope~\eqref{eq:snr_shrink} under a $+50\%$ ring-power perturbation.
 
 \begin{table}[!htbp]
   \centering
@@ -904,7 +907,7 @@ def _sssi_tables(h: int, w: int, n_rings: int, dev_str: str):
     idx = (rho * (n_rings / math.sqrt(2.0))).long().clamp(0, n_rings - 1)
     idx_f, pw_2d = idx.reshape(-1), pw.unsqueeze(0).expand(h, -1).reshape(-1)
     dof = torch.zeros(n_rings, device=dev, dtype=torch.float32).scatter_add_(0, idx_f, pw_2d)
-    # Dense matmul table (code/sssi_reference.py uses scatter_add_ if h*rw > 65536)
+    # Dense matmul table (sssi_reference.py uses scatter_add_ if h*rw > 65536)
     proj = torch.zeros(n_rings, h * rw, device=dev, dtype=torch.float32)
     proj.scatter_(0, idx_f.unsqueeze(0), pw_2d.unsqueeze(0))
     return idx, proj.t().contiguous(), dof
